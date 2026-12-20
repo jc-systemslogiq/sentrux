@@ -1,8 +1,9 @@
 //! Architecture advisor reports for CLI and agent consumption.
 
 use super::arch::ArchReport;
-use super::{CycleDetail, FileMetric, FuncMetric, HealthReport, REPORT_SCHEMA_VERSION};
+use super::{CycleDetail, FileMetric, FuncMetric, HealthReport};
 use crate::core::snapshot::{flatten_files_ref, Snapshot};
+use crate::REPORT_SCHEMA_VERSION;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 

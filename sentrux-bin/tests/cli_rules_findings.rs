@@ -602,3 +602,63 @@ fn check_json_lists_all_upward_violations_while_text_previews_five() {
         "check --format json must list every upward violation: {upward}"
     );
 }
+
+#[test]
+fn check_json_prints_report_with_coverage_and_exits_nonzero_when_coverage_fails() {
+    // 1. Healthy scan includes schema_version and coverage with exit 0.
+    let ok_repo = TempRepo::new("check-json-coverage-ok");
+    ok_repo.write("src/a.ts", "export const a = 1;\n");
+    ok_repo.write(".sentrux/rules.toml", "[constraints]\nmax_cycles = 0\n");
+    ok_repo.init_git();
+
+    let ok_out = run_sentrux(&["check", ok_repo.path().to_str().unwrap(), "--format", "json"]);
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&ok_out.stderr).trim().is_empty(),
+        "healthy check --format json must have empty stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).expect("valid JSON");
+    assert_eq!(ok_json["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
+    assert_eq!(ok_json["passed"], true);
+    assert_eq!(ok_json["coverage"]["files_parsed"], 1);
+    assert_eq!(ok_json["coverage"]["languages"]["typescript"]["parsed"], 1);
+
+    // 2. Missing tsconfig extends prints full JSON (including coverage) and exits non-zero.
+    let ext_repo = TempRepo::new("check-json-missing-extends");
+    ext_repo.write(".sentrux/rules.toml", "[constraints]\nmax_cycles = 0\n");
+    ext_repo.write("tsconfig.json", r#"{ "extends": "./.generated/tsconfig.json" }"#);
+    ext_repo.write("src/a.ts", "import { x } from 'missing/mod';\nexport const a = x;\n");
+    ext_repo.init_git();
+
+    let ext_out = run_sentrux(&["check", ext_repo.path().to_str().unwrap(), "--format", "json"]);
+    assert_eq!(ext_out.status.code(), Some(1), "missing tsconfig extends must fail check --format json");
+    let ext_stderr = String::from_utf8_lossy(&ext_out.stderr);
+    assert!(ext_stderr.contains(".generated/tsconfig.json"), "stderr: {ext_stderr}");
+    assert!(!ext_stderr.contains("Warning:"), "must not duplicate warning on stderr: {ext_stderr}");
+    let ext_json: Value = serde_json::from_slice(&ext_out.stdout)
+        .expect("check --format json must still emit valid JSON on missing tsconfig extends");
+    assert_eq!(ext_json["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
+    assert_eq!(ext_json["passed"], false);
+    assert_eq!(
+        ext_json["coverage"]["missing_tsconfig_extends"][0]["missing_path"],
+        ".generated/tsconfig.json"
+    );
+
+    // 3. Missing grammar also prints full JSON (including coverage) and exits non-zero.
+    let empty_plugins = TempRepo::new("check-json-empty-plugins");
+    let mg_out = Command::new(sentrux_bin())
+        .args(["check", ok_repo.path().to_str().unwrap(), "--format", "json"])
+        .env("SENTRUX_PLUGINS_DIR", empty_plugins.path())
+        .output()
+        .expect("failed to run sentrux");
+    assert_eq!(mg_out.status.code(), Some(1), "missing grammar must fail check --format json");
+    let mg_stderr = String::from_utf8_lossy(&mg_out.stderr);
+    assert!(mg_stderr.contains("typescript"), "stderr: {mg_stderr}");
+    assert!(!mg_stderr.contains("Warning:"), "must not duplicate warning on stderr: {mg_stderr}");
+    let mg_json: Value = serde_json::from_slice(&mg_out.stdout)
+        .expect("check --format json must still emit valid JSON on missing grammar");
+    assert_eq!(mg_json["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
+    assert_eq!(mg_json["passed"], false);
+    assert_eq!(mg_json["coverage"]["missing_grammars"][0]["language"], "typescript");
+}

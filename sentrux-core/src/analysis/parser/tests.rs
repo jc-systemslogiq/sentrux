@@ -611,7 +611,28 @@ class Worker:
     }
 
     #[test]
-    fn two_functions_on_same_line_distinguished_by_position() {
+    fn same_line_comma_separated_arrow_functions_keep_both() {
+        let multi_code = b"const start = () => 1, stop = () => 2;\n";
+        let multi_sa = parse_bytes(multi_code, "typescript").expect("ts parse failed");
+        let multi_fns = multi_sa.functions.as_ref().expect("no ts functions");
+        let multi_names: Vec<&str> = multi_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(multi_fns.len(), 2, "expected 2 functions, got {:?}", multi_names);
+        assert!(multi_names.contains(&"start"), "got {:?}", multi_names);
+        assert!(multi_names.contains(&"stop"), "got {:?}", multi_names);
+    }
+
+    #[test]
+    fn same_line_named_function_expression_deduplicates_nested_span() {
+        let named_expr = b"const run = function run() {};\n";
+        let named_sa = parse_bytes(named_expr, "typescript").expect("ts parse failed");
+        let named_fns = named_sa.functions.as_ref().expect("no ts functions");
+        let named_names: Vec<&str> = named_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(named_fns.len(), 1, "expected 1 function, got {:?}", named_names);
+        assert_eq!(named_names, vec!["run"]);
+    }
+
+    #[test]
+    fn same_line_two_classes_with_same_method_name_keep_both() {
         let ts_code = b"class First { run() { return 1; } } class Second { run() { return 2; } }\n";
         let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
         let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
@@ -633,6 +654,17 @@ class Worker:
         assert_eq!(rs_fns.len(), 2, "expected both same-line rust fns, got {:?}", rs_qns);
         assert!(rs_qns.contains(&("f", Some("a::f"))), "got {:?}", rs_qns);
         assert!(rs_qns.contains(&("f", Some("b::f"))), "got {:?}", rs_qns);
+    }
+
+    #[test]
+    fn lua_table_with_two_methods_keeps_both() {
+        let lua_code = b"local M = {\n  first = function() return 1 end,\n  second = function() return 2 end,\n}\n";
+        let lua_sa = parse_bytes(lua_code, "lua").expect("lua parse failed");
+        let lua_fns = lua_sa.functions.as_ref().expect("no lua functions");
+        let lua_names: Vec<&str> = lua_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(lua_fns.len(), 2, "expected 2 lua table methods, got {:?}", lua_names);
+        assert!(lua_names.contains(&"first"), "got {:?}", lua_names);
+        assert!(lua_names.contains(&"second"), "got {:?}", lua_names);
     }
 
     #[test]

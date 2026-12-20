@@ -10,8 +10,9 @@
 //!      2 = invalid `.sentrux/rules.toml`
 
 use super::arch::ArchReport;
-use super::types::{HealthReport, REPORT_SCHEMA_VERSION};
+use super::types::HealthReport;
 use crate::core::types::ImportEdge;
+use crate::REPORT_SCHEMA_VERSION;
 pub mod checks;
 #[cfg(test)]
 mod tests;

@@ -8,9 +8,6 @@
 
 use std::collections::HashMap;
 
-/// Schema version for structured JSON CLI reports (`check`, `debt`, `diagnostics`).
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
-
 // ── Thresholds are now per-language, read from LanguageProfile ──
 // See analysis/plugin/profile.rs for defaults (LanguageThresholds::default()).
 // Per-language overrides come from plugin.toml [thresholds].

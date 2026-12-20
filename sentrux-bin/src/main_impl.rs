@@ -566,6 +566,9 @@ enum CoveragePolicy {
     StrictJson,
     /// Advisory text commands and `--unresolved-internal`: warn on stderr and still produce output.
     WarnOnly,
+    /// Caller validates coverage after rendering (used by `check --format json` so it emits JSON
+    /// including `coverage` even when coverage fails, then exits non-zero).
+    Deferred,
 }
 
 /// Scan a directory for CLI commands and apply the command's coverage validation policy.
@@ -617,6 +620,7 @@ fn scan_for_cli(
                 eprintln!("{warning}");
             }
         }
+        CoveragePolicy::Deferred => {}
     }
 
     Ok(result)
@@ -720,7 +724,7 @@ fn run_check(
         OutputFormat::Text => CoveragePolicy::StrictGate,
         // For JSON output, still emit the report (including `coverage`) on coverage
         // failures and then exit non-zero.
-        OutputFormat::Json => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::Deferred,
     };
     let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
@@ -740,13 +744,15 @@ fn run_check(
             code
         }
         OutputFormat::Json => {
-            let coverage_failed = match result.coverage.validate_gate(path) {
-                Ok(()) => false,
-                Err(err) => {
-                    eprintln!("{err}");
-                    true
-                }
-            };
+            let mut coverage_failed = false;
+            if let Err(err) = result.coverage.validate_parse(path) {
+                eprintln!("{err}");
+                coverage_failed = true;
+            }
+            for err in result.coverage.gate_errors() {
+                eprintln!("{err}");
+                coverage_failed = true;
+            }
             let mut report = metrics::rules::build_check_report(&check, &health);
             if coverage_failed {
                 report.passed = false;

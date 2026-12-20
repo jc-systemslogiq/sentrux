@@ -11,7 +11,7 @@ use super::imports::{
     lang_uses_dot_separator, normalize_module_path,
 };
 use crate::core::types::{ClassInfo, FuncInfo};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Match classification for two-pass capture processing.
 #[derive(Clone, Copy, PartialEq)]
@@ -500,11 +500,17 @@ pub(super) fn process_func_def(
     fallback_node: tree_sitter::Node,
     pctx: &ParseContext<'_>,
     functions: &mut Vec<FuncInfo>,
-    func_set: &mut HashSet<(usize, usize)>,
+    func_spans: &mut HashMap<(String, u32), Vec<(usize, usize)>>,
 ) {
     let node = match_node.unwrap_or(fallback_node);
     let sl = node.start_position().row as u32 + 1;
-    if func_set.insert((node.start_byte(), node.end_byte())) {
+    let span = (node.start_byte(), node.end_byte());
+    let kept = func_spans.entry((name.clone(), sl)).or_default();
+    let is_duplicate = kept
+        .iter()
+        .any(|&(s, e)| (s <= span.0 && span.1 <= e) || (span.0 <= s && e <= span.1));
+    if !is_duplicate {
+        kept.push(span);
         let el = node.end_position().row as u32 + 1;
         let ln = el - sl + 1;
         let body = node.utf8_text(pctx.content).unwrap_or("");

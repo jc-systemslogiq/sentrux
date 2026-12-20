@@ -873,7 +873,7 @@ reason = "soft boundary"
         assert!(result.violations.iter().all(|v| v.severity == Severity::Warning));
 
         let json_report = build_check_report(&result, &health);
-        assert_eq!(json_report.schema_version, crate::metrics::REPORT_SCHEMA_VERSION);
+        assert_eq!(json_report.schema_version, crate::REPORT_SCHEMA_VERSION);
         assert!(json_report.passed);
         assert_eq!(json_report.error_count, 0);
         assert_eq!(json_report.warning_count, 2);
