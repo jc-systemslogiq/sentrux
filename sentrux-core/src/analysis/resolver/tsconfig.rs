@@ -1524,25 +1524,27 @@ fn resolve_package_target_path(
     let cleaned = raw_target.trim().replace('\\', "/");
     let stripped = cleaned.trim_start_matches("./");
 
-    let mut probes: Vec<String> = Vec::new();
+    // `(path, is_ts)`: the source of a build output is looked up as TypeScript first, also for a
+    // JavaScript importer, because `dist/x.js` is compiled from `src/x.ts`.
+    let mut probes: Vec<(String, bool)> = Vec::new();
     let build_rest = stripped
         .strip_prefix("dist/")
         .or_else(|| stripped.strip_prefix("build/"))
         .or_else(|| stripped.strip_prefix("out/"));
     if let Some(rest) = build_rest {
         // For compiled output dirs, prefer `src/` source before compiled output or root fallback.
-        probes.push(format!("src/{rest}"));
-        probes.push(stripped.to_string());
-        probes.push(rest.to_string());
+        probes.push((format!("src/{rest}"), true));
+        probes.push((stripped.to_string(), is_ts));
+        probes.push((rest.to_string(), true));
     } else if let Some(rest) = stripped.strip_prefix("lib/") {
-        probes.push(stripped.to_string());
-        probes.push(format!("src/{rest}"));
-        probes.push(rest.to_string());
+        probes.push((stripped.to_string(), is_ts));
+        probes.push((format!("src/{rest}"), true));
+        probes.push((rest.to_string(), true));
     } else {
-        probes.push(stripped.to_string());
+        probes.push((stripped.to_string(), is_ts));
     }
 
-    for probe in probes {
+    for (probe, is_ts) in probes {
         let candidate = join_repo_dir(pkg_dir, &probe);
         let Some(norm) = normalize_repo_relative(&candidate) else {
             continue;
@@ -2899,6 +2901,7 @@ mod tests {
                 ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
                 "./ops": { "types": "./dist/ops/index.d.ts", "import": "./dist/ops/index.js" },
                 "./utils/*": { "import": "./dist/utils/*.js" },
+                "./tools/*": { "import": "./dist/utils/*.js" },
                 "./utils/private/*": null
               }
             }"#,
@@ -2916,6 +2919,7 @@ mod tests {
                     "@acme/kit/internal",
                 ],
             ),
+            ts_file("apps/web/scripts/check.mjs", &["@acme/kit/tools/format"]),
             ts_file("packages/kit/src/index.ts", &[]),
             ts_file("packages/kit/src/ops/index.ts", &[]),
             ts_file("packages/kit/src/utils/format.ts", &[]),
@@ -2930,6 +2934,10 @@ mod tests {
         assert!(targets.contains("packages/kit/src/index.ts"));
         assert!(targets.contains("packages/kit/src/ops/index.ts"));
         assert!(targets.contains("packages/kit/src/utils/format.ts"));
+
+        // A JavaScript importer reaches the TypeScript source of the build output too.
+        assert!(gr.import_edges.iter().any(|e| e.from_file == "apps/web/scripts/check.mjs"
+            && e.to_file == "packages/kit/src/utils/format.ts"));
 
         let unresolved_specs: HashSet<&str> = gr
             .unresolved_internal
