@@ -277,6 +277,136 @@ impl TsJsResolver {
             .unwrap_or(&[])
     }
 
+    /// Copy any generated `tsconfig.json` / `jsconfig.json` `extends` targets that are
+    /// missing in `temp_root` (a materialized copy of a git commit) from `workdir` when
+    /// present there. Loops to support chained generated configs (up to 16 rounds).
+    /// Returns the sorted list of repo-relative paths copied from `workdir`.
+    pub(crate) fn copy_missing_extends_from_workdir(
+        temp_root: &Path,
+        workdir: &Path,
+        active_rel_paths: &[String],
+    ) -> Vec<String> {
+        let mut ts_js_dirs: Vec<String> = active_rel_paths
+            .iter()
+            .filter(|rel| {
+                let lang = crate::analysis::scanner::common::detect_lang(Path::new(rel));
+                is_ts_js_lang(&lang)
+            })
+            .map(|rel| {
+                Path::new(rel)
+                    .parent()
+                    .map(|p| normalize_slashes(&p.to_string_lossy()))
+                    .unwrap_or_default()
+            })
+            .collect();
+        ts_js_dirs.sort_unstable();
+        ts_js_dirs.dedup();
+        if ts_js_dirs.is_empty() {
+            return Vec::new();
+        }
+
+        let workdir_canon = match workdir.canonicalize() {
+            Ok(p) => p,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut copied: BTreeSet<String> = BTreeSet::new();
+        for _round in 0..16 {
+            let workspace_packages = discover_workspace_packages(temp_root);
+            let mut dir_to_pkg_dir: HashMap<String, Option<String>> = HashMap::new();
+            let mut pkg_local_deps: HashMap<String, Vec<LocalPackage>> = HashMap::new();
+            let mut configs: HashMap<String, ResolvedTsConfig> = HashMap::new();
+            let mut raw_cache: HashMap<String, Option<RawTsConfig>> = HashMap::new();
+
+            for dir in &ts_js_dirs {
+                let pkg_dir = find_nearest_package_dir(dir, temp_root, &mut dir_to_pkg_dir);
+                if let Some(ref pdir) = pkg_dir {
+                    pkg_local_deps
+                        .entry(pdir.clone())
+                        .or_insert_with(|| load_package_local_deps(pdir, temp_root, &workspace_packages));
+                }
+                if let Some(cfg_rel) = find_nearest_config_file(dir, temp_root) {
+                    load_tsconfig_into_cache(
+                        &cfg_rel,
+                        temp_root,
+                        &workspace_packages,
+                        &mut dir_to_pkg_dir,
+                        &mut pkg_local_deps,
+                        &mut raw_cache,
+                        &mut configs,
+                    );
+                }
+            }
+
+            let ref_targets: Vec<(String, String)> = configs
+                .values()
+                .flat_map(|cfg| {
+                    cfg.references
+                        .iter()
+                        .map(move |r| (cfg.config_dir.clone(), r.clone()))
+                })
+                .collect();
+            for (cfg_dir, ref_path) in ref_targets {
+                if let Some(target_rel) = resolve_tsconfig_reference(&cfg_dir, &ref_path, temp_root) {
+                    load_tsconfig_into_cache(
+                        &target_rel,
+                        temp_root,
+                        &workspace_packages,
+                        &mut dir_to_pkg_dir,
+                        &mut pkg_local_deps,
+                        &mut raw_cache,
+                        &mut configs,
+                    );
+                }
+            }
+
+            let missing_paths: BTreeSet<String> = configs
+                .values()
+                .flat_map(|cfg| cfg.missing_paths.iter().cloned())
+                .collect();
+
+            let mut copied_this_round = 0usize;
+            for missing_path in missing_paths {
+                let Some(safe_missing) = normalize_repo_relative(Path::new(&missing_path)) else {
+                    continue;
+                };
+                let Some(found_rel) = probe_tsconfig_file(Path::new(&safe_missing), workdir) else {
+                    continue;
+                };
+                let Some(safe_found) = normalize_repo_relative(Path::new(&found_rel)) else {
+                    continue;
+                };
+                let src = workdir.join(&safe_found);
+                let dst = temp_root.join(&safe_found);
+                if dst.exists() || !src.is_file() {
+                    continue;
+                }
+                // Refuse symlinks escaping the repository working tree.
+                let Ok(src_canon) = src.canonicalize() else {
+                    continue;
+                };
+                if !src_canon.starts_with(&workdir_canon) {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+                if std::fs::copy(&src, &dst).is_ok() {
+                    copied.insert(safe_found);
+                    copied_this_round += 1;
+                }
+            }
+
+            if copied_this_round == 0 {
+                break;
+            }
+        }
+
+        copied.into_iter().collect()
+    }
+
     /// Aggregate all missing local/workspace `extends` targets across loaded configs,
     /// attaching the count of bare imports that resolved to nothing under each target.
     pub(crate) fn build_missing_tsconfig_extends(

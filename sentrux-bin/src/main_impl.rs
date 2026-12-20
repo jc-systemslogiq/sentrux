@@ -114,6 +114,25 @@ enum Command {
         path: String,
     },
 
+    /// Compare two versions of a git repository (`--base <ref> [head]` or `<refA>..<refB>`)
+    Compare {
+        /// Base git ref to compare against (alternative to `<base>..<head>`)
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Optional head git ref (with --base) or `<base>..<head>` range; omit for working tree
+        #[arg(value_name = "HEAD_OR_RANGE")]
+        target: Option<String>,
+
+        /// Repository directory to compare
+        #[arg(long, short = 'C', default_value = ".")]
+        path: String,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
     /// Compare two complete JSON reports (pure report diff)
     CompareReports {
         /// Path to the base JSON report
@@ -333,6 +352,9 @@ pub fn run() -> eframe::Result<()> {
         }
         Some(Command::Gate { save, path }) => {
             std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
+        }
+        Some(Command::Compare { base, target, path, format }) => {
+            std::process::exit(run_compare(base, target, &path, format, cli.tracked_only));
         }
         Some(Command::CompareReports { base, head, renames, format }) => {
             std::process::exit(run_compare_reports(&base, &head, renames.as_deref(), format));
@@ -1357,6 +1379,99 @@ fn print_cycles(title: &str, cycles: &[metrics::CycleDetail], limit: usize) {
 fn print_more_count(total: usize, limit: usize) {
     if total > limit {
         println!("  ... {} more", total - limit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compare (git-backed two-version comparison)
+// ---------------------------------------------------------------------------
+
+fn parse_compare_refs(
+    base: Option<String>,
+    target: Option<String>,
+) -> Result<(String, Option<String>), String> {
+    match (base, target) {
+        (Some(base_ref), Some(head_ref)) => {
+            if base_ref.contains("..") || head_ref.contains("..") {
+                return Err(
+                    "do not combine `--base` with a `..` range; use either `--base <ref> [head]` or `<refA>..<refB>`"
+                        .to_string(),
+                );
+            }
+            if base_ref.trim().is_empty() || head_ref.trim().is_empty() {
+                return Err("base and head refs must be non-empty".to_string());
+            }
+            Ok((base_ref, Some(head_ref)))
+        }
+        (Some(base_ref), None) => {
+            if base_ref.contains("..") {
+                return Err(
+                    "do not pass a `..` range to `--base`; pass `<refA>..<refB>` as a positional argument"
+                        .to_string(),
+                );
+            }
+            if base_ref.trim().is_empty() {
+                return Err("base ref must be non-empty".to_string());
+            }
+            Ok((base_ref, None))
+        }
+        (None, Some(range)) => {
+            if range.contains("...") {
+                return Err(
+                    "triple-dot `...` ranges are not supported; use `<refA>..<refB>` or `--base <ref> [head]`"
+                        .to_string(),
+                );
+            }
+            let Some((left, right)) = range.split_once("..") else {
+                return Err(format!(
+                    "expected `--base <ref> [head]` or `<refA>..<refB>`, got `{range}`"
+                ));
+            };
+            if left.trim().is_empty() {
+                return Err(format!("missing base ref in range `{range}`"));
+            }
+            let head = if right.trim().is_empty() {
+                None
+            } else {
+                Some(right.to_string())
+            };
+            Ok((left.to_string(), head))
+        }
+        (None, None) => Err(
+            "missing refs: pass `--base <ref> [head]` or `<refA>..<refB>`".to_string(),
+        ),
+    }
+}
+
+fn run_compare(
+    base: Option<String>,
+    target: Option<String>,
+    path: &str,
+    format: OutputFormat,
+    tracked_only: bool,
+) -> i32 {
+    let (base_ref, head_ref) = match parse_compare_refs(base, target) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 2;
+        }
+    };
+
+    let req = analysis::compare_git::GitCompareRequest {
+        repo_path: std::path::PathBuf::from(path),
+        base_ref,
+        head_ref,
+        tracked_only,
+        limits: cli_scan_limits(),
+    };
+
+    match analysis::compare_git::run_git_compare(&req) {
+        Ok(report) => emit_compare_output(&report, format),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            2
+        }
     }
 }
 
