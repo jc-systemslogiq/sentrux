@@ -41,4 +41,4 @@ The `--remove-edge` and `--move-file` flags use `left:right` pairs and are inten
 
 ## Repo Setup
 
-Use `.sentrux/exclude` for generated, archived, vendored, or retired paths. Use `.sentrux/rules.toml` for boundaries and baseline-oriented thresholds. Keep `sentrux gate` strict for regressions and keep `sentrux debt` advisory so existing debt remains visible without blocking every build.
+Use `.sentrux/exclude` for generated, archived, vendored, or retired paths. `sentrux compare` applies the exclude list of the base to both sides, so a change cannot hide its own files; an edit to the list counts from the next comparison on. Use `.sentrux/rules.toml` for boundaries and baseline-oriented thresholds. Keep `sentrux gate` strict for regressions and keep `sentrux debt` advisory so existing debt remains visible without blocking every build.
