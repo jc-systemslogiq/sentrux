@@ -73,10 +73,21 @@ pub struct FailedParseFile {
     pub language: String,
 }
 
+/// A missing local or workspace `tsconfig.json` / `jsconfig.json` `extends` target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingTsConfigExtends {
+    /// Expected repo-relative path to the missing parent config.
+    pub missing_path: String,
+    /// Repo-relative paths of config files that depend on this missing target.
+    pub needed_by: Vec<String>,
+    /// Number of bare imports from files governed by those configs that resolved to nothing.
+    pub unresolved_bare_imports: usize,
+}
+
 /// Coverage metrics collected during a directory scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanCoverage {
-    /// Total files collected by the scanner (after excludes, ignored extensions, size limits).
+    /// Total files collected by the scanner (including files skipped for size limits).
     pub files_found: usize,
     /// Total analyzable source files successfully parsed into a syntax tree.
     pub files_parsed: usize,
@@ -94,6 +105,15 @@ pub struct ScanCoverage {
     /// Files where the tree-sitter parser returned no syntax tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_files: Vec<FailedParseFile>,
+    /// Files skipped because they exceeded the file size or parse size limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_large_files: Vec<String>,
+    /// True when the scan hit the `MAX_FILES` (100,000) file cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_cap_reached: bool,
+    /// Missing local or workspace `tsconfig.json` / `jsconfig.json` `extends` targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_tsconfig_extends: Vec<MissingTsConfigExtends>,
 }
 
 /// Error returned when a CLI scan cannot be trusted to pass.
@@ -114,6 +134,13 @@ pub enum ScanCoverageError {
         scan_path: String,
         source_files_found: usize,
         files_skipped: usize,
+    },
+    MissingTsConfigExtends {
+        missing: Vec<MissingTsConfigExtends>,
+    },
+    FileCapReached {
+        max_files: usize,
+        files_found: usize,
     },
 }
 
@@ -144,9 +171,14 @@ impl fmt::Display for ScanCoverageError {
                 }
                 writeln!(f)?;
                 writeln!(f, "How to resolve:")?;
+                let install_cmd = if missing.len() == 1 {
+                    format!("sentrux plugin add {}", missing[0].language)
+                } else {
+                    "sentrux plugin add <language>".to_string()
+                };
                 writeln!(
                     f,
-                    "  1. Install the grammar (e.g. `sentrux plugin add <language>` or place the compiled grammar at the expected path above), or"
+                    "  1. Install the grammar (e.g. `{install_cmd}` or `sentrux plugin add-standard`, or place the compiled grammar at the expected path above), or"
                 )?;
                 write!(f, "  2. Exclude those files in `.sentrux/exclude`.")
             }
@@ -181,6 +213,34 @@ impl fmt::Display for ScanCoverageError {
                     "Error: no files could be parsed in {scan_path} ({source_files_found} source file(s) found, {files_skipped} skipped)."
                 )
             }
+            ScanCoverageError::MissingTsConfigExtends { missing } => {
+                writeln!(f, "Error: missing tsconfig extends target(s):")?;
+                for item in missing {
+                    let noun = if item.unresolved_bare_imports == 1 {
+                        "bare import"
+                    } else {
+                        "bare imports"
+                    };
+                    writeln!(
+                        f,
+                        "  - {} (needed by {}; {} {} resolved to nothing)",
+                        item.missing_path,
+                        item.needed_by.join(", "),
+                        item.unresolved_bare_imports,
+                        noun
+                    )?;
+                }
+                write!(
+                    f,
+                    "\nTo resolve: generate it or fix the path in the config(s) above."
+                )
+            }
+            ScanCoverageError::FileCapReached { max_files, files_found } => {
+                write!(
+                    f,
+                    "Error: file cap reached ({max_files} files; {files_found} found) — scan results are incomplete. Exclude generated or vendor directories in `.sentrux/exclude`."
+                )
+            }
         }
     }
 }
@@ -196,9 +256,19 @@ fn write_failed_files_sample(f: &mut fmt::Formatter<'_>, failed_files: &[FailedP
     Ok(())
 }
 
+fn to_warning_message(err: &ScanCoverageError) -> String {
+    let text = err.to_string();
+    if let Some(rest) = text.strip_prefix("Error: ") {
+        format!("Warning: {rest}")
+    } else {
+        format!("Warning: {text}")
+    }
+}
+
 impl ScanCoverage {
-    /// Validate that the scan actually parsed every detected analyzable language cleanly.
-    pub fn validate(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+    /// Validate that every detected analyzable language has a loaded grammar and
+    /// files actually parsed cleanly (used by JSON reports and as the first stage of gates).
+    pub fn validate_parse(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
         if !self.missing_grammars.is_empty() {
             return Err(ScanCoverageError::MissingGrammars {
                 missing: self.missing_grammars.clone(),
@@ -224,6 +294,58 @@ impl ScanCoverage {
             });
         }
         Ok(())
+    }
+
+    /// Full gate validation for `check` and `gate`: parse coverage plus missing
+    /// tsconfig `extends` targets and the 100,000-file cap.
+    pub fn validate_gate(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+        self.validate_parse(scan_path)?;
+        if !self.missing_tsconfig_extends.is_empty() {
+            return Err(ScanCoverageError::MissingTsConfigExtends {
+                missing: self.missing_tsconfig_extends.clone(),
+            });
+        }
+        if self.file_cap_reached {
+            return Err(ScanCoverageError::FileCapReached {
+                max_files: MAX_FILES,
+                files_found: self.files_found,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate that the scan can be trusted for `check`/`gate`.
+    pub fn validate(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+        self.validate_gate(scan_path)
+    }
+
+    /// Non-parse gate warnings (missing tsconfig `extends` and file cap).
+    pub fn gate_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.missing_tsconfig_extends.is_empty() {
+            out.push(to_warning_message(
+                &ScanCoverageError::MissingTsConfigExtends {
+                    missing: self.missing_tsconfig_extends.clone(),
+                },
+            ));
+        }
+        if self.file_cap_reached {
+            out.push(to_warning_message(&ScanCoverageError::FileCapReached {
+                max_files: MAX_FILES,
+                files_found: self.files_found,
+            }));
+        }
+        out
+    }
+
+    /// All human-readable coverage warnings for advisory text commands.
+    pub fn warnings(&self, scan_path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Err(err) = self.validate_parse(scan_path) {
+            out.push(to_warning_message(&err));
+        }
+        out.extend(self.gate_warnings());
+        out
     }
 
     /// Format a compact single-line human-readable coverage summary.
@@ -257,7 +379,7 @@ impl ScanCoverage {
             String::new()
         };
 
-        if lang_parts.is_empty() {
+        let mut line = if lang_parts.is_empty() {
             format!(
                 "Coverage: {} found, {} parsed, {} skipped{}",
                 self.files_found, self.files_parsed, self.files_skipped, failed_part
@@ -271,7 +393,60 @@ impl ScanCoverage {
                 failed_part,
                 lang_parts.join(", ")
             )
+        };
+
+        if !self.skipped_large_files.is_empty() {
+            const MAX_LISTED: usize = 5;
+            let shown: Vec<&str> = self
+                .skipped_large_files
+                .iter()
+                .take(MAX_LISTED)
+                .map(|s| s.as_str())
+                .collect();
+            let extra = self.skipped_large_files.len().saturating_sub(MAX_LISTED);
+            if extra > 0 {
+                line.push_str(&format!(
+                    "; {} skipped (size limit): {} (+{} more)",
+                    self.skipped_large_files.len(),
+                    shown.join(", "),
+                    extra
+                ));
+            } else {
+                line.push_str(&format!(
+                    "; {} skipped (size limit): {}",
+                    self.skipped_large_files.len(),
+                    shown.join(", ")
+                ));
+            }
         }
+
+        if !self.missing_tsconfig_extends.is_empty() {
+            let parts: Vec<String> = self
+                .missing_tsconfig_extends
+                .iter()
+                .map(|m| {
+                    let noun = if m.unresolved_bare_imports == 1 {
+                        "unresolved bare import"
+                    } else {
+                        "unresolved bare imports"
+                    };
+                    format!(
+                        "{} (needed by {}, {} {})",
+                        m.missing_path,
+                        m.needed_by.join(", "),
+                        m.unresolved_bare_imports,
+                        noun
+                    )
+                })
+                .collect();
+            line.push_str(&format!("; missing tsconfig extends: {}", parts.join(", ")));
+        }
+
+        if self.file_cap_reached {
+            line.push_str(&format!("; file cap reached ({MAX_FILES} files)"));
+        }
+
+        line
     }
 }
 

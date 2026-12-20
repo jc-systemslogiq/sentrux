@@ -7,9 +7,9 @@
 //! Bare specifiers matching no alias, `baseUrl` file, or workspace package are treated
 //! as external dependencies — never matched against local files by suffix or folder.
 
-use crate::analysis::scanner::common::UnresolvedImportKind;
+use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImportKind};
 use crate::core::types::FileNode;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Fixed source extension order for TypeScript imports (never includes stylesheets).
@@ -42,18 +42,27 @@ const JS_INDEX_FILES: &[&str] = &[
     "index.d.ts",
 ];
 
-/// Extension substitution candidates when a `.js`/`.jsx`/`.mjs`/`.cjs` import
-/// does not exist literally (TypeScript ESM pattern). Never includes stylesheets.
-fn js_esm_substitutions(ext: &str, is_ts: bool) -> Option<&'static [&'static str]> {
+/// Condition preference order when reading `package.json` `"exports"` objects.
+const EXPORT_CONDITION_ORDER: &[&str] = &[
+    "source", "import", "default", "module", "require", "browser", "node", "types",
+];
+
+/// Extension candidate order when an import explicitly ends in `.js`/`.jsx`/`.mjs`/`.cjs`.
+///
+/// In TypeScript files, TypeScript source extensions are tried BEFORE the sibling JS file
+/// (e.g. `./panel.js` prefers `panel.ts` or `panel.tsx` over `panel.js`, `./mod.mjs` prefers
+/// `mod.mts` or `mod.ts` over `mod.mjs`, `./mod.cjs` prefers `mod.cts` or `mod.ts` over `mod.cjs`).
+/// In JavaScript files, the literal JS extension is tried first. Never includes stylesheets.
+fn js_esm_candidates(ext: &str, is_ts: bool) -> Option<&'static [&'static str]> {
     match (ext, is_ts) {
-        ("js", true) => Some(&["ts", "tsx", "mts", "cts", "d.ts", "jsx", "mjs", "cjs"]),
-        ("js", false) => Some(&["jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "d.ts"]),
-        ("jsx", true) => Some(&["tsx", "ts", "js"]),
-        ("jsx", false) => Some(&["js", "tsx", "ts"]),
-        ("mjs", true) => Some(&["mts", "ts", "d.mts", "js"]),
-        ("mjs", false) => Some(&["js", "mts", "ts"]),
-        ("cjs", true) => Some(&["cts", "ts", "d.cts", "js"]),
-        ("cjs", false) => Some(&["js", "cts", "ts"]),
+        ("js", true) => Some(&["ts", "tsx", "mts", "cts", "d.ts", "js", "jsx", "mjs", "cjs"]),
+        ("js", false) => Some(&["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "d.ts"]),
+        ("jsx", true) => Some(&["tsx", "ts", "d.ts", "jsx", "js"]),
+        ("jsx", false) => Some(&["jsx", "js", "tsx", "ts"]),
+        ("mjs", true) => Some(&["mts", "ts", "d.mts", "mjs", "js"]),
+        ("mjs", false) => Some(&["mjs", "js", "mts", "ts"]),
+        ("cjs", true) => Some(&["cts", "ts", "d.cts", "cjs", "js"]),
+        ("cjs", false) => Some(&["cjs", "js", "cts", "ts"]),
         _ => None,
     }
 }
@@ -67,27 +76,68 @@ pub(crate) enum TsJsResolution {
     UnresolvedInternal(UnresolvedImportKind),
 }
 
-/// A workspace package discovered from a `package.json` in the scanned repository.
+/// Parsed `package.json` `"exports"` field.
 #[derive(Debug, Clone)]
-pub(crate) struct WorkspacePackage {
+pub(crate) struct PackageExports {
+    entries: Vec<ExportEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct ExportEntry {
+    key: String,
+    prefix: String,
+    /// `None` for an exact subpath key; `Some(suffix)` for a single-`*` pattern.
+    suffix: Option<String>,
+    /// Resolved target paths in condition priority order, or `None` when blocked by `null`.
+    targets: Option<Vec<String>>,
+}
+
+/// A local package resolvable by package name: either a workspace member or a
+/// `file:`/`link:`/`workspace:` dependency of an importing package.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalPackage {
     pub name: String,
-    /// Repo-relative directory containing this package's `package.json` (`""` for root).
+    /// Repo-relative directory containing this package (`""` for root).
     pub dir: String,
     /// Optional entry point paths from `source`, `main`, `module` (relative to `dir`).
     pub entry_candidates: Vec<String>,
+    /// Parsed `package.json` `"exports"` map, if present.
+    pub exports: Option<PackageExports>,
 }
 
-/// A single `compilerOptions.paths` entry with its declaration anchor.
+/// Raw `compilerOptions.paths` entry before anchor finalization.
+#[derive(Debug, Clone)]
+struct RawPathEntry {
+    pattern: String,
+    replacements: Vec<String>,
+}
+
+/// Intermediate tsconfig data collected recursively through `extends` chains before
+/// anchoring `paths` to the final effective `baseUrl` (or declaring config dir).
+#[derive(Debug, Clone)]
+struct RawTsConfig {
+    config_dir: String,
+    /// `(raw_base_url, declaring_config_dir)`
+    raw_base_url: Option<(String, String)>,
+    /// `(raw_entries, declaring_config_dir)`; `Some` when any config in the chain declared `paths`.
+    raw_paths: Option<(Vec<RawPathEntry>, String)>,
+    files_list: Option<Vec<String>>,
+    include_list: Option<Vec<String>>,
+    exclude_list: Option<Vec<String>>,
+    references: Vec<String>,
+    /// `(missing_path, needed_by_config_rel)` pairs encountered while loading this config.
+    missing_extends: Vec<(String, String)>,
+}
+
+/// A single `compilerOptions.paths` entry with its finalized anchor directory.
 #[derive(Debug, Clone)]
 struct TsPathEntry {
     pattern: String,
     prefix: String,
     suffix: Option<String>, // None = exact match (no `*`); Some(sfx) = wildcard `prefix*sfx`
     replacements: Vec<String>,
-    /// Base directory (repo-relative) used when no overriding `baseUrl` is in effect.
+    /// Base directory (repo-relative) for non-`${configDir}` replacements.
     anchor_dir: String,
-    /// True if `anchor_dir` came from an explicit `baseUrl` in the declaring config.
-    anchored_by_base_url: bool,
 }
 
 /// Resolved configuration from a governing `tsconfig.json` / `jsconfig.json`.
@@ -97,7 +147,7 @@ struct ResolvedTsConfig {
     config_dir: String,
     /// Repo-relative resolved `baseUrl`, if explicitly configured.
     base_url: Option<String>,
-    /// Merged `paths` entries (sorted: exact first, then longest prefix, then longest suffix).
+    /// Effective `paths` entries (sorted: exact first, then longest prefix, then longest suffix).
     paths: Vec<TsPathEntry>,
     /// Raw `files`, `include`, `exclude` fields for solution-style `references` matching.
     files_list: Option<Vec<String>>,
@@ -105,12 +155,21 @@ struct ResolvedTsConfig {
     exclude_list: Option<Vec<String>>,
     /// Referenced project config paths (`"references": [{ "path": "..." }]`).
     references: Vec<String>,
+    /// `(missing_path, needed_by_config_rel)` pairs for broken local/workspace `extends`.
+    missing_extends: Vec<(String, String)>,
+    /// Sorted unique missing `extends` paths affecting files governed by this config.
+    missing_paths: Vec<String>,
 }
 
 /// Immutable per-scan resolver state for TypeScript and JavaScript files.
 pub(crate) struct TsJsResolver {
-    workspace_packages: Vec<WorkspacePackage>,
-    /// Map from canonical/normalized config path (relative to scan_root) -> ResolvedTsConfig.
+    /// Packages matched by root `package.json` `workspaces` or `pnpm-workspace.yaml`.
+    workspace_packages: Vec<LocalPackage>,
+    /// Map from repo-relative directory -> nearest enclosing directory with a `package.json`.
+    dir_to_pkg_dir: HashMap<String, Option<String>>,
+    /// Map from importing package dir -> its `file:`/`link:`/`workspace:` local dependencies.
+    pkg_local_deps: HashMap<String, Vec<LocalPackage>>,
+    /// Map from normalized config path (relative to scan_root) -> ResolvedTsConfig.
     configs: HashMap<String, ResolvedTsConfig>,
     /// Map from repo-relative directory -> nearest governing config key in `configs`.
     dir_to_config: HashMap<String, Option<String>>,
@@ -121,9 +180,11 @@ impl TsJsResolver {
     pub(crate) fn new(
         files: &[&FileNode],
         scan_root: &Path,
-        project_map: &HashMap<String, String>,
+        _project_map: &HashMap<String, String>,
     ) -> Self {
-        let workspace_packages = discover_workspace_packages(files, scan_root, project_map);
+        let workspace_packages = discover_workspace_packages(scan_root);
+        let mut dir_to_pkg_dir: HashMap<String, Option<String>> = HashMap::new();
+        let mut pkg_local_deps: HashMap<String, Vec<LocalPackage>> = HashMap::new();
         let mut configs: HashMap<String, ResolvedTsConfig> = HashMap::new();
         let mut dir_to_config: HashMap<String, Option<String>> = HashMap::new();
 
@@ -141,6 +202,16 @@ impl TsJsResolver {
         ts_js_dirs.sort_unstable();
         ts_js_dirs.dedup();
 
+        // Discover nearest enclosing package.json and its `file:`/`link:`/`workspace:` deps.
+        for dir in &ts_js_dirs {
+            let pkg_dir = find_nearest_package_dir(dir, scan_root, &mut dir_to_pkg_dir);
+            if let Some(ref pdir) = pkg_dir {
+                pkg_local_deps
+                    .entry(pdir.clone())
+                    .or_insert_with(|| load_package_local_deps(pdir, scan_root, &workspace_packages));
+            }
+        }
+
         // Walk up from each directory to locate its nearest tsconfig.json / jsconfig.json.
         for dir in ts_js_dirs {
             if dir_to_config.contains_key(&dir) {
@@ -152,6 +223,8 @@ impl TsJsResolver {
                     cfg_rel,
                     scan_root,
                     &workspace_packages,
+                    &mut dir_to_pkg_dir,
+                    &mut pkg_local_deps,
                     &mut configs,
                 );
             }
@@ -173,6 +246,8 @@ impl TsJsResolver {
                     &target_rel,
                     scan_root,
                     &workspace_packages,
+                    &mut dir_to_pkg_dir,
+                    &mut pkg_local_deps,
                     &mut configs,
                 );
             }
@@ -180,9 +255,48 @@ impl TsJsResolver {
 
         Self {
             workspace_packages,
+            dir_to_pkg_dir,
+            pkg_local_deps,
             configs,
             dir_to_config,
         }
+    }
+
+    /// Return the missing local/workspace `extends` paths affecting the governing config
+    /// of `file_rel` (empty when the governing config has no missing `extends`).
+    pub(crate) fn missing_extends_paths_for_file(&self, file_rel: &str) -> &[String] {
+        self.governing_config_for_file(file_rel)
+            .map(|cfg| cfg.missing_paths.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Aggregate all missing local/workspace `extends` targets across loaded configs,
+    /// attaching the count of bare imports that resolved to nothing under each target.
+    pub(crate) fn build_missing_tsconfig_extends(
+        &self,
+        unresolved_bare_counts: &HashMap<String, usize>,
+    ) -> Vec<MissingTsConfigExtends> {
+        let mut by_missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for cfg in self.configs.values() {
+            for (missing_path, needed_by) in &cfg.missing_extends {
+                by_missing
+                    .entry(missing_path.clone())
+                    .or_default()
+                    .insert(needed_by.clone());
+            }
+        }
+
+        by_missing
+            .into_iter()
+            .map(|(missing_path, needed_set)| MissingTsConfigExtends {
+                unresolved_bare_imports: unresolved_bare_counts
+                    .get(&missing_path)
+                    .copied()
+                    .unwrap_or(0),
+                missing_path,
+                needed_by: needed_set.into_iter().collect(),
+            })
+            .collect()
     }
 
     /// Resolve a single TS/JS import specifier deterministically.
@@ -224,7 +338,6 @@ impl TsJsResolver {
                     if let Some(norm) = resolve_path_replacement(
                         &substituted,
                         &cfg.config_dir,
-                        cfg.base_url.as_deref(),
                         entry,
                     ) {
                         let repl_dir_only = dir_only || substituted.ends_with('/');
@@ -240,10 +353,10 @@ impl TsJsResolver {
                     }
                 }
 
-                // If `paths` matched a workspace package alias but missed (e.g. root vs src),
-                // give workspace resolution a chance before reporting unresolved.
+                // If `paths` matched a local/workspace package alias but missed,
+                // give local/workspace package resolution a chance before reporting unresolved.
                 if let Some(res) =
-                    self.try_resolve_workspace(specifier, file, known_files, is_ts, dir_only)
+                    self.try_resolve_local_package(specifier, file, known_files, is_ts, dir_only)
                 {
                     if matches!(res, TsJsResolution::Resolved(_) | TsJsResolution::SelfImport) {
                         return res;
@@ -283,9 +396,10 @@ impl TsJsResolver {
             }
         }
 
-        // 3. Workspace package imports (by `package.json` name)
+        // 3. Local package imports (importing package's `file:`/`link:`/`workspace:` deps,
+        //    then workspace members declared by root `workspaces` / `pnpm-workspace.yaml`).
         if let Some(res) =
-            self.try_resolve_workspace(specifier, file, known_files, is_ts, dir_only)
+            self.try_resolve_local_package(specifier, file, known_files, is_ts, dir_only)
         {
             return res;
         }
@@ -294,7 +408,21 @@ impl TsJsResolver {
         TsJsResolution::External
     }
 
-    fn try_resolve_workspace(
+    fn local_deps_for_file(&self, file_rel: &str) -> &[LocalPackage] {
+        let dir = Path::new(file_rel)
+            .parent()
+            .map(|p| normalize_slashes(&p.to_string_lossy()))
+            .unwrap_or_default();
+        let Some(Some(pkg_dir)) = self.dir_to_pkg_dir.get(&dir) else {
+            return &[];
+        };
+        self.pkg_local_deps
+            .get(pkg_dir)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn try_resolve_local_package(
         &self,
         specifier: &str,
         file: &FileNode,
@@ -302,68 +430,23 @@ impl TsJsResolver {
         is_ts: bool,
         dir_only: bool,
     ) -> Option<TsJsResolution> {
-        for pkg in &self.workspace_packages {
-            if specifier == pkg.name {
-                // Exact workspace package import
-                for entry in &pkg.entry_candidates {
-                    let candidate = join_repo_dir(&pkg.dir, entry);
-                    if let Some(norm) = normalize_repo_relative(&candidate) {
-                        if let Some(target) = resolve_ts_js_path(&norm, known_files, is_ts, false)
-                        {
-                            return Some(if target == file.path {
-                                TsJsResolution::SelfImport
-                            } else {
-                                TsJsResolution::Resolved(target)
-                            });
-                        }
-                    }
-                }
-                for dir_candidate in [join_repo_dir(&pkg.dir, "src"), PathBuf::from(&pkg.dir)] {
-                    if let Some(norm) = normalize_repo_relative(&dir_candidate) {
-                        if let Some(target) = resolve_ts_js_path(&norm, known_files, is_ts, true) {
-                            return Some(if target == file.path {
-                                TsJsResolution::SelfImport
-                            } else {
-                                TsJsResolution::Resolved(target)
-                            });
-                        }
-                    }
-                }
-                return Some(TsJsResolution::UnresolvedInternal(
-                    UnresolvedImportKind::Workspace,
-                ));
-            }
+        let local_deps = self.local_deps_for_file(&file.path);
 
-            if let Some(subpath) = specifier
-                .strip_prefix(pkg.name.as_str())
-                .and_then(|rest| rest.strip_prefix('/'))
-            {
-                if subpath.is_empty() {
-                    continue;
-                }
-                // Try package root first, then `<pkg>/src/<subpath>`.
-                let probes = [
-                    join_repo_dir(&pkg.dir, subpath),
-                    join_repo_dir(&pkg.dir, &format!("src/{subpath}")),
-                ];
-                for candidate in probes {
-                    if let Some(norm) = normalize_repo_relative(&candidate) {
-                        if let Some(target) =
-                            resolve_ts_js_path(&norm, known_files, is_ts, dir_only)
-                        {
-                            return Some(if target == file.path {
-                                TsJsResolution::SelfImport
-                            } else {
-                                TsJsResolution::Resolved(target)
-                            });
-                        }
-                    }
-                }
-                return Some(TsJsResolution::UnresolvedInternal(
-                    UnresolvedImportKind::Workspace,
-                ));
-            }
+        // Prefer the importing package's explicit `file:`/`link:`/`workspace:` dependencies
+        // before repo-wide workspace members (handles local aliases cleanly).
+        if let Some((pkg, subpath)) = match_package_specifier(specifier, local_deps)
+            .or_else(|| match_package_specifier(specifier, &self.workspace_packages))
+        {
+            return Some(resolve_within_local_package(
+                pkg,
+                subpath,
+                file,
+                known_files,
+                is_ts,
+                dir_only,
+            ));
         }
+
         None
     }
 
@@ -403,7 +486,7 @@ pub(crate) fn is_ts_js_lang(lang: &str) -> bool {
     lang == "typescript" || lang == "javascript"
 }
 
-fn is_relative_specifier(specifier: &str) -> bool {
+pub(crate) fn is_relative_specifier(specifier: &str) -> bool {
     specifier == "."
         || specifier == ".."
         || specifier.starts_with("./")
@@ -450,7 +533,11 @@ pub(crate) fn normalize_repo_relative(path: &Path) -> Option<String> {
 
 /// Resolve a normalized repo-relative target path for TypeScript or JavaScript
 /// using a fixed, deterministic order of source extensions and directory index files.
-/// Never resolves an extensionless or `.js` import to a stylesheet (`.css`, `.scss`).
+///
+/// For TypeScript files, explicit `.js`/`.jsx`/`.mjs`/`.cjs` specifiers prefer the
+/// corresponding TypeScript source file (e.g. `.ts`/`.tsx`/`.mts`/`.cts`) over a sibling
+/// `.js`/`.mjs`/`.cjs` file. Never resolves an extensionless or JS-extension import to
+/// a stylesheet (`.css`, `.scss`).
 pub(crate) fn resolve_ts_js_path(
     target_rel: &str,
     known_files: &HashSet<&str>,
@@ -461,24 +548,26 @@ pub(crate) fn resolve_ts_js_path(
     let index_files = if is_ts { TS_INDEX_FILES } else { JS_INDEX_FILES };
 
     if !directory_only && !target_rel.is_empty() {
-        // 1. Exact match (handles explicit `.ts`, `.tsx`, `.js`, `.css`, `.vue`, `.json`, etc.)
-        if known_files.contains(target_rel) {
-            return Some(target_rel.to_string());
-        }
-
-        // 2. JS ESM extension substitution (`.js` -> `.ts`/`.tsx`/..., never `.css`)
+        // 1. JS ESM explicit extensions (`.js`, `.jsx`, `.mjs`, `.cjs`):
+        //    In TS files, try TS source extensions BEFORE the literal JS file.
+        //    In JS files, try the literal JS extension first, then fallbacks.
         let filename = target_rel.rsplit('/').next().unwrap_or(target_rel);
         if let Some((_, ext)) = filename.rsplit_once('.') {
-            if let Some(subs) = js_esm_substitutions(ext, is_ts) {
+            if let Some(candidates) = js_esm_candidates(ext, is_ts) {
                 let stem = &target_rel[..target_rel.len() - ext.len() - 1];
-                for sub_ext in subs {
-                    let candidate = format!("{stem}.{sub_ext}");
+                for cand_ext in candidates {
+                    let candidate = format!("{stem}.{cand_ext}");
                     if known_files.contains(candidate.as_str()) {
                         return Some(candidate);
                     }
                 }
                 return None;
             }
+        }
+
+        // 2. Exact match (handles explicit `.ts`, `.tsx`, `.css`, `.vue`, `.json`, etc.)
+        if known_files.contains(target_rel) {
+            return Some(target_rel.to_string());
         }
 
         // 3. Extensionless or dotted-stem source file (e.g. `./Panel`, `./user.service`)
@@ -643,26 +732,86 @@ fn find_nearest_config_file(start_dir: &str, scan_root: &Path) -> Option<String>
 fn load_tsconfig_into_cache(
     config_rel: &str,
     scan_root: &Path,
-    workspace_packages: &[WorkspacePackage],
+    workspace_packages: &[LocalPackage],
+    dir_to_pkg_dir: &mut HashMap<String, Option<String>>,
+    pkg_local_deps: &mut HashMap<String, Vec<LocalPackage>>,
     cache: &mut HashMap<String, ResolvedTsConfig>,
 ) {
     if cache.contains_key(config_rel) {
         return;
     }
     let mut visiting = HashSet::new();
-    if let Some(resolved) =
-        load_tsconfig_recursive(config_rel, scan_root, workspace_packages, &mut visiting)
-    {
-        cache.insert(config_rel.to_string(), resolved);
+    if let Some(raw) = load_tsconfig_recursive(
+        config_rel,
+        scan_root,
+        workspace_packages,
+        dir_to_pkg_dir,
+        pkg_local_deps,
+        &mut visiting,
+    ) {
+        cache.insert(config_rel.to_string(), finalize_tsconfig(raw));
     }
+}
+
+fn finalize_tsconfig(raw: RawTsConfig) -> ResolvedTsConfig {
+    let base_url = raw
+        .raw_base_url
+        .as_ref()
+        .and_then(|(raw_bu, decl_dir)| resolve_config_dir_path(raw_bu, decl_dir, &raw.config_dir));
+
+    let mut paths = Vec::new();
+    if let Some((raw_entries, paths_decl_dir)) = raw.raw_paths {
+        // TypeScript: when `baseUrl` is in effect anywhere in the merged config,
+        // `paths` resolves relative to that effective `baseUrl`; otherwise relative
+        // to the directory of the tsconfig that declared `paths`.
+        let anchor_dir = base_url.clone().unwrap_or(paths_decl_dir);
+        for item in raw_entries {
+            if let Some(entry) = build_path_entry(&item.pattern, item.replacements, anchor_dir.clone())
+            {
+                paths.push(entry);
+            }
+        }
+        sort_path_entries(&mut paths);
+    }
+
+    let mut missing_extends = raw.missing_extends;
+    missing_extends.sort();
+    missing_extends.dedup();
+
+    let mut missing_paths: Vec<String> = missing_extends
+        .iter()
+        .map(|(mp, _)| mp.clone())
+        .collect();
+    missing_paths.sort();
+    missing_paths.dedup();
+
+    ResolvedTsConfig {
+        config_dir: raw.config_dir,
+        base_url,
+        paths,
+        files_list: raw.files_list,
+        include_list: raw.include_list,
+        exclude_list: raw.exclude_list,
+        references: raw.references,
+        missing_extends,
+        missing_paths,
+    }
+}
+
+enum ExtendsResolution {
+    Found(String),
+    MissingLocal(String),
+    External,
 }
 
 fn load_tsconfig_recursive(
     config_rel: &str,
     scan_root: &Path,
-    workspace_packages: &[WorkspacePackage],
+    workspace_packages: &[LocalPackage],
+    dir_to_pkg_dir: &mut HashMap<String, Option<String>>,
+    pkg_local_deps: &mut HashMap<String, Vec<LocalPackage>>,
     visiting: &mut HashSet<String>,
-) -> Option<ResolvedTsConfig> {
+) -> Option<RawTsConfig> {
     if !visiting.insert(config_rel.to_string()) {
         return None; // cycle guard
     }
@@ -677,49 +826,72 @@ fn load_tsconfig_recursive(
         .map(|p| normalize_slashes(&p.to_string_lossy()))
         .unwrap_or_default();
 
-    // 1. Follow `extends` (string or array of strings; later entries override earlier ones).
-    let mut merged_base_url: Option<String> = None;
-    let mut merged_paths_map: HashMap<String, TsPathEntry> = HashMap::new();
+    let enclosing_pkg_dir = find_nearest_package_dir(&config_dir, scan_root, dir_to_pkg_dir);
+    let local_deps: Vec<LocalPackage> = match enclosing_pkg_dir {
+        Some(ref pdir) => pkg_local_deps
+            .entry(pdir.clone())
+            .or_insert_with(|| load_package_local_deps(pdir, scan_root, workspace_packages))
+            .clone(),
+        None => Vec::new(),
+    };
+
+    // 1. Follow `extends` (string or array of strings; left to right).
+    //    TypeScript replaces `compilerOptions.paths` as a whole whenever a later parent
+    //    or child defines `paths`, and moves the anchor whenever a later config sets `baseUrl`.
+    let mut inherited_base_url: Option<(String, String)> = None;
+    let mut inherited_paths: Option<(Vec<RawPathEntry>, String)> = None;
+    let mut missing_extends: Vec<(String, String)> = Vec::new();
 
     for ext_target in parse_extends_list(&json) {
-        if let Some(parent_rel) =
-            resolve_extends_target(&config_dir, &ext_target, scan_root, workspace_packages)
-        {
-            if let Some(parent_cfg) =
-                load_tsconfig_recursive(&parent_rel, scan_root, workspace_packages, visiting)
-            {
-                if parent_cfg.base_url.is_some() {
-                    merged_base_url = parent_cfg.base_url;
-                }
-                for entry in parent_cfg.paths {
-                    merged_paths_map.insert(entry.pattern.clone(), entry);
+        match resolve_extends_target(
+            &config_dir,
+            &ext_target,
+            scan_root,
+            workspace_packages,
+            &local_deps,
+        ) {
+            ExtendsResolution::Found(parent_rel) => {
+                if let Some(parent_cfg) = load_tsconfig_recursive(
+                    &parent_rel,
+                    scan_root,
+                    workspace_packages,
+                    dir_to_pkg_dir,
+                    pkg_local_deps,
+                    visiting,
+                ) {
+                    if parent_cfg.raw_base_url.is_some() {
+                        inherited_base_url = parent_cfg.raw_base_url;
+                    }
+                    if parent_cfg.raw_paths.is_some() {
+                        inherited_paths = parent_cfg.raw_paths;
+                    }
+                    for (mp, nb) in parent_cfg.missing_extends {
+                        missing_extends.push((mp.clone(), nb));
+                        missing_extends.push((mp, config_rel.to_string()));
+                    }
                 }
             }
+            ExtendsResolution::MissingLocal(missing_path) => {
+                missing_extends.push((missing_path, config_rel.to_string()));
+            }
+            ExtendsResolution::External => {}
         }
     }
 
     // 2. Apply this config's own `compilerOptions.baseUrl` and `compilerOptions.paths`.
     let compiler_options = json.get("compilerOptions").and_then(|v| v.as_object());
-    let own_base_url: Option<String> = compiler_options
+    if let Some(raw_bu) = compiler_options
         .and_then(|co| co.get("baseUrl"))
         .and_then(|v| v.as_str())
-        .and_then(|raw| anchor_config_path(&config_dir, raw));
-
-    if let Some(ref bu) = own_base_url {
-        merged_base_url = Some(bu.clone());
+    {
+        inherited_base_url = Some((raw_bu.to_string(), config_dir.clone()));
     }
 
-    let own_paths_obj = compiler_options
+    if let Some(paths_obj) = compiler_options
         .and_then(|co| co.get("paths"))
-        .and_then(|v| v.as_object());
-
-    if let Some(paths_obj) = own_paths_obj {
-        let anchor_dir = own_base_url
-            .clone()
-            .or_else(|| merged_base_url.clone())
-            .unwrap_or_else(|| config_dir.clone());
-        let anchored_by_base_url = own_base_url.is_some() || merged_base_url.is_some();
-
+        .and_then(|v| v.as_object())
+    {
+        let mut own_entries = Vec::new();
         for (pattern, mapped) in paths_obj {
             let Some(arr) = mapped.as_array() else {
                 continue;
@@ -729,28 +901,16 @@ fn load_tsconfig_recursive(
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .filter(|s| !s.is_empty())
                 .collect();
-            if replacements.is_empty() {
-                continue;
-            }
-            if let Some(entry) =
-                build_path_entry(pattern, replacements, anchor_dir.clone(), anchored_by_base_url)
-            {
-                merged_paths_map.insert(entry.pattern.clone(), entry);
+            if !replacements.is_empty() {
+                own_entries.push(RawPathEntry {
+                    pattern: pattern.clone(),
+                    replacements,
+                });
             }
         }
-    } else if let Some(ref child_bu) = own_base_url {
-        // Child set `baseUrl` without defining its own `paths`: re-anchor inherited
-        // `paths` entries that did not already have an explicit `baseUrl`.
-        for entry in merged_paths_map.values_mut() {
-            if !entry.anchored_by_base_url {
-                entry.anchor_dir = child_bu.clone();
-                entry.anchored_by_base_url = true;
-            }
-        }
+        // Defining `paths` replaces the entire inherited `paths` object (even if empty).
+        inherited_paths = Some((own_entries, config_dir.clone()));
     }
-
-    let mut paths: Vec<TsPathEntry> = merged_paths_map.into_values().collect();
-    sort_path_entries(&mut paths);
 
     let files_list = parse_string_array(json.get("files"));
     let include_list = parse_string_array(json.get("include"));
@@ -767,14 +927,15 @@ fn load_tsconfig_recursive(
 
     visiting.remove(config_rel);
 
-    Some(ResolvedTsConfig {
+    Some(RawTsConfig {
         config_dir,
-        base_url: merged_base_url,
-        paths,
+        raw_base_url: inherited_base_url,
+        raw_paths: inherited_paths,
         files_list,
         include_list,
         exclude_list,
         references,
+        missing_extends,
     })
 }
 
@@ -798,6 +959,21 @@ fn parse_string_array(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
     })
 }
 
+fn resolve_config_dir_path(raw: &str, declaring_dir: &str, governing_dir: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.contains("${configDir}") {
+        let expanded = if governing_dir.is_empty() {
+            trimmed
+                .replace("${configDir}/", "")
+                .replace("${configDir}", ".")
+        } else {
+            trimmed.replace("${configDir}", governing_dir)
+        };
+        return normalize_repo_relative(Path::new(&expanded));
+    }
+    anchor_config_path(declaring_dir, trimmed)
+}
+
 fn anchor_config_path(config_dir: &str, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
@@ -810,7 +986,6 @@ fn build_path_entry(
     pattern: &str,
     replacements: Vec<String>,
     anchor_dir: String,
-    anchored_by_base_url: bool,
 ) -> Option<TsPathEntry> {
     if pattern.is_empty() {
         return None;
@@ -834,7 +1009,6 @@ fn build_path_entry(
         suffix,
         replacements,
         anchor_dir,
-        anchored_by_base_url,
     })
 }
 
@@ -884,7 +1058,6 @@ fn match_best_path_entry<'a>(
 fn resolve_path_replacement(
     substituted: &str,
     governing_dir: &str,
-    _governing_base_url: Option<&str>,
     entry: &TsPathEntry,
 ) -> Option<String> {
     // TypeScript 5.5 `${configDir}` expands to the governing (child) config directory.
@@ -914,40 +1087,89 @@ fn resolve_extends_target(
     config_dir: &str,
     target: &str,
     scan_root: &Path,
-    workspace_packages: &[WorkspacePackage],
-) -> Option<String> {
-    // Relative path (e.g. "./tsconfig.base", "../tsconfig.base.json")
-    if is_relative_specifier(target) {
-        return probe_tsconfig_file(&join_repo_dir(config_dir, target), scan_root);
+    workspace_packages: &[LocalPackage],
+    local_deps: &[LocalPackage],
+) -> ExtendsResolution {
+    // Relative path (e.g. "./.generated/tsconfig.json", "./tsconfig.base", "../tsconfig.base.json")
+    if is_relative_specifier(target) || target.starts_with('/') {
+        let candidate = join_repo_dir(config_dir, target);
+        if let Some(found) = probe_tsconfig_file(&candidate, scan_root) {
+            return ExtendsResolution::Found(found);
+        }
+        let missing = normalize_repo_relative(&candidate).unwrap_or_else(|| {
+            if config_dir.is_empty() {
+                target.to_string()
+            } else {
+                format!("{config_dir}/{target}")
+            }
+        });
+        return ExtendsResolution::MissingLocal(missing);
     }
 
-    // Workspace package (e.g. "@org/tsconfig/base", "@org/tsconfig/base.json", "@org/tsconfig")
-    for pkg in workspace_packages {
-        if target == pkg.name {
+    // Local dependency or workspace package (e.g. "@acme/tsconfig/base", "@acme/tsconfig")
+    if let Some((pkg, subpath)) = match_package_specifier(target, local_deps)
+        .or_else(|| match_package_specifier(target, workspace_packages))
+    {
+        if let Some(found) = resolve_package_tsconfig_extends(pkg, subpath, scan_root) {
+            return ExtendsResolution::Found(found);
+        }
+        let expected_rel = match subpath {
+            Some(sub) => join_repo_dir(&pkg.dir, sub),
+            None => join_repo_dir(&pkg.dir, "tsconfig.json"),
+        };
+        let missing = normalize_repo_relative(&expected_rel)
+            .unwrap_or_else(|| target.to_string());
+        return ExtendsResolution::MissingLocal(missing);
+    }
+
+    // External npm package preset (e.g. "some-preset/tsconfig.base")
+    ExtendsResolution::External
+}
+
+fn resolve_package_tsconfig_extends(
+    pkg: &LocalPackage,
+    subpath: Option<&str>,
+    scan_root: &Path,
+) -> Option<String> {
+    if let Some(ref exports) = pkg.exports {
+        let export_key = match subpath {
+            Some(sub) => format!("./{sub}"),
+            None => ".".to_string(),
+        };
+        let (entry, wildcard) = match_export_entry(&export_key, &exports.entries)?;
+        let raw_targets = entry.targets.as_ref()?;
+        for raw in raw_targets {
+            let sub = match &wildcard {
+                Some(w) => raw.replace('*', w),
+                None => raw.clone(),
+            };
+            if let Some(found) = probe_tsconfig_file(&join_repo_dir(&pkg.dir, &sub), scan_root) {
+                return Some(found);
+            }
+        }
+        // Fallback inside declared package dir if export pointed to a json without extension
+        let fallback_rel = match subpath {
+            Some(sub) => join_repo_dir(&pkg.dir, sub),
+            None => join_repo_dir(&pkg.dir, "tsconfig.json"),
+        };
+        return probe_tsconfig_file(&fallback_rel, scan_root);
+    }
+
+    match subpath {
+        None => {
             for entry in &pkg.entry_candidates {
                 if entry.ends_with(".json") {
-                    if let Some(found) = probe_tsconfig_file(&join_repo_dir(&pkg.dir, entry), scan_root)
+                    if let Some(found) =
+                        probe_tsconfig_file(&join_repo_dir(&pkg.dir, entry), scan_root)
                     {
                         return Some(found);
                     }
                 }
             }
-            if let Some(found) =
-                probe_tsconfig_file(&join_repo_dir(&pkg.dir, "tsconfig.json"), scan_root)
-            {
-                return Some(found);
-            }
-        } else if let Some(subpath) = target
-            .strip_prefix(pkg.name.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            if let Some(found) = probe_tsconfig_file(&join_repo_dir(&pkg.dir, subpath), scan_root) {
-                return Some(found);
-            }
+            probe_tsconfig_file(&join_repo_dir(&pkg.dir, "tsconfig.json"), scan_root)
         }
+        Some(sub) => probe_tsconfig_file(&join_repo_dir(&pkg.dir, sub), scan_root),
     }
-
-    None
 }
 
 fn probe_tsconfig_file(rel_candidate: &Path, scan_root: &Path) -> Option<String> {
@@ -1101,77 +1323,382 @@ fn glob_seg_match(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|&b| b == b'*')
 }
 
-// ── Workspace package discovery ───────────────────────────────────────────
+// ── Workspace members, local dependencies (`file:`/`link:`/`workspace:`), and `exports` ──
 
-fn discover_workspace_packages(
-    files: &[&FileNode],
-    scan_root: &Path,
-    project_map: &HashMap<String, String>,
-) -> Vec<WorkspacePackage> {
-    let mut candidate_dirs: HashSet<String> = HashSet::new();
-    candidate_dirs.insert(String::new());
+fn match_package_specifier<'a>(
+    specifier: &'a str,
+    packages: &'a [LocalPackage],
+) -> Option<(&'a LocalPackage, Option<&'a str>)> {
+    for pkg in packages {
+        if specifier == pkg.name {
+            return Some((pkg, None));
+        }
+        if let Some(subpath) = specifier
+            .strip_prefix(pkg.name.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            if !subpath.is_empty() {
+                return Some((pkg, Some(subpath)));
+            }
+        }
+    }
+    None
+}
 
-    // 1. All project roots discovered by `build_project_map`
-    for root_dir in project_map.values() {
-        candidate_dirs.insert(root_dir.clone());
+fn resolve_within_local_package(
+    pkg: &LocalPackage,
+    subpath: Option<&str>,
+    file: &FileNode,
+    known_files: &HashSet<&str>,
+    is_ts: bool,
+    dir_only: bool,
+) -> TsJsResolution {
+    if let Some(ref exports) = pkg.exports {
+        let export_key = match subpath {
+            None => ".".to_string(),
+            Some(sub) => format!("./{sub}"),
+        };
+        let Some((entry, wildcard)) = match_export_entry(&export_key, &exports.entries) else {
+            // Undeclared subpath (or missing "." root export) is unresolved.
+            return TsJsResolution::UnresolvedInternal(UnresolvedImportKind::Workspace);
+        };
+        let Some(ref raw_targets) = entry.targets else {
+            // Explicitly blocked by `"./key": null`.
+            return TsJsResolution::UnresolvedInternal(UnresolvedImportKind::Workspace);
+        };
+
+        // 1. Try each declared export target (with dist/build/out/lib -> src source mapping).
+        for raw_target in raw_targets {
+            let substituted = match &wildcard {
+                Some(w) => raw_target.replace('*', w),
+                None => raw_target.clone(),
+            };
+            if let Some(target) = resolve_package_target_path(
+                &pkg.dir,
+                &substituted,
+                known_files,
+                is_ts,
+                dir_only,
+            ) {
+                return if target == file.path {
+                    TsJsResolution::SelfImport
+                } else {
+                    TsJsResolution::Resolved(target)
+                };
+            }
+        }
+
+        // 2. Declared in `exports`: keep source lookup fallback (e.g. `./ops` -> `src/ops/index.ts`).
+        if let Some(res) = resolve_package_source_fallback(
+            pkg,
+            subpath,
+            file,
+            known_files,
+            is_ts,
+            dir_only,
+        ) {
+            return res;
+        }
+
+        return TsJsResolution::UnresolvedInternal(UnresolvedImportKind::Workspace);
     }
 
-    // 2. Any `package.json` present in the scanned files (outside node_modules)
-    for file in files {
-        if !file.is_dir && file.name == "package.json" && !file.path.contains("node_modules/") {
-            let dir = Path::new(&file.path)
-                .parent()
-                .map(|p| normalize_slashes(&p.to_string_lossy()))
-                .unwrap_or_default();
-            candidate_dirs.insert(dir);
+    // Package without `exports`: resolve via `source`/`main`/`module` and source directories.
+    resolve_package_source_fallback(pkg, subpath, file, known_files, is_ts, dir_only)
+        .unwrap_or(TsJsResolution::UnresolvedInternal(UnresolvedImportKind::Workspace))
+}
+
+fn resolve_package_source_fallback(
+    pkg: &LocalPackage,
+    subpath: Option<&str>,
+    file: &FileNode,
+    known_files: &HashSet<&str>,
+    is_ts: bool,
+    dir_only: bool,
+) -> Option<TsJsResolution> {
+    match subpath {
+        None => {
+            for entry in &pkg.entry_candidates {
+                if let Some(target) =
+                    resolve_package_target_path(&pkg.dir, entry, known_files, is_ts, false)
+                {
+                    return Some(if target == file.path {
+                        TsJsResolution::SelfImport
+                    } else {
+                        TsJsResolution::Resolved(target)
+                    });
+                }
+            }
+            for dir_candidate in [join_repo_dir(&pkg.dir, "src"), PathBuf::from(&pkg.dir)] {
+                if let Some(norm) = normalize_repo_relative(&dir_candidate) {
+                    if let Some(target) = resolve_ts_js_path(&norm, known_files, is_ts, true) {
+                        return Some(if target == file.path {
+                            TsJsResolution::SelfImport
+                        } else {
+                            TsJsResolution::Resolved(target)
+                        });
+                    }
+                }
+            }
+            None
+        }
+        Some(sub) => {
+            let probes = [
+                join_repo_dir(&pkg.dir, sub),
+                join_repo_dir(&pkg.dir, &format!("src/{sub}")),
+            ];
+            for candidate in probes {
+                if let Some(norm) = normalize_repo_relative(&candidate) {
+                    if let Some(target) = resolve_ts_js_path(&norm, known_files, is_ts, dir_only) {
+                        return Some(if target == file.path {
+                            TsJsResolution::SelfImport
+                        } else {
+                            TsJsResolution::Resolved(target)
+                        });
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Resolve a package target path (from `exports`, `main`, `module`, `source`) relative to
+/// `pkg_dir`, mapping compiled build outputs (`dist/`, `build/`, `out/`, `lib/`) to source
+/// files under `src/` (or package root) so e.g. `./dist/ops/index.js` reaches `src/ops/index.ts`.
+fn resolve_package_target_path(
+    pkg_dir: &str,
+    raw_target: &str,
+    known_files: &HashSet<&str>,
+    is_ts: bool,
+    dir_only: bool,
+) -> Option<String> {
+    let cleaned = raw_target.trim().replace('\\', "/");
+    let stripped = cleaned.trim_start_matches("./");
+
+    let mut probes: Vec<String> = Vec::new();
+    let build_rest = stripped
+        .strip_prefix("dist/")
+        .or_else(|| stripped.strip_prefix("build/"))
+        .or_else(|| stripped.strip_prefix("out/"));
+    if let Some(rest) = build_rest {
+        // For compiled output dirs, prefer `src/` source before compiled output or root fallback.
+        probes.push(format!("src/{rest}"));
+        probes.push(stripped.to_string());
+        probes.push(rest.to_string());
+    } else if let Some(rest) = stripped.strip_prefix("lib/") {
+        probes.push(stripped.to_string());
+        probes.push(format!("src/{rest}"));
+        probes.push(rest.to_string());
+    } else {
+        probes.push(stripped.to_string());
+    }
+
+    for probe in probes {
+        let candidate = join_repo_dir(pkg_dir, &probe);
+        let Some(norm) = normalize_repo_relative(&candidate) else {
+            continue;
+        };
+        // Declaration targets (`.d.ts`/`.d.mts`/`.d.cts`) map to source `.ts`/`.mts`/`.cts` first.
+        for dts_suffix in [".d.ts", ".d.mts", ".d.cts"] {
+            if let Some(stem) = norm.strip_suffix(dts_suffix) {
+                if let Some(target) = resolve_ts_js_path(stem, known_files, true, false) {
+                    return Some(target);
+                }
+            }
+        }
+        if let Some(target) = resolve_ts_js_path(&norm, known_files, is_ts, dir_only) {
+            return Some(target);
         }
     }
 
-    // 3. Expand workspace globs from root `package.json` and `pnpm-workspace.yaml`
-    //    (covers config-only workspace packages like `@org/tsconfig` that may hold no `.ts` files).
-    for dir in expand_root_workspace_dirs(scan_root) {
-        candidate_dirs.insert(dir);
+    None
+}
+
+fn parse_package_exports(val: &serde_json::Value) -> Option<PackageExports> {
+    match val {
+        serde_json::Value::Null => Some(PackageExports {
+            entries: Vec::new(),
+        }),
+        serde_json::Value::String(_) | serde_json::Value::Array(_) => {
+            let targets = extract_export_targets(val);
+            let entry = build_export_entry(".", Some(targets))?;
+            Some(PackageExports {
+                entries: vec![entry],
+            })
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return Some(PackageExports {
+                    entries: Vec::new(),
+                });
+            }
+            let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
+            if !is_subpath_map {
+                let targets = extract_export_targets(val);
+                let entry = build_export_entry(".", Some(targets))?;
+                return Some(PackageExports {
+                    entries: vec![entry],
+                });
+            }
+            let mut entries = Vec::new();
+            for (key, target_val) in map {
+                if !key.starts_with('.') {
+                    continue;
+                }
+                let targets = if target_val.is_null() {
+                    None
+                } else {
+                    Some(extract_export_targets(target_val))
+                };
+                if let Some(entry) = build_export_entry(key, targets) {
+                    entries.push(entry);
+                }
+            }
+            sort_export_entries(&mut entries);
+            Some(PackageExports { entries })
+        }
+        _ => None,
     }
+}
 
-    let mut packages: Vec<WorkspacePackage> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+fn extract_export_targets(val: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_export_targets(val, &mut out);
+    let mut deduped = Vec::with_capacity(out.len());
+    for item in out {
+        if !deduped.contains(&item) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
 
-    for dir in candidate_dirs {
-        let pkg_json_path = if dir.is_empty() {
-            scan_root.join("package.json")
-        } else {
-            scan_root.join(&dir).join("package.json")
-        };
-        let Ok(content) = std::fs::read_to_string(&pkg_json_path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-            continue;
-        };
-        let Some(name) = json
-            .get("name")
+fn collect_export_targets(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_export_targets(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for &cond in EXPORT_CONDITION_ORDER {
+                if let Some(v) = map.get(cond) {
+                    collect_export_targets(v, out);
+                }
+            }
+            let mut other_keys: Vec<&String> = map
+                .keys()
+                .filter(|k| !EXPORT_CONDITION_ORDER.contains(&k.as_str()))
+                .collect();
+            other_keys.sort();
+            for k in other_keys {
+                if let Some(v) = map.get(k) {
+                    collect_export_targets(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_export_entry(key: &str, targets: Option<Vec<String>>) -> Option<ExportEntry> {
+    if key.is_empty() {
+        return None;
+    }
+    let (prefix, suffix) = match key.find('*') {
+        Some(idx) => {
+            if key[idx + 1..].contains('*') {
+                return None;
+            }
+            (key[..idx].to_string(), Some(key[idx + 1..].to_string()))
+        }
+        None => (key.to_string(), None),
+    };
+    Some(ExportEntry {
+        key: key.to_string(),
+        prefix,
+        suffix,
+        targets,
+    })
+}
+
+fn sort_export_entries(entries: &mut [ExportEntry]) {
+    entries.sort_by(|a, b| {
+        a.suffix
+            .is_some()
+            .cmp(&b.suffix.is_some())
+            .then_with(|| b.prefix.len().cmp(&a.prefix.len()))
+            .then_with(|| {
+                b.suffix
+                    .as_deref()
+                    .map_or(0, str::len)
+                    .cmp(&a.suffix.as_deref().map_or(0, str::len))
+            })
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+fn match_export_entry<'a>(
+    export_key: &str,
+    entries: &'a [ExportEntry],
+) -> Option<(&'a ExportEntry, Option<String>)> {
+    for entry in entries {
+        match &entry.suffix {
+            None => {
+                if export_key == entry.key {
+                    return Some((entry, None));
+                }
+            }
+            Some(sfx) => {
+                if export_key.len() >= entry.prefix.len() + sfx.len()
+                    && export_key.starts_with(entry.prefix.as_str())
+                    && export_key.ends_with(sfx.as_str())
+                {
+                    let matched =
+                        &export_key[entry.prefix.len()..export_key.len() - sfx.len()];
+                    return Some((entry, Some(matched.to_string())));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_local_package_from_dir(
+    dir: &str,
+    scan_root: &Path,
+    override_name: Option<&str>,
+) -> Option<LocalPackage> {
+    let pkg_json_path = if dir.is_empty() {
+        scan_root.join("package.json")
+    } else {
+        scan_root.join(dir).join("package.json")
+    };
+    let parsed_json = std::fs::read_to_string(&pkg_json_path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
+
+    let name = match override_name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => parsed_json
+            .as_ref()
+            .and_then(|j| j.get("name"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+            .filter(|s| !s.is_empty())?
+            .to_string(),
+    };
 
-        // Skip private workspace umbrella root packages with no entry fields when
-        // they declare `"workspaces"` or have a `pnpm-workspace.yaml`, so an umbrella
-        // repo name doesn't collide with an external npm package.
-        let is_workspace_root = json.get("workspaces").is_some()
-            || scan_root.join("pnpm-workspace.yaml").is_file();
-        if dir.is_empty()
-            && is_workspace_root
-            && json.get("main").is_none()
-            && json.get("module").is_none()
-            && json.get("source").is_none()
-        {
-            continue;
-        }
-
-        let mut entry_candidates = Vec::new();
+    let mut entry_candidates = Vec::new();
+    let mut exports = None;
+    if let Some(json) = parsed_json {
         for field in ["source", "main", "module"] {
             if let Some(val) = json.get(field).and_then(|v| v.as_str()) {
                 let cleaned = val.trim();
@@ -1180,17 +1707,233 @@ fn discover_workspace_packages(
                 }
             }
         }
-
-        if seen.insert((name.to_string(), dir.clone())) {
-            packages.push(WorkspacePackage {
-                name: name.to_string(),
-                dir,
-                entry_candidates,
-            });
+        if let Some(exp_val) = json.get("exports") {
+            exports = parse_package_exports(exp_val);
         }
     }
 
-    // Longest package name first for unambiguous prefix matching; tie-break by dir.
+    Some(LocalPackage {
+        name,
+        dir: dir.to_string(),
+        entry_candidates,
+        exports,
+    })
+}
+
+fn find_nearest_package_dir(
+    start_dir: &str,
+    scan_root: &Path,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(start_dir) {
+        return cached.clone();
+    }
+    let mut visited: Vec<String> = Vec::new();
+    let mut cur = start_dir.to_string();
+    let found = loop {
+        if let Some(cached) = cache.get(&cur) {
+            break cached.clone();
+        }
+        let candidate = if cur.is_empty() {
+            scan_root.join("package.json")
+        } else {
+            scan_root.join(&cur).join("package.json")
+        };
+        if candidate.is_file() {
+            break Some(cur.clone());
+        }
+        visited.push(cur.clone());
+        if cur.is_empty() {
+            break None;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent.to_string(),
+            None => String::new(),
+        };
+    };
+    cache.insert(start_dir.to_string(), found.clone());
+    for v in visited {
+        cache.insert(v, found.clone());
+    }
+    found
+}
+
+/// Parse `file:`, `link:`, and `workspace:` dependencies declared in `pkg_dir/package.json`.
+fn load_package_local_deps(
+    pkg_dir: &str,
+    scan_root: &Path,
+    workspace_packages: &[LocalPackage],
+) -> Vec<LocalPackage> {
+    let pkg_json_path = if pkg_dir.is_empty() {
+        scan_root.join("package.json")
+    } else {
+        scan_root.join(pkg_dir).join("package.json")
+    };
+    let Ok(content) = std::fs::read_to_string(&pkg_json_path) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Vec::new();
+    };
+
+    let mut deps = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        let Some(obj) = json.get(section).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (dep_name, val) in obj {
+            let Some(raw_spec) = val.as_str() else {
+                continue;
+            };
+            if seen_names.contains(dep_name) {
+                continue;
+            }
+            let spec = raw_spec.trim();
+            if let Some(rel) = spec
+                .strip_prefix("file:")
+                .or_else(|| spec.strip_prefix("link:"))
+            {
+                let rel = rel.trim();
+                if let Some(target_dir) = normalize_repo_relative(&join_repo_dir(pkg_dir, rel)) {
+                    if scan_root.join(&target_dir).is_dir() {
+                        if let Some(pkg) =
+                            load_local_package_from_dir(&target_dir, scan_root, Some(dep_name))
+                        {
+                            seen_names.insert(dep_name.clone());
+                            deps.push(pkg);
+                        }
+                    }
+                }
+            } else if let Some(ws_spec) = spec.strip_prefix("workspace:") {
+                let ws_spec = ws_spec.trim();
+                if is_relative_specifier(ws_spec) {
+                    if let Some(target_dir) =
+                        normalize_repo_relative(&join_repo_dir(pkg_dir, ws_spec))
+                    {
+                        if scan_root.join(&target_dir).is_dir() {
+                            if let Some(pkg) =
+                                load_local_package_from_dir(&target_dir, scan_root, Some(dep_name))
+                            {
+                                seen_names.insert(dep_name.clone());
+                                deps.push(pkg);
+                            }
+                        }
+                    }
+                } else {
+                    // `workspace:*`, `workspace:^`, or aliased `workspace:@scope/real@*`
+                    let target_pkg_name = ws_spec
+                        .rfind('@')
+                        .filter(|&idx| idx > 0)
+                        .map(|idx| &ws_spec[..idx])
+                        .unwrap_or(dep_name.as_str());
+                    if let Some(ws_pkg) = workspace_packages
+                        .iter()
+                        .find(|p| p.name == target_pkg_name)
+                    {
+                        let mut cloned = ws_pkg.clone();
+                        cloned.name = dep_name.clone();
+                        seen_names.insert(dep_name.clone());
+                        deps.push(cloned);
+                    }
+                }
+            }
+        }
+    }
+
+    sort_local_packages(&mut deps);
+    deps
+}
+
+struct WorkspacePattern {
+    negated: bool,
+    segments: Vec<String>,
+}
+
+/// Discover ONLY packages that are members of the root workspace
+/// (`pnpm-workspace.yaml` `packages` or root `package.json` `workspaces`),
+/// respecting negative (`!`) patterns in order. Any stray `package.json` in
+/// the tree is ignored.
+fn discover_workspace_packages(scan_root: &Path) -> Vec<LocalPackage> {
+    let raw_patterns = read_root_workspace_patterns(scan_root);
+    if raw_patterns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut patterns: Vec<WorkspacePattern> = Vec::new();
+    for raw in raw_patterns {
+        let trimmed = raw.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (negated, rest) = match trimmed.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, trimmed.as_str()),
+        };
+        let cleaned = rest
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .trim_end_matches("/package.json");
+        if cleaned.is_empty() && rest.trim() != "." && rest.trim() != "./" {
+            continue;
+        }
+        let segments: Vec<String> = if cleaned == "." || cleaned.is_empty() {
+            Vec::new()
+        } else {
+            cleaned
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        };
+        patterns.push(WorkspacePattern { negated, segments });
+    }
+
+    // Collect candidate directories with `package.json` from positive patterns.
+    let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
+    for pat in patterns.iter().filter(|p| !p.negated) {
+        collect_workspace_pattern_dirs(scan_root, &pat.segments, &mut candidate_dirs);
+    }
+
+    // Evaluate positive and negative patterns in declaration order.
+    let mut packages = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for dir in candidate_dirs {
+        let dir_segs: Vec<&str> = if dir.is_empty() {
+            Vec::new()
+        } else {
+            dir.split('/').filter(|s| !s.is_empty()).collect()
+        };
+        let mut included = false;
+        for pat in &patterns {
+            let pat_refs: Vec<&str> = pat.segments.iter().map(|s| s.as_str()).collect();
+            if glob_segments_match(&pat_refs, &dir_segs) {
+                included = !pat.negated;
+            }
+        }
+        if !included {
+            continue;
+        }
+        if let Some(pkg) = load_local_package_from_dir(&dir, scan_root, None) {
+            if seen.insert((pkg.name.clone(), pkg.dir.clone())) {
+                packages.push(pkg);
+            }
+        }
+    }
+
+    sort_local_packages(&mut packages);
+    packages
+}
+
+fn sort_local_packages(packages: &mut [LocalPackage]) {
     packages.sort_by(|a, b| {
         b.name
             .len()
@@ -1198,13 +1941,25 @@ fn discover_workspace_packages(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.dir.cmp(&b.dir))
     });
-
-    packages
 }
 
-fn expand_root_workspace_dirs(scan_root: &Path) -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
+fn read_root_workspace_patterns(scan_root: &Path) -> Vec<String> {
+    // pnpm-workspace.yaml takes precedence when it declares `packages`.
+    if let Ok(content) = std::fs::read_to_string(scan_root.join("pnpm-workspace.yaml")) {
+        if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
+            if let Some(arr) = yaml.get("packages").and_then(|v| v.as_sequence()) {
+                let pats: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                if !pats.is_empty() {
+                    return pats;
+                }
+            }
+        }
+    }
 
+    let mut patterns = Vec::new();
     if let Ok(content) = std::fs::read_to_string(scan_root.join("package.json")) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
             match json.get("workspaces") {
@@ -1228,46 +1983,82 @@ fn expand_root_workspace_dirs(scan_root: &Path) -> Vec<String> {
             }
         }
     }
+    patterns
+}
 
-    if let Ok(content) = std::fs::read_to_string(scan_root.join("pnpm-workspace.yaml")) {
-        if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
-            if let Some(arr) = yaml.get("packages").and_then(|v| v.as_sequence()) {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        patterns.push(s.to_string());
-                    }
-                }
-            }
+fn collect_workspace_pattern_dirs(
+    scan_root: &Path,
+    segments: &[String],
+    out: &mut BTreeSet<String>,
+) {
+    if segments.is_empty() {
+        if scan_root.join("package.json").is_file() {
+            out.insert(String::new());
         }
+        return;
     }
 
-    let mut dirs = Vec::new();
-    for raw in patterns {
-        let pat = raw.trim().replace('\\', "/");
-        if pat.is_empty() || pat.starts_with('!') {
+    let first_glob = segments
+        .iter()
+        .position(|s| s.contains('*') || s.contains('?'));
+
+    let Some(glob_idx) = first_glob else {
+        let exact = segments.join("/");
+        if scan_root.join(&exact).join("package.json").is_file() {
+            out.insert(exact);
+        }
+        return;
+    };
+
+    let prefix = segments[..glob_idx].join("/");
+    let start_dir = if prefix.is_empty() {
+        scan_root.to_path_buf()
+    } else {
+        scan_root.join(&prefix)
+    };
+    if !start_dir.is_dir() {
+        return;
+    }
+
+    let has_globstar = segments[glob_idx..].iter().any(|s| s == "**");
+    let max_depth = if has_globstar {
+        12
+    } else {
+        segments.len() - glob_idx
+    };
+
+    walk_workspace_dirs(scan_root, &start_dir, max_depth, out);
+}
+
+fn walk_workspace_dirs(
+    scan_root: &Path,
+    dir: &Path,
+    remaining_depth: usize,
+    out: &mut BTreeSet<String>,
+) {
+    if dir != scan_root && dir.join("package.json").is_file() {
+        if let Ok(rel) = dir.strip_prefix(scan_root) {
+            out.insert(normalize_slashes(&rel.to_string_lossy()));
+        }
+    }
+    if remaining_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
             continue;
         }
-        let pat = pat.trim_start_matches("./").trim_end_matches('/');
-        if let Some(prefix) = pat.strip_suffix("/*") {
-            let parent = if prefix.is_empty() {
-                scan_root.to_path_buf()
-            } else {
-                scan_root.join(prefix)
-            };
-            if let Ok(entries) = std::fs::read_dir(&parent) {
-                for entry in entries.flatten() {
-                    if entry.path().is_dir() && entry.path().join("package.json").is_file() {
-                        if let Ok(rel) = entry.path().strip_prefix(scan_root) {
-                            dirs.push(normalize_slashes(&rel.to_string_lossy()));
-                        }
-                    }
-                }
-            }
-        } else if !pat.contains('*') && scan_root.join(pat).join("package.json").is_file() {
-            dirs.push(pat.to_string());
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == "node_modules" {
+            continue;
         }
+        walk_workspace_dirs(scan_root, &path, remaining_depth - 1, out);
     }
-    dirs
 }
 
 #[cfg(test)]
@@ -1450,12 +2241,143 @@ mod tests {
         let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
 
         let targets: HashSet<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
-        assert_eq!(targets.len(), 3, "got {:?}", targets);
-        assert!(targets.contains("packages/shared/src/a.ts"));
+        // TypeScript `extends` replaces `compilerOptions.paths` as a whole: `./tsconfig.extra`'s
+        // `paths` completely replaces `@acme/tsconfig/base`'s `paths`, so `@ws/a` no longer maps.
+        assert_eq!(targets.len(), 2, "got {:?}", targets);
+        assert!(
+            !targets.contains("packages/shared/src/a.ts"),
+            "earlier parent's paths must be replaced, not merged"
+        );
         assert!(targets.contains("packages/override/src/b.ts"));
         assert!(targets.contains("apps/web/src/c.ts"));
+        assert!(gr.unresolved_internal.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_child_paths_replaces_parent_paths_and_new_baseurl_moves_anchor() {
+        // Part A: child's `paths` replaces parent's entire `paths`.
+        let tmp = unique_tmp("child_replaces_paths");
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/shared/src")).unwrap();
+        std::fs::write(
+            tmp.join("tsconfig.base.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@parent/*": ["./packages/shared/src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{
+              "extends": "../../tsconfig.base.json",
+              "compilerOptions": {
+                "paths": {
+                  "@child/*": ["./src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/web/src/main.ts", &["@parent/a", "@child/b"]),
+            ts_file("packages/shared/src/a.ts", &[]),
+            ts_file("apps/web/src/b.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+        let targets: Vec<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets, vec!["apps/web/src/b.ts"], "child paths must replace parent paths");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Part B: child's new `baseUrl` moves the anchor of inherited `paths` (even when parent had its own `baseUrl`).
+        let tmp2 = unique_tmp("new_baseurl_moves_anchor");
+        std::fs::create_dir_all(tmp2.join("old_root/lib")).unwrap();
+        std::fs::create_dir_all(tmp2.join("apps/web/new_root/lib")).unwrap();
+        std::fs::write(
+            tmp2.join("tsconfig.base.json"),
+            r#"{
+              "compilerOptions": {
+                "baseUrl": "./old_root",
+                "paths": {
+                  "@kit/*": ["lib/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp2.join("apps/web/tsconfig.json"),
+            r#"{
+              "extends": "../../tsconfig.base.json",
+              "compilerOptions": {
+                "baseUrl": "./new_root"
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files2 = vec![
+            ts_file("apps/web/src/entry.ts", &["@kit/helper"]),
+            ts_file("old_root/lib/helper.ts", &[]),
+            ts_file("apps/web/new_root/lib/helper.ts", &[]),
+        ];
+        let refs2: Vec<&FileNode> = files2.iter().collect();
+        let gr2 = build_graphs_with_sites(&refs2, Some(&tmp2), 5, None);
+        let targets2: Vec<&str> = gr2.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(
+            targets2,
+            vec!["apps/web/new_root/lib/helper.ts"],
+            "new baseUrl must move anchor of inherited paths"
+        );
+        let _ = std::fs::remove_dir_all(&tmp2);
+
+        // Part C: workspace-package `extends` still inherits `paths` when later parent omits `paths`.
+        let tmp3 = unique_tmp("ws_extends_inherits_when_unreplaced");
+        std::fs::create_dir_all(tmp3.join("packages/tsconfig")).unwrap();
+        std::fs::create_dir_all(tmp3.join("packages/shared/src")).unwrap();
+        std::fs::create_dir_all(tmp3.join("apps/web/src")).unwrap();
+        std::fs::write(
+            tmp3.join("package.json"),
+            r#"{ "name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp3.join("packages/tsconfig/package.json"),
+            r#"{ "name": "@acme/tsconfig" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp3.join("packages/tsconfig/base.json"),
+            r#"{ "compilerOptions": { "paths": { "@ws/*": ["../shared/src/*"] } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp3.join("apps/web/tsconfig.flags.json"),
+            r#"{ "compilerOptions": { "strict": true } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp3.join("apps/web/tsconfig.json"),
+            r#"{ "extends": ["@acme/tsconfig/base", "./tsconfig.flags"] }"#,
+        )
+        .unwrap();
+
+        let files3 = vec![
+            ts_file("apps/web/src/main.ts", &["@ws/a"]),
+            ts_file("packages/shared/src/a.ts", &[]),
+        ];
+        let refs3: Vec<&FileNode> = files3.iter().collect();
+        let gr3 = build_graphs_with_sites(&refs3, Some(&tmp3), 5, None);
+        let targets3: Vec<&str> = gr3.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets3, vec!["packages/shared/src/a.ts"]);
+        let _ = std::fs::remove_dir_all(&tmp3);
     }
 
     #[test]
@@ -1757,6 +2679,319 @@ mod tests {
 
         assert_eq!(gr.import_edges.len(), 1);
         assert_eq!(gr.import_edges[0].to_file, "apps/web/src/util.ts");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stray_package_json_and_negated_workspace_register_nothing() {
+        let tmp = unique_tmp("ws_negative_and_stray");
+        std::fs::create_dir_all(tmp.join("packages/included/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/excluded/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("extras/stray/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\n  - '!packages/excluded'\n  - 'apps/*'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/included/package.json"),
+            r#"{ "name": "@acme/included" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/excluded/package.json"),
+            r#"{ "name": "@acme/excluded" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("extras/stray/package.json"),
+            r#"{ "name": "@acme/stray" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/package.json"),
+            r#"{ "name": "@acme/web" }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file(
+                "apps/web/src/main.ts",
+                &["@acme/included", "@acme/excluded", "@acme/stray"],
+            ),
+            ts_file("packages/included/src/index.ts", &[]),
+            ts_file("packages/excluded/src/index.ts", &[]),
+            ts_file("extras/stray/src/index.ts", &[]),
+            make_file("package.json", "extras/stray/package.json", "json", None),
+            make_file("package.json", "packages/excluded/package.json", "json", None),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let targets: Vec<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets, vec!["packages/included/src/index.ts"]);
+        assert!(
+            gr.unresolved_internal.is_empty(),
+            "negated and stray packages must be treated as external, got {:?}",
+            gr.unresolved_internal
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_link_and_workspace_dependencies_scope_to_importing_package() {
+        let tmp = unique_tmp("local_deps_scoped");
+        std::fs::create_dir_all(tmp.join("apps/consumer/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/bystander/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("libs/alpha/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("libs/beta/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("libs/gamma/src")).unwrap();
+
+        // No root workspace file — only `apps/consumer/package.json` declares local deps.
+        std::fs::write(
+            tmp.join("apps/consumer/package.json"),
+            r#"{
+              "name": "consumer",
+              "dependencies": {
+                "@local/alpha": "file:../../libs/alpha",
+                "@local/beta": "link:../../libs/beta"
+              },
+              "devDependencies": {
+                "@local/gamma": "workspace:../../libs/gamma"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/bystander/package.json"),
+            r#"{ "name": "bystander" }"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("libs/alpha/package.json"), r#"{ "name": "alpha-pkg" }"#).unwrap();
+        std::fs::write(tmp.join("libs/beta/package.json"), r#"{ "name": "beta-pkg" }"#).unwrap();
+        std::fs::write(tmp.join("libs/gamma/package.json"), r#"{ "name": "gamma-pkg" }"#).unwrap();
+
+        let files = vec![
+            ts_file(
+                "apps/consumer/src/index.ts",
+                &["@local/alpha", "@local/beta", "@local/gamma"],
+            ),
+            ts_file(
+                "apps/bystander/src/index.ts",
+                &["@local/alpha", "@local/beta", "@local/gamma", "alpha-pkg"],
+            ),
+            ts_file("libs/alpha/src/index.ts", &[]),
+            ts_file("libs/beta/src/index.ts", &[]),
+            ts_file("libs/gamma/src/index.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let consumer_targets: HashSet<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "apps/consumer/src/index.ts")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert_eq!(consumer_targets.len(), 3, "got {:?}", consumer_targets);
+        assert!(consumer_targets.contains("libs/alpha/src/index.ts"));
+        assert!(consumer_targets.contains("libs/beta/src/index.ts"));
+        assert!(consumer_targets.contains("libs/gamma/src/index.ts"));
+
+        let bystander_edges: Vec<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "apps/bystander/src/index.ts")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert!(
+            bystander_edges.is_empty(),
+            "bystander must not inherit consumer's file:/link:/workspace: deps: {:?}",
+            bystander_edges
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_exports_gates_subpaths_and_maps_dist_to_src() {
+        let tmp = unique_tmp("pkg_exports");
+        std::fs::create_dir_all(tmp.join("packages/kit/src/ops")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/kit/src/utils/private")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{ "name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/kit/package.json"),
+            r#"{
+              "name": "@acme/kit",
+              "exports": {
+                ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+                "./ops": { "types": "./dist/ops/index.d.ts", "import": "./dist/ops/index.js" },
+                "./utils/*": { "import": "./dist/utils/*.js" },
+                "./utils/private/*": null
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file(
+                "apps/web/src/main.ts",
+                &[
+                    "@acme/kit",
+                    "@acme/kit/ops",
+                    "@acme/kit/utils/format",
+                    "@acme/kit/utils/private/secret",
+                    "@acme/kit/internal",
+                ],
+            ),
+            ts_file("packages/kit/src/index.ts", &[]),
+            ts_file("packages/kit/src/ops/index.ts", &[]),
+            ts_file("packages/kit/src/utils/format.ts", &[]),
+            ts_file("packages/kit/src/utils/private/secret.ts", &[]),
+            ts_file("packages/kit/src/internal.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let targets: HashSet<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets.len(), 3, "got {:?}", targets);
+        assert!(targets.contains("packages/kit/src/index.ts"));
+        assert!(targets.contains("packages/kit/src/ops/index.ts"));
+        assert!(targets.contains("packages/kit/src/utils/format.ts"));
+
+        let unresolved_specs: HashSet<&str> = gr
+            .unresolved_internal
+            .iter()
+            .map(|u| u.specifier.as_str())
+            .collect();
+        assert_eq!(unresolved_specs.len(), 2, "got {:?}", gr.unresolved_internal);
+        assert!(unresolved_specs.contains("@acme/kit/internal"));
+        assert!(unresolved_specs.contains("@acme/kit/utils/private/secret"));
+        assert!(gr
+            .unresolved_internal
+            .iter()
+            .all(|u| u.kind == UnresolvedImportKind::Workspace));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn typescript_js_mjs_cjs_imports_prefer_ts_sources_over_sibling_js() {
+        let tmp = unique_tmp("ts_prefers_ts_over_sibling_js");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let files = vec![
+            ts_file(
+                "src/ts_caller.ts",
+                &[
+                    "./panel.js",
+                    "./widget.js",
+                    "./esm_mod.mjs",
+                    "./esm_ts.mjs",
+                    "./cjs_mod.cjs",
+                    "./cjs_ts.cjs",
+                    "./only_js.js",
+                ],
+            ),
+            ts_file(
+                "src/js_caller.js",
+                &["./panel.js", "./esm_mod.mjs", "./cjs_mod.cjs"],
+            ),
+            ts_file("src/panel.ts", &[]),
+            ts_file("src/panel.js", &[]),
+            ts_file("src/widget.tsx", &[]),
+            ts_file("src/widget.js", &[]),
+            ts_file("src/esm_mod.mts", &[]),
+            ts_file("src/esm_mod.mjs", &[]),
+            ts_file("src/esm_ts.ts", &[]),
+            ts_file("src/esm_ts.mjs", &[]),
+            ts_file("src/cjs_mod.cts", &[]),
+            ts_file("src/cjs_mod.cjs", &[]),
+            ts_file("src/cjs_ts.ts", &[]),
+            ts_file("src/cjs_ts.cjs", &[]),
+            ts_file("src/only_js.js", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let ts_targets: HashSet<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "src/ts_caller.ts")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert_eq!(ts_targets.len(), 7, "got {:?}", ts_targets);
+        assert!(ts_targets.contains("src/panel.ts"));
+        assert!(ts_targets.contains("src/widget.tsx"));
+        assert!(ts_targets.contains("src/esm_mod.mts"));
+        assert!(ts_targets.contains("src/esm_ts.ts"));
+        assert!(ts_targets.contains("src/cjs_mod.cts"));
+        assert!(ts_targets.contains("src/cjs_ts.ts"));
+        assert!(ts_targets.contains("src/only_js.js"));
+
+        let js_targets: HashSet<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "src/js_caller.js")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert_eq!(js_targets.len(), 3, "got {:?}", js_targets);
+        assert!(js_targets.contains("src/panel.js"));
+        assert!(js_targets.contains("src/esm_mod.mjs"));
+        assert!(js_targets.contains("src/cjs_mod.cjs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_local_extends_reported_with_bare_import_count_while_external_ignored() {
+        let tmp = unique_tmp("missing_extends");
+        std::fs::create_dir_all(tmp.join("apps/web/src/boot")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/mobile/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{ "extends": "./.generated/tsconfig.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/mobile/tsconfig.json"),
+            r#"{ "extends": "some-external-preset/tsconfig.base" }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file(
+                "apps/web/src/main.ts",
+                &["./local", "boot/api", "stores/auth", "vue"],
+            ),
+            ts_file("apps/web/src/local.ts", &[]),
+            ts_file("apps/web/src/boot/api.ts", &[]), // must NOT be guessed by name!
+            ts_file("apps/mobile/src/app.ts", &["react"]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        // Only the relative `./local` resolves; `boot/api` must NOT be name-guessed.
+        let targets: Vec<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets, vec!["apps/web/src/local.ts"]);
+
+        // External preset `some-external-preset/tsconfig.base` is ignored; local missing file is reported.
+        assert_eq!(gr.missing_tsconfig_extends.len(), 1, "got {:?}", gr.missing_tsconfig_extends);
+        let item = &gr.missing_tsconfig_extends[0];
+        assert_eq!(item.missing_path, "apps/web/.generated/tsconfig.json");
+        assert_eq!(item.needed_by, vec!["apps/web/tsconfig.json".to_string()]);
+        assert_eq!(item.unresolved_bare_imports, 3);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

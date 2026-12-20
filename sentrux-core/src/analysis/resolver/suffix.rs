@@ -14,8 +14,8 @@ use super::helpers::{
     resolve_relative, try_resolve_name,
     try_suffix_resolve, file_to_module_path, SuffixIndex, ResolveEnv,
 };
-use super::tsconfig::{is_ts_js_lang, TsJsResolution, TsJsResolver};
-use crate::analysis::scanner::common::UnresolvedImport;
+use super::tsconfig::{is_relative_specifier, is_ts_js_lang, TsJsResolution, TsJsResolver};
+use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImport};
 // Re-export normalize_path so existing callers (tests, graph) still find it here.
 pub(crate) use super::helpers::normalize_path;
 
@@ -77,10 +77,12 @@ static MANIFEST_FILES: std::sync::LazyLock<Vec<String>> =
             .collect()
     });
 
-/// Combined output of import resolution: resolved edges plus unresolved internal imports.
+/// Combined output of import resolution: resolved edges plus unresolved internal imports
+/// and any missing local/workspace tsconfig `extends` targets.
 pub(crate) struct ImportResolveOutput {
     pub edges: Vec<ImportEdge>,
     pub unresolved_internal: Vec<UnresolvedImport>,
+    pub missing_tsconfig_extends: Vec<MissingTsConfigExtends>,
 }
 
 /// Unified import resolution for all languages.
@@ -105,6 +107,7 @@ pub(crate) fn resolve_path_imports_detailed(
             return ImportResolveOutput {
                 edges: Vec::new(),
                 unresolved_internal: Vec::new(),
+                missing_tsconfig_extends: Vec::new(),
             };
         }
     };
@@ -206,7 +209,7 @@ fn resolve_all_imports(
 ) -> ImportResolveOutput {
     let stats = ResolutionStats::new();
     let idx = ResolutionIndex { known_files, project_map, suffix_index };
-    let per_file: Vec<(Vec<ImportEdge>, Vec<UnresolvedImport>)> = files
+    let per_file: Vec<(Vec<ImportEdge>, Vec<UnresolvedImport>, HashMap<String, usize>)> = files
         .par_iter()
         .filter(|f| !f.is_dir)
         .map(|file| {
@@ -214,10 +217,11 @@ fn resolve_all_imports(
 
             if is_ts_js_lang(&file.lang) {
                 let Some(resolver) = ts_js_resolver else {
-                    return (Vec::new(), Vec::new());
+                    return (Vec::new(), Vec::new(), HashMap::new());
                 };
                 let mut file_edges = Vec::new();
                 let mut file_unresolved = Vec::new();
+                let mut file_missing_bare: HashMap<String, usize> = HashMap::new();
 
                 if let Some(sites) = import_sites.and_then(|m| m.get(&file.path)) {
                     for (specifier, line) in sites {
@@ -231,6 +235,7 @@ fn resolve_all_imports(
                             &stats,
                             &mut file_edges,
                             &mut file_unresolved,
+                            &mut file_missing_bare,
                         );
                     }
                 } else if let Some(imports) = file.sa.as_ref().and_then(|sa| sa.imp.as_ref()) {
@@ -245,16 +250,17 @@ fn resolve_all_imports(
                             &stats,
                             &mut file_edges,
                             &mut file_unresolved,
+                            &mut file_missing_bare,
                         );
                     }
                 }
 
-                return (file_edges, file_unresolved);
+                return (file_edges, file_unresolved, file_missing_bare);
             }
 
             let imports = match file.sa.as_ref().and_then(|sa| sa.imp.as_ref()) {
                 Some(imp) => imp,
-                None => return (Vec::new(), Vec::new()),
+                None => return (Vec::new(), Vec::new(), HashMap::new()),
             };
             // Per-file env: directory_is_package comes from the file's language profile (TOML)
             let profile = crate::analysis::lang_registry::profile(&file.lang);
@@ -293,18 +299,26 @@ fn resolve_all_imports(
                     resolve_single_specifier(&src, &idx, &env, &stats)
                 })
                 .collect();
-            (file_edges, Vec::new())
+            (file_edges, Vec::new(), HashMap::new())
         })
         .collect();
 
     let mut edges = Vec::new();
     let mut unresolved_internal = Vec::new();
-    for (file_edges, file_unresolved) in per_file {
+    let mut missing_bare_counts: HashMap<String, usize> = HashMap::new();
+    for (file_edges, file_unresolved, file_missing_bare) in per_file {
         edges.extend(file_edges);
         unresolved_internal.extend(file_unresolved);
+        for (mp, cnt) in file_missing_bare {
+            *missing_bare_counts.entry(mp).or_insert(0) += cnt;
+        }
     }
     unresolved_internal.sort();
     unresolved_internal.dedup();
+
+    let missing_tsconfig_extends = ts_js_resolver
+        .map(|r| r.build_missing_tsconfig_extends(&missing_bare_counts))
+        .unwrap_or_default();
 
     let unresolved = stats.unresolved_count.load(std::sync::atomic::Ordering::Relaxed);
     let resolved = stats.resolved_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -318,6 +332,7 @@ fn resolve_all_imports(
     ImportResolveOutput {
         edges,
         unresolved_internal,
+        missing_tsconfig_extends,
     }
 }
 
@@ -332,6 +347,7 @@ fn handle_ts_js_specifier(
     stats: &ResolutionStats,
     file_edges: &mut Vec<ImportEdge>,
     file_unresolved: &mut Vec<UnresolvedImport>,
+    file_missing_bare: &mut HashMap<String, usize>,
 ) {
     match resolver.resolve(specifier, file, file_dir, known_files) {
         TsJsResolution::Resolved(target) => {
@@ -343,7 +359,17 @@ fn handle_ts_js_specifier(
                 to_file: target,
             });
         }
-        TsJsResolution::SelfImport | TsJsResolution::External => {}
+        TsJsResolution::SelfImport => {}
+        TsJsResolution::External => {
+            if !specifier.is_empty()
+                && !specifier.starts_with('<')
+                && !is_relative_specifier(specifier)
+            {
+                for missing_path in resolver.missing_extends_paths_for_file(&file.path) {
+                    *file_missing_bare.entry(missing_path.clone()).or_insert(0) += 1;
+                }
+            }
+        }
         TsJsResolution::UnresolvedInternal(kind) => {
             stats
                 .unresolved_count

@@ -34,6 +34,19 @@ struct CollectedFile {
     mtime: f64,
 }
 
+/// File skipped during collection because its size exceeded `max_file_size_kb`.
+struct OversizedFile {
+    rel_path: String,
+    lang: String,
+}
+
+/// Result of file collection (git or filesystem walk).
+struct CollectionOutput {
+    files: Vec<CollectedFile>,
+    oversized_files: Vec<OversizedFile>,
+    file_cap_reached: bool,
+}
+
 /// Extract mtime as f64 seconds since UNIX_EPOCH from file metadata.
 pub(crate) fn extract_mtime(meta: &fs::Metadata, path: &Path) -> f64 {
     meta.modified()
@@ -50,13 +63,17 @@ pub(crate) fn extract_mtime(meta: &fs::Metadata, path: &Path) -> f64 {
 
 /// Process a single walker entry: check filters, extract metadata, send to channel.
 /// Returns Quit if the file limit was reached or the channel is disconnected.
+#[allow(clippy::too_many_arguments)]
 fn process_walk_entry(
     entry: &ignore::DirEntry,
     root: &Path,
     project_excludes: &[String],
     file_size_limit: u64,
+    max_files: usize,
     count: &std::sync::atomic::AtomicUsize,
+    cap_reached: &std::sync::atomic::AtomicBool,
     tx: &crossbeam_channel::Sender<CollectedFile>,
+    oversized_tx: &crossbeam_channel::Sender<OversizedFile>,
 ) -> ignore::WalkState {
     use std::sync::atomic::Ordering;
 
@@ -77,19 +94,28 @@ fn process_walk_entry(
     if should_ignore_file(&path) {
         return ignore::WalkState::Continue;
     }
+    let lang = detect_lang(&path);
     if let Some(ref rel_str) = rel {
-        let lang = detect_lang(&path);
         if should_ignore_path_for_lang(rel_str, &lang) {
             return ignore::WalkState::Continue;
         }
     }
     let meta = match fs::metadata(&path) {
-        Ok(m) if m.len() <= file_size_limit => m,
-        _ => return ignore::WalkState::Continue,
+        Ok(m) => m,
+        Err(_) => return ignore::WalkState::Continue,
     };
+    if meta.len() > file_size_limit {
+        let rel_path = rel.unwrap_or_else(|| normalize_path(path.to_string_lossy()));
+        let _ = oversized_tx.send(OversizedFile { rel_path, lang });
+        return ignore::WalkState::Continue;
+    }
     let prev = count.fetch_add(1, Ordering::AcqRel);
-    if prev >= MAX_FILES {
+    if prev >= max_files {
+        cap_reached.store(true, Ordering::Release);
         return ignore::WalkState::Quit;
+    }
+    if prev + 1 >= max_files {
+        cap_reached.store(true, Ordering::Release);
     }
     let mtime = extract_mtime(&meta, &path);
     if tx.send(CollectedFile { path, mtime }).is_err() {
@@ -104,24 +130,35 @@ fn process_walk_entry(
 /// When `tracked_only` is false (default), includes tracked files and untracked
 /// files not ignored by git (`--cached --others --exclude-standard`).
 /// When `tracked_only` is true, lists tracked files only (`git ls-files -z`).
-fn collect_paths(root: &Path, file_size_limit: u64, tracked_only: bool) -> Vec<CollectedFile> {
+fn collect_paths_with_cap(
+    root: &Path,
+    file_size_limit: u64,
+    tracked_only: bool,
+    max_files: usize,
+) -> CollectionOutput {
     let project_excludes = load_project_excludes(root);
     // Try git ls-files first for git repositories.
-    if let Some((files, total_git)) =
-        collect_paths_git(root, &project_excludes, file_size_limit, tracked_only)
+    if let Some((out, total_git)) =
+        collect_paths_git(root, &project_excludes, file_size_limit, tracked_only, max_files)
     {
-        if !files.is_empty() || tracked_only || total_git > 0 || root.join(".git").exists() {
+        if !out.files.is_empty()
+            || !out.oversized_files.is_empty()
+            || tracked_only
+            || total_git > 0
+            || root.join(".git").exists()
+        {
             crate::debug_log!(
-                "[scan] using git ls-files ({} files, tracked_only={})",
-                files.len(),
+                "[scan] using git ls-files ({} files, {} oversized, tracked_only={})",
+                out.files.len(),
+                out.oversized_files.len(),
                 tracked_only
             );
-            return files;
+            return out;
         }
     }
     // Fallback: filesystem walk for non-git directories
     crate::debug_log!("[scan] not a git repo, falling back to filesystem walk");
-    collect_paths_walk(root, &project_excludes, file_size_limit)
+    collect_paths_walk(root, &project_excludes, file_size_limit, max_files)
 }
 
 /// Collect files via `git ls-files` — returns None if not a git repo or git fails.
@@ -131,7 +168,8 @@ fn collect_paths_git(
     project_excludes: &[String],
     file_size_limit: u64,
     tracked_only: bool,
-) -> Option<(Vec<CollectedFile>, usize)> {
+    max_files: usize,
+) -> Option<(CollectionOutput, usize)> {
     let mut cmd = std::process::Command::new("git");
     if tracked_only {
         cmd.args(["ls-files", "-z"]);
@@ -150,51 +188,76 @@ fn collect_paths_git(
     let mut ignored_project = 0u32;
     let mut ignored_ext = 0u32;
     let mut meta_fail = 0u32;
-    let mut too_big = 0u32;
-    let files: Vec<CollectedFile> = stdout
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .filter(|s| seen.insert(*s))
-        .filter_map(|rel| {
-            total_git += 1;
-            let rel_norm = normalize_path(std::borrow::Cow::Borrowed(rel));
-            if is_project_excluded(&rel_norm, project_excludes) {
-                ignored_project += 1;
-                return None;
+    let mut files: Vec<CollectedFile> = Vec::new();
+    let mut oversized_files: Vec<OversizedFile> = Vec::new();
+    let mut file_cap_reached = false;
+
+    for rel in stdout.split('\0').filter(|s| !s.is_empty()) {
+        if !seen.insert(rel) {
+            continue;
+        }
+        total_git += 1;
+        let rel_norm = normalize_path(std::borrow::Cow::Borrowed(rel));
+        if is_project_excluded(&rel_norm, project_excludes) {
+            ignored_project += 1;
+            continue;
+        }
+        let abs = root.join(rel);
+        if should_ignore_file(&abs) {
+            ignored_ext += 1;
+            continue;
+        }
+        let meta = match fs::metadata(&abs) {
+            Ok(m) => m,
+            Err(_) => {
+                // Deleted in working tree or broken symlink — skip cleanly.
+                meta_fail += 1;
+                continue;
             }
-            let abs = root.join(rel);
-            if should_ignore_file(&abs) {
-                ignored_ext += 1;
-                return None;
-            }
-            let meta = match fs::metadata(&abs) {
-                Ok(m) => m,
-                Err(_) => {
-                    // Deleted in working tree or broken symlink — skip cleanly.
-                    meta_fail += 1;
-                    return None;
-                }
-            };
-            if !meta.is_file() || meta.len() > file_size_limit {
-                if meta.len() > file_size_limit {
-                    too_big += 1;
-                }
-                return None;
-            }
-            let mtime = extract_mtime(&meta, &abs);
-            Some(CollectedFile { path: abs, mtime })
-        })
-        .take(MAX_FILES)
-        .collect();
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > file_size_limit {
+            oversized_files.push(OversizedFile {
+                rel_path: rel_norm,
+                lang: detect_lang(&abs),
+            });
+            continue;
+        }
+        if files.len() >= max_files {
+            file_cap_reached = true;
+            break;
+        }
+        let mtime = extract_mtime(&meta, &abs);
+        files.push(CollectedFile { path: abs, mtime });
+        if files.len() >= max_files {
+            file_cap_reached = true;
+            break;
+        }
+    }
 
     let dropped = total_git.saturating_sub(files.len());
     if dropped > 0 {
         crate::debug_log!(
             "[scan] git ls-files: {} total, {} kept, {} dropped (project:{}, ext:{}, meta:{}, big:{})",
-            total_git, files.len(), dropped, ignored_project, ignored_ext, meta_fail, too_big
+            total_git,
+            files.len(),
+            dropped,
+            ignored_project,
+            ignored_ext,
+            meta_fail,
+            oversized_files.len()
         );
     }
-    Some((files, total_git))
+    Some((
+        CollectionOutput {
+            files,
+            oversized_files,
+            file_cap_reached,
+        },
+        total_git,
+    ))
 }
 
 /// Fallback: filesystem walk for non-git directories.
@@ -203,18 +266,22 @@ fn collect_paths_walk(
     root: &Path,
     project_excludes: &[String],
     file_size_limit: u64,
-) -> Vec<CollectedFile> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    max_files: usize,
+) -> CollectionOutput {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let count = Arc::new(AtomicUsize::new(0));
+    let cap_reached = Arc::new(AtomicBool::new(false));
     let root_buf = Arc::new(root.to_path_buf());
     let project_excludes = Arc::new(project_excludes.to_vec());
     // MUST be unbounded: run() blocks until all walker threads finish, and
     // rx.iter() only runs after run() returns. A bounded channel deadlocks
     // when walker threads fill it and block on send() — nobody is reading.
     let (tx, rx) = crossbeam_channel::unbounded::<CollectedFile>();
+    let (oversized_tx, oversized_rx) = crossbeam_channel::unbounded::<OversizedFile>();
 
     let count_w = Arc::clone(&count);
+    let cap_w = Arc::clone(&cap_reached);
     let filter_root = Arc::clone(&root_buf);
     let filter_excludes = Arc::clone(&project_excludes);
     WalkBuilder::new(root)
@@ -245,11 +312,14 @@ fn collect_paths_walk(
         .build_parallel()
         .run(|| {
             let tx = tx.clone();
+            let oversized_tx = oversized_tx.clone();
             let count = Arc::clone(&count_w);
+            let cap_reached = Arc::clone(&cap_w);
             let root = Arc::clone(&root_buf);
             let project_excludes = Arc::clone(&project_excludes);
             Box::new(move |result| {
-                if count.load(Ordering::Acquire) >= MAX_FILES {
+                if count.load(Ordering::Acquire) >= max_files {
+                    cap_reached.store(true, Ordering::Release);
                     return ignore::WalkState::Quit;
                 }
                 if let Ok(entry) = result {
@@ -258,16 +328,27 @@ fn collect_paths_walk(
                         root.as_ref(),
                         project_excludes.as_ref(),
                         file_size_limit,
+                        max_files,
                         &count,
+                        &cap_reached,
                         &tx,
+                        &oversized_tx,
                     );
                 }
                 ignore::WalkState::Continue
             })
         });
     drop(tx); // close sender so rx.iter() terminates
+    drop(oversized_tx);
 
-    rx.iter().collect()
+    let files: Vec<CollectedFile> = rx.iter().collect();
+    let oversized_files: Vec<OversizedFile> = oversized_rx.iter().collect();
+    let file_cap_reached = cap_reached.load(Ordering::Acquire) || files.len() >= max_files;
+    CollectionOutput {
+        files,
+        oversized_files,
+        file_cap_reached,
+    }
 }
 
 /// Classification of what happened when scanning and parsing a single file.
@@ -415,10 +496,15 @@ fn scan_and_parse_file(
 }
 
 /// Aggregate per-file scan outcomes into a deterministic `ScanCoverage`.
-fn build_scan_coverage(scanned: &[ScannedFile]) -> ScanCoverage {
+fn build_scan_coverage(
+    scanned: &[ScannedFile],
+    oversized: &[OversizedFile],
+    file_cap_reached: bool,
+) -> ScanCoverage {
     let mut coverage = ScanCoverage::default();
     let mut languages: BTreeMap<String, LanguageCoverage> = BTreeMap::new();
     let mut failed_files: Vec<FailedParseFile> = Vec::new();
+    let mut skipped_large_files: Vec<String> = Vec::new();
 
     for item in scanned {
         coverage.files_found += 1;
@@ -430,6 +516,7 @@ fn build_scan_coverage(scanned: &[ScannedFile]) -> ScanCoverage {
             FileCoverageKind::SkippedTooLarge => {
                 coverage.source_files_found += 1;
                 coverage.files_skipped += 1;
+                skipped_large_files.push(item.node.path.clone());
                 let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
                     grammar_loaded: lang_registry::is_grammar_loaded(lang),
                     ..Default::default()
@@ -479,7 +566,40 @@ fn build_scan_coverage(scanned: &[ScannedFile]) -> ScanCoverage {
         }
     }
 
+    for ov in oversized {
+        coverage.files_found += 1;
+        coverage.files_skipped += 1;
+        skipped_large_files.push(ov.rel_path.clone());
+        if lang_registry::is_analyzable_language(&ov.lang) {
+            coverage.source_files_found += 1;
+            let loaded = lang_registry::is_grammar_loaded(&ov.lang);
+            let expected = if loaded {
+                None
+            } else {
+                Some(
+                    lang_registry::expected_grammar_path(&ov.lang)
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            };
+            let entry = languages
+                .entry(ov.lang.clone())
+                .or_insert_with(|| LanguageCoverage {
+                    grammar_loaded: loaded,
+                    expected_grammar_path: expected,
+                    ..Default::default()
+                });
+            entry.found += 1;
+            entry.skipped += 1;
+            if !loaded {
+                entry.grammar_loaded = false;
+            }
+        }
+    }
+
     failed_files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.language.cmp(&b.language)));
+    skipped_large_files.sort();
+    skipped_large_files.dedup();
 
     let mut missing_grammars = Vec::new();
     for (lang, cov) in &languages {
@@ -500,27 +620,33 @@ fn build_scan_coverage(scanned: &[ScannedFile]) -> ScanCoverage {
     coverage.languages = languages;
     coverage.missing_grammars = missing_grammars;
     coverage.failed_files = failed_files;
+    coverage.skipped_large_files = skipped_large_files;
+    coverage.file_cap_reached = file_cap_reached;
     coverage
 }
 
 /// Collect files, scan + parse each in parallel. One read per file, cancellable.
 /// Replaces the old three-phase approach (collect → tokei → scan → parse).
+#[allow(clippy::too_many_arguments)]
 fn walk_and_scan_files(
     root: &Path,
     max_file_size: u64,
     max_parse_size_kb: usize,
     tracked_only: bool,
+    max_files: usize,
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<(String, u32)>>) {
     emit("Collecting files\u{2026}", 5);
-    let collected = collect_paths(root, max_file_size * 1024, tracked_only);
-    let total_files = collected.len();
+    let collected_out = collect_paths_with_cap(root, max_file_size * 1024, tracked_only, max_files);
+    let total_files = collected_out.files.len();
     crate::debug_log!(
-        "[scan] collect_paths: {:.1}ms ({} files)",
+        "[scan] collect_paths: {:.1}ms ({} files, {} oversized, cap_reached={})",
         scan_t0.elapsed().as_secs_f64() * 1000.0,
-        total_files
+        total_files,
+        collected_out.oversized_files.len(),
+        collected_out.file_cap_reached
     );
 
     emit(&format!("Scanning & parsing ({total_files} files)"), 15);
@@ -528,7 +654,8 @@ fn walk_and_scan_files(
     // Parallel scan + parse per file with cancel check.
     // Progress is reported via atomic counter — the emit callback runs on
     // the main scan thread after rayon completes, not inside rayon workers.
-    let scanned: Vec<ScannedFile> = collected
+    let scanned: Vec<ScannedFile> = collected_out
+        .files
         .par_iter()
         .filter_map(|c| {
             if let Some(ct) = cancel {
@@ -540,7 +667,11 @@ fn walk_and_scan_files(
         })
         .collect();
 
-    let coverage = build_scan_coverage(&scanned);
+    let coverage = build_scan_coverage(
+        &scanned,
+        &collected_out.oversized_files,
+        collected_out.file_cap_reached,
+    );
     let mut files = Vec::with_capacity(scanned.len());
     let mut import_sites_by_file: HashMap<String, Vec<(String, u32)>> = HashMap::new();
     for item in scanned {
@@ -595,7 +726,7 @@ struct BuildContext<'a> {
 /// Build the file tree and emit a tree-ready snapshot, then build graphs.
 fn build_tree_and_graphs(
     files: Vec<FileNode>,
-    coverage: ScanCoverage,
+    mut coverage: ScanCoverage,
     import_sites: &HashMap<String, Vec<(String, u32)>>,
     bctx: &BuildContext<'_>,
 ) -> ScanResult {
@@ -646,6 +777,7 @@ fn build_tree_and_graphs(
         bctx.max_call_targets,
         Some(import_sites),
     );
+    coverage.missing_tsconfig_extends = gr.missing_tsconfig_extends;
 
     crate::debug_log!(
         "[scan] build_graphs done at: {:.1}ms | {} import, {} call, {} inherit edges",
@@ -701,6 +833,27 @@ pub fn scan_directory_with_options(
     options: &ScanOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ScanResult, AppError> {
+    scan_directory_with_cap(
+        root_path,
+        on_progress,
+        on_tree_ready,
+        limits,
+        options,
+        MAX_FILES,
+        cancel,
+    )
+}
+
+/// Internal entry point allowing an explicit `max_files` cap (defaults to `MAX_FILES` = 100,000).
+pub(crate) fn scan_directory_with_cap(
+    root_path: &str,
+    on_progress: Option<&dyn Fn(ScanProgress)>,
+    on_tree_ready: Option<&dyn Fn(Snapshot)>,
+    limits: &ScanLimits,
+    options: &ScanOptions,
+    max_files: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ScanResult, AppError> {
     let scan_t0 = std::time::Instant::now();
     let root = Path::new(root_path);
     if !root.exists() || !root.is_dir() {
@@ -725,6 +878,7 @@ pub fn scan_directory_with_options(
         limits.max_file_size_kb,
         limits.max_parse_size_kb,
         options.tracked_only,
+        max_files,
         scan_t0,
         &emit,
         cancel,
@@ -751,8 +905,8 @@ pub fn scan_directory_with_options(
 
 /// Re-exports for convenient access.
 pub use self::common::{
-    FailedParseFile, LanguageCoverage, MissingGrammar, ScanCoverage, ScanCoverageError,
-    ScanOptions, ScanResult, UnresolvedImport, UnresolvedImportKind,
+    FailedParseFile, LanguageCoverage, MissingGrammar, MissingTsConfigExtends, ScanCoverage,
+    ScanCoverageError, ScanOptions, ScanResult, UnresolvedImport, UnresolvedImportKind,
 };
 
 #[cfg(test)]
@@ -919,12 +1073,16 @@ mod tests {
                 load_error: None,
             }],
             failed_files: vec![],
+            skipped_large_files: vec![],
+            file_cap_reached: false,
+            missing_tsconfig_extends: vec![],
         };
         let err = cov.validate("/repo").unwrap_err().to_string();
         assert!(err.contains("typescript"), "{err}");
         assert!(err.contains("3 files"), "{err}");
         assert!(err.contains("/opt/plugins/typescript/grammars/linux-x86_64.so"), "{err}");
         assert!(err.contains("Install the grammar"), "{err}");
+        assert!(err.contains("sentrux plugin add typescript"), "{err}");
         assert!(err.contains(".sentrux/exclude"), "{err}");
 
         // 2. Parser returning no tree is reported as a failure.
@@ -949,6 +1107,9 @@ mod tests {
             languages: BTreeMap::new(),
             missing_grammars: vec![],
             failed_files: vec![],
+            skipped_large_files: vec![],
+            file_cap_reached: false,
+            missing_tsconfig_extends: vec![],
         };
         let err = empty.validate("/docs-only").unwrap_err().to_string();
         assert!(err.contains("no source files of a known language"), "{err}");
@@ -963,6 +1124,9 @@ mod tests {
             languages: BTreeMap::new(),
             missing_grammars: vec![],
             failed_files: vec![],
+            skipped_large_files: vec!["src/a.ts".into(), "src/b.ts".into()],
+            file_cap_reached: false,
+            missing_tsconfig_extends: vec![],
         };
         let err = none_parsed.validate("/huge").unwrap_err().to_string();
         assert!(err.contains("no files could be parsed"), "{err}");
@@ -970,6 +1134,10 @@ mod tests {
 
     #[test]
     fn syntax_error_file_that_produces_tree_is_not_a_parse_failure() {
+        assert!(
+            lang_registry::is_grammar_loaded("typescript"),
+            "typescript grammar must be loaded for syntax error scan test"
+        );
         let tmp = unique_tmp("syntax_err");
         fs::create_dir_all(tmp.join("src")).unwrap();
         // Deliberate syntax error — tree-sitter still produces a tree with ERROR nodes.
@@ -988,12 +1156,131 @@ mod tests {
         )
         .expect("scan succeeds");
 
-        if lang_registry::is_grammar_loaded("typescript") {
-            assert_eq!(res.coverage.files_parsed, 1);
-            assert_eq!(res.coverage.files_failed, 0);
-            assert!(res.coverage.validate(tmp.to_str().unwrap()).is_ok());
-        }
+        assert_eq!(res.coverage.files_parsed, 1);
+        assert_eq!(res.coverage.files_failed, 0);
+        assert!(res.coverage.validate(tmp.to_str().unwrap()).is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oversized_files_are_counted_and_listed_as_skipped() {
+        assert!(
+            lang_registry::is_grammar_loaded("typescript"),
+            "typescript grammar must be loaded for oversized file coverage test"
+        );
+
+        let limits = ScanLimits {
+            max_file_size_kb: 4,
+            max_parse_size_kb: 1,
+            max_call_targets: 5,
+        };
+
+        for is_git in [false, true] {
+            let tmp = unique_tmp(if is_git { "oversized_git" } else { "oversized_walk" });
+            fs::create_dir_all(tmp.join("src")).unwrap();
+            fs::write(tmp.join("src/small.ts"), "export const ok = 1;\n").unwrap();
+            // > 1 KB (exceeds max_parse_size_kb) and <= 4 KB
+            fs::write(
+                tmp.join("src/medium_parse_skip.ts"),
+                format!("export const m = '{}';\n", "a".repeat(2000)),
+            )
+            .unwrap();
+            // > 4 KB (exceeds max_file_size_kb)
+            fs::write(
+                tmp.join("src/huge_file_skip.ts"),
+                format!("export const h = '{}';\n", "b".repeat(6000)),
+            )
+            .unwrap();
+
+            if is_git {
+                git(&tmp, &["init", "-q"]);
+                git(&tmp, &["add", "."]);
+                git(&tmp, &["commit", "-q", "-m", "initial"]);
+            }
+
+            let res = scan_directory_with_options(
+                tmp.to_str().unwrap(),
+                None,
+                None,
+                &limits,
+                &ScanOptions { tracked_only: false },
+                None,
+            )
+            .expect("scan succeeds");
+
+            assert_eq!(res.coverage.files_found, 3, "is_git={is_git} cov={:?}", res.coverage);
+            assert_eq!(res.coverage.files_parsed, 1, "is_git={is_git} cov={:?}", res.coverage);
+            assert_eq!(res.coverage.files_skipped, 2, "is_git={is_git} cov={:?}", res.coverage);
+            assert_eq!(
+                res.coverage.skipped_large_files,
+                vec![
+                    "src/huge_file_skip.ts".to_string(),
+                    "src/medium_parse_skip.ts".to_string()
+                ],
+                "is_git={is_git}"
+            );
+            let ts_cov = res.coverage.languages.get("typescript").expect("typescript coverage");
+            assert_eq!(ts_cov.found, 3);
+            assert_eq!(ts_cov.parsed, 1);
+            assert_eq!(ts_cov.skipped, 2);
+
+            let line = res.coverage.summary_line();
+            assert!(line.contains("2 skipped (size limit)"), "line={line}");
+            assert!(line.contains("src/huge_file_skip.ts"), "line={line}");
+            assert!(line.contains("src/medium_parse_skip.ts"), "line={line}");
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn reaching_file_cap_marks_coverage_and_fails_gate() {
+        assert!(
+            lang_registry::is_grammar_loaded("typescript"),
+            "typescript grammar must be loaded for file cap test"
+        );
+
+        for is_git in [false, true] {
+            let tmp = unique_tmp(if is_git { "cap_git" } else { "cap_walk" });
+            fs::create_dir_all(tmp.join("src")).unwrap();
+            for i in 0..5 {
+                fs::write(
+                    tmp.join(format!("src/mod_{i}.ts")),
+                    format!("export const v{i} = {i};\n"),
+                )
+                .unwrap();
+            }
+
+            if is_git {
+                git(&tmp, &["init", "-q"]);
+                git(&tmp, &["add", "."]);
+                git(&tmp, &["commit", "-q", "-m", "initial"]);
+            }
+
+            let res = scan_directory_with_cap(
+                tmp.to_str().unwrap(),
+                None,
+                None,
+                &default_limits(),
+                &ScanOptions { tracked_only: false },
+                3,
+                None,
+            )
+            .expect("scan succeeds");
+
+            assert!(res.coverage.file_cap_reached, "is_git={is_git} should mark cap reached");
+            assert!(res.coverage.summary_line().contains("file cap reached"));
+            assert!(res.coverage.validate_parse(tmp.to_str().unwrap()).is_ok());
+            let gate_err = res
+                .coverage
+                .validate_gate(tmp.to_str().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(gate_err.contains("file cap reached"), "gate_err={gate_err}");
+            assert!(gate_err.contains("100000"), "gate_err={gate_err}");
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }

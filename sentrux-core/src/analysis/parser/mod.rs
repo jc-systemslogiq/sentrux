@@ -565,16 +565,18 @@ mod outcome_tests {
             ParseOutcome::MissingGrammar
         ));
 
-        if lang_registry::is_grammar_loaded("typescript") {
-            let outcome = parse_file_from_content_detailed(
-                b"export function broken( {\n  return 1 + ;\n",
-                "typescript",
-            );
-            assert!(
-                matches!(outcome, ParseOutcome::Parsed(_)),
-                "syntax errors that still produce a tree must not be a ParseFailed outcome"
-            );
-        }
+        assert!(
+            lang_registry::is_grammar_loaded("typescript"),
+            "typescript grammar must be loaded for parser outcome test"
+        );
+        let outcome = parse_file_from_content_detailed(
+            b"export function broken( {\n  return 1 + ;\n",
+            "typescript",
+        );
+        assert!(
+            matches!(outcome, ParseOutcome::Parsed(_)),
+            "syntax errors that still produce a tree must not be a ParseFailed outcome"
+        );
     }
 
     #[test]

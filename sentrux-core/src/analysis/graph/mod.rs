@@ -6,7 +6,7 @@
 
 use super::entry_points::{compute_exec_depth, detect_entry_points};
 use super::resolver::suffix::resolve_path_imports_detailed;
-use crate::analysis::scanner::common::UnresolvedImport;
+use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImport};
 use crate::core::types::{CallEdge, EntryPoint, FileNode, ImportEdge, InheritEdge};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ pub struct GraphResult {
     pub exec_depth: HashMap<String, u32>,
     /// Internal imports (relative, alias, workspace) that resolved to nothing
     pub unresolved_internal: Vec<UnresolvedImport>,
+    /// Missing local or workspace tsconfig `extends` targets referenced by governing configs
+    pub missing_tsconfig_extends: Vec<MissingTsConfigExtends>,
 }
 
 /// Build cross-file graphs from a flat list of file references with structural analysis.
@@ -63,6 +65,7 @@ pub fn build_graphs_with_sites(
     let resolved = resolve_path_imports_detailed(files, scan_root, import_sites);
     let mut import_edges = resolved.edges;
     let unresolved_internal = resolved.unresolved_internal;
+    let missing_tsconfig_extends = resolved.missing_tsconfig_extends;
     let t_imports = t0.elapsed();
 
     // Dedup BEFORE building target index to avoid wasted allocations
@@ -83,6 +86,7 @@ pub fn build_graphs_with_sites(
         entry_points,
         exec_depth,
         unresolved_internal,
+        missing_tsconfig_extends,
     }
 }
 

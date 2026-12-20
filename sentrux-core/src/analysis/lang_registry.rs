@@ -34,6 +34,8 @@ pub struct LangRegistry {
     failed: Vec<String>,
     /// Load error indexed by plugin directory/language name.
     failed_by_lang: HashMap<String, String>,
+    /// Plugin directory path for custom/failed plugins (used to report expected grammar path).
+    plugin_dir_by_lang: HashMap<String, PathBuf>,
     /// Extension → language name for ALL known plugins (including those without grammars).
     /// Used for display-only language detection (file counting, coloring).
     ext_display: HashMap<String, String>,
@@ -75,6 +77,7 @@ impl LangRegistry {
             configs: Vec::new(),
             failed: Vec::new(),
             failed_by_lang: HashMap::new(),
+            plugin_dir_by_lang: HashMap::new(),
             ext_display: HashMap::new(),
             filename_map: HashMap::new(),
             filename_prefix_map: Vec::new(),
@@ -179,9 +182,7 @@ impl LangRegistry {
         let (plugins, errors) = crate::analysis::plugin::load_all_plugins();
         for err in &errors {
             crate::debug_log!("[plugin] Error: {}: {}", err.plugin_dir.display(), err.error);
-            if let Some(lang) = err.plugin_dir.file_name().and_then(|n| n.to_str()) {
-                self.failed_by_lang.insert(lang.to_string(), err.error.clone());
-            }
+            self.register_failed_plugin_metadata(&err.plugin_dir, &err.error);
             self.failed.push(format!("{}: {}", err.plugin_dir.display(), err.error));
         }
         for plugin in plugins {
@@ -211,9 +212,128 @@ impl LangRegistry {
                 Err(e) => {
                     let msg = format!("{}: query failed: {:?}", plugin.name, e);
                     crate::debug_log!("[plugin] {}", msg);
+                    if !self.display_only_langs.contains(&plugin.name) {
+                        self.analyzable_langs.insert(plugin.name.clone());
+                    }
+                    for ext in &plugin.extensions {
+                        self.ext_display
+                            .entry(ext.clone())
+                            .or_insert_with(|| plugin.name.clone());
+                    }
                     self.failed_by_lang.insert(plugin.name.clone(), format!("query failed: {:?}", e));
                     self.failed.push(msg);
                 }
+            }
+        }
+    }
+
+    /// Register metadata from a failed plugin's `plugin.toml` so custom plugins whose
+    /// grammar failed to load are still recognized as known languages during scans.
+    fn register_failed_plugin_metadata(&mut self, plugin_dir: &std::path::Path, error: &str) {
+        let dir_name = plugin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+
+        let toml_value = std::fs::read_to_string(plugin_dir.join("plugin.toml"))
+            .ok()
+            .and_then(|content| toml::from_str::<toml::Value>(&content).ok());
+
+        let plugin_table = toml_value.as_ref().and_then(|v| v.get("plugin"));
+        let name = plugin_table
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| dir_name.clone());
+
+        let Some(name) = name else {
+            return;
+        };
+
+        self.failed_by_lang.insert(name.clone(), error.to_string());
+        self.plugin_dir_by_lang
+            .insert(name.clone(), plugin_dir.to_path_buf());
+        if let Some(ref dn) = dir_name {
+            if dn != &name {
+                self.failed_by_lang.insert(dn.clone(), error.to_string());
+            }
+        }
+
+        let Some(ref val) = toml_value else {
+            return;
+        };
+
+        // Extensions
+        if let Some(exts) = plugin_table
+            .and_then(|p| p.get("extensions"))
+            .and_then(|v| v.as_array())
+        {
+            for ext in exts.iter().filter_map(|v| v.as_str()) {
+                let ext = ext.trim();
+                if !ext.is_empty() {
+                    self.ext_display
+                        .entry(ext.to_string())
+                        .or_insert_with(|| name.clone());
+                }
+            }
+        }
+
+        // Filenames
+        if let Some(fnames) = plugin_table
+            .and_then(|p| p.get("filenames"))
+            .and_then(|v| v.as_array())
+        {
+            for fname in fnames.iter().filter_map(|v| v.as_str()) {
+                let fname = fname.trim();
+                if fname.is_empty() {
+                    continue;
+                }
+                if let Some(prefix) = fname.strip_suffix('*') {
+                    let pair = (prefix.to_string(), name.clone());
+                    if !self.filename_prefix_map.contains(&pair) {
+                        self.filename_prefix_map.push(pair);
+                    }
+                } else {
+                    self.filename_map
+                        .entry(fname.to_string())
+                        .or_insert_with(|| name.clone());
+                }
+            }
+        }
+
+        // Capabilities: empty array = display-only; non-empty or omitted = analyzable.
+        match val
+            .get("queries")
+            .and_then(|q| q.get("capabilities"))
+            .and_then(|v| v.as_array())
+        {
+            Some(caps) if caps.is_empty() => {
+                self.display_only_langs.insert(name.clone());
+                self.analyzable_langs.remove(&name);
+            }
+            _ => {
+                self.display_only_langs.remove(&name);
+                self.analyzable_langs.insert(name.clone());
+            }
+        }
+
+        // Per-language ignored_dirs
+        if let Some(dirs) = val
+            .get("semantics")
+            .and_then(|s| s.get("project"))
+            .and_then(|p| p.get("ignored_dirs"))
+            .and_then(|v| v.as_array())
+        {
+            let ignored: Vec<String> = dirs
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if !ignored.is_empty() {
+                self.embedded_ignored_dirs.insert(name, ignored);
             }
         }
     }
@@ -354,9 +474,16 @@ pub fn is_grammar_loaded(lang: &str) -> bool {
 
 /// Expected filesystem path for a language's compiled grammar library.
 pub fn expected_grammar_path(lang: &str) -> PathBuf {
-    let base = crate::analysis::plugin::plugins_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.sentrux/plugins"));
-    base.join(lang)
+    let plugin_dir = REGISTRY
+        .plugin_dir_by_lang
+        .get(lang)
+        .cloned()
+        .unwrap_or_else(|| {
+            crate::analysis::plugin::plugins_dir()
+                .unwrap_or_else(|| PathBuf::from("~/.sentrux/plugins"))
+                .join(lang)
+        });
+    plugin_dir
         .join("grammars")
         .join(crate::analysis::plugin::manifest::PluginManifest::grammar_filename())
 }
