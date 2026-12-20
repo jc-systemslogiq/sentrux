@@ -220,7 +220,7 @@ fn extract_vue_sfc_detailed(tree: &Tree, content: &[u8]) -> ParseOutcome {
     mark_comment_lines(root, 0, &mut is_comment);
 
     let mut functions: Vec<FuncInfo> = Vec::new();
-    let mut vue_anon_counts: HashMap<String, usize> = HashMap::new();
+    let mut anon_name_counts: HashMap<String, usize> = HashMap::new();
     let mut classes: Vec<crate::core::types::ClassInfo> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
     let mut import_set: HashSet<String> = HashSet::new();
@@ -269,24 +269,18 @@ fn extract_vue_sfc_detailed(tree: &Tree, content: &[u8]) -> ParseOutcome {
         let line_offset = row_offset as u32;
         mark_comment_lines(sub_tree.root_node(), row_offset, &mut is_comment);
 
-        let sub = extract_with_queries_detailed(&sub_tree, script_bytes, sub_query, script_lang);
+        let sub = extract_with_queries_detailed_with_counts(
+            &sub_tree,
+            script_bytes,
+            sub_query,
+            script_lang,
+            &mut anon_name_counts,
+        );
 
         if let Some(sub_fns) = sub.analysis.functions {
             for mut f in sub_fns {
                 f.sl += line_offset;
                 f.el += line_offset;
-                if f.is_anonymous {
-                    let base = f.n.clone();
-                    let count = vue_anon_counts
-                        .entry(base.clone())
-                        .and_modify(|c| *c += 1)
-                        .or_insert(1);
-                    if *count > 1 {
-                        let deduped = format!("{base}#{count}");
-                        f.n = deduped.clone();
-                        f.qn = Some(deduped);
-                    }
-                }
                 functions.push(f);
             }
         }
@@ -501,9 +495,10 @@ impl<'a> ExtractionState<'a> {
         self,
         pctx: &ParseContext<'_>,
         exported_names: &HashSet<String>,
+        anon_name_counts: &mut HashMap<String, usize>,
     ) -> DetailedParseResult {
         let (mut functions, func_spans) =
-            finalize_functions(self.pending_funcs, pctx, exported_names);
+            finalize_functions(self.pending_funcs, pctx, exported_names, anon_name_counts);
         let module_calls =
             distribute_calls_to_functions(&self.calls_raw, &func_spans, &mut functions);
         let analysis = StructuralAnalysis {
@@ -528,6 +523,17 @@ pub(crate) fn extract_with_queries_detailed(
     content: &[u8],
     query: &Query,
     lang: &str,
+) -> DetailedParseResult {
+    let mut anon_name_counts = HashMap::new();
+    extract_with_queries_detailed_with_counts(tree, content, query, lang, &mut anon_name_counts)
+}
+
+fn extract_with_queries_detailed_with_counts(
+    tree: &Tree,
+    content: &[u8],
+    query: &Query,
+    lang: &str,
+    anon_name_counts: &mut HashMap<String, usize>,
 ) -> DetailedParseResult {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content);
@@ -571,7 +577,7 @@ pub(crate) fn extract_with_queries_detailed(
     );
 
     state.post_process_imports(content, lang);
-    state.into_detailed(&pctx, &exported_names)
+    state.into_detailed(&pctx, &exported_names, anon_name_counts)
 }
 
 /// Extract structural analysis from a parsed syntax tree using language-specific queries.

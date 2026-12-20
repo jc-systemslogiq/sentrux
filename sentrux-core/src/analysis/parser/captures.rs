@@ -1048,6 +1048,7 @@ pub(super) fn finalize_functions(
     mut pending: Vec<PendingFunc<'_>>,
     pctx: &ParseContext<'_>,
     exported_names: &HashSet<String>,
+    anon_name_counts: &mut HashMap<String, usize>,
 ) -> (Vec<FuncInfo>, Vec<(usize, usize)>) {
     // Deterministic AST pre-order (outer functions before nested inner functions).
     pending.sort_by(|a, b| {
@@ -1081,7 +1082,6 @@ pub(super) fn finalize_functions(
     let mut functions = Vec::with_capacity(precomputed.len());
     let mut func_spans = Vec::with_capacity(precomputed.len());
     let mut final_names_by_node_id: HashMap<usize, String> = HashMap::with_capacity(precomputed.len());
-    let mut anon_name_counts: HashMap<String, usize> = HashMap::new();
 
     for (pf, sl, el, cc, cog) in precomputed {
         let ln = count_own_lines(pf.node, pctx.content, &kept_func_ids);

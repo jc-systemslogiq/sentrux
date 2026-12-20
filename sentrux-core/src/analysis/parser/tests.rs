@@ -1843,4 +1843,61 @@ const helper = () => insideHelper(); moduleAfter();
         assert!(mod_calls.contains(&"moduleAfter"), "moduleAfter must belong to module: {mod_calls:?}");
     }
 
+    #[test]
+    fn vue_dual_script_blocks_share_callback_numbering_with_unique_qualified_names() {
+        let dual_sfc = br#"<template><div /></template>
+
+<script lang="ts">
+watch(a, () => {
+  if (a.value) {
+    runA();
+  }
+});
+
+watch(b, () => {
+  if (b.value) {
+    runB();
+  }
+});
+</script>
+
+<script setup lang="ts">
+watch(c, () => {
+  if (c.value) {
+    items.filter(x => x > 0 && c.value);
+  }
+});
+
+watch(d, () => {
+  if (d.value) {
+    runD();
+  }
+});
+</script>
+"#;
+        let sa = parse_bytes(dual_sfc, "vue").expect("vue parse failed");
+        let fns = sa.functions.as_ref().expect("expected functions");
+        let qns: Vec<&str> = fns
+            .iter()
+            .map(|f| f.qn.as_deref().unwrap_or(&f.n))
+            .collect();
+        let unique: std::collections::HashSet<&str> = qns.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            qns.len(),
+            "every qualified name in a dual-script .vue file must be unique, got: {qns:?}"
+        );
+        assert_eq!(
+            qns,
+            vec![
+                "<module> > watch",
+                "<module> > watch#2",
+                "<module> > watch#3",
+                "<module> > watch#3 > filter",
+                "<module> > watch#4",
+            ],
+            "callbacks must be numbered once across both script blocks"
+        );
+    }
+
 }
