@@ -29,7 +29,30 @@ pub(super) struct CaptureResult<'a> {
     pub(super) class_kind: Option<&'a str>,
     pub(super) import_module_text: Option<String>,
     pub(super) import_node: Option<tree_sitter::Node<'a>>,
+    pub(super) import_line: u32,
     pub(super) call_line: u32,
+}
+
+/// Mutable sink for extracted import specifiers and their 1-based source lines.
+pub(super) struct ImportSink<'a> {
+    pub imports: &'a mut Vec<String>,
+    pub import_set: &'a mut HashSet<String>,
+    pub import_sites: &'a mut Vec<(String, u32)>,
+    pub import_site_set: &'a mut HashSet<(String, u32)>,
+}
+
+impl<'a> ImportSink<'a> {
+    pub(super) fn push(&mut self, module: String, line: u32) {
+        if module.is_empty() {
+            return;
+        }
+        if self.import_site_set.insert((module.clone(), line)) {
+            self.import_sites.push((module.clone(), line));
+        }
+        if self.import_set.insert(module.clone()) {
+            self.imports.push(module);
+        }
+    }
 }
 
 /// Set the result to a class definition with the given kind.
@@ -43,17 +66,15 @@ fn set_class_def<'a>(r: &mut CaptureResult<'a>, node: tree_sitter::Node<'a>, kin
 fn process_scoped_path(
     node: tree_sitter::Node,
     content: &[u8],
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
 ) {
     if let Ok(path_text) = node.utf8_text(content) {
         if let Some(last_sep) = path_text.rfind("::") {
             let module_part = &path_text[..last_sep];
             // Scoped paths (Rust ::) always use false for dots, empty namespace_sep
             let normalized = normalize_module_path(module_part, false, "");
-            if !normalized.is_empty() && import_set.insert(normalized.clone()) {
-                imports.push(normalized);
-            }
+            let line = node.start_position().row as u32 + 1;
+            sink.push(normalized, line);
         }
     }
 }
@@ -107,8 +128,7 @@ fn handle_import_capture<'a>(
     content: &[u8],
     lang: &str,
     r: &mut CaptureResult<'a>,
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
     tags: &mut Vec<String>,
     tag_set: &mut HashSet<String>,
 ) {
@@ -117,15 +137,19 @@ fn handle_import_capture<'a>(
             if !is_test_mod(cap.node, content, lang) {
                 r.match_type = Some(MatchKind::Import);
                 r.import_node = Some(cap.node);
+                if r.import_line == 0 {
+                    r.import_line = cap.node.start_position().row as u32 + 1;
+                }
             }
         }
         "import.module" => {
             r.import_module_text = cap.node.utf8_text(content).ok().map(|s| {
                 s.trim_matches(|c: char| c == '"' || c == '\'').to_string()
             });
+            r.import_line = cap.node.start_position().row as u32 + 1;
         }
         "call.scoped_path" => {
-            process_scoped_path(cap.node, content, imports, import_set);
+            process_scoped_path(cap.node, content, sink);
         }
         "entry" | "entry.point" => {
             classify_entry_tag(cap.node, content, lang, tags, tag_set);
@@ -141,15 +165,14 @@ fn process_single_capture<'a>(
     content: &[u8],
     lang: &str,
     r: &mut CaptureResult<'a>,
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
     tags: &mut Vec<String>,
     tag_set: &mut HashSet<String>,
 ) {
     if handle_definition_capture(cname, cap, content, r) {
         return;
     }
-    handle_import_capture(cname, cap, content, lang, r, imports, import_set, tags, tag_set);
+    handle_import_capture(cname, cap, content, lang, r, sink, tags, tag_set);
 }
 
 pub(super) fn classify_captures<'a>(
@@ -157,8 +180,7 @@ pub(super) fn classify_captures<'a>(
     capture_names: &[&str],
     content: &[u8],
     lang: &str,
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
     tags: &mut Vec<String>,
     tag_set: &mut HashSet<String>,
 ) -> CaptureResult<'a> {
@@ -169,12 +191,13 @@ pub(super) fn classify_captures<'a>(
         class_kind: None,
         import_module_text: None,
         import_node: None,
+        import_line: 0,
         call_line: 0,
     };
 
     for cap in captures {
         let cname = capture_names[cap.index as usize];
-        process_single_capture(cname, cap, content, lang, &mut r, imports, import_set, tags, tag_set);
+        process_single_capture(cname, cap, content, lang, &mut r, sink, tags, tag_set);
     }
     r
 }
@@ -389,11 +412,15 @@ fn apply_module_transform(module: &str, transform: &str) -> String {
 }
 
 /// Insert a normalized module path into imports if non-empty and not seen.
-fn insert_normalized(raw: &str, dots_are_seps: bool, namespace_sep: &str, imports: &mut Vec<String>, import_set: &mut HashSet<String>) {
+fn insert_normalized(
+    raw: &str,
+    line: u32,
+    dots_are_seps: bool,
+    namespace_sep: &str,
+    sink: &mut ImportSink<'_>,
+) {
     let module = normalize_module_path(raw, dots_are_seps, namespace_sep);
-    if !module.is_empty() && import_set.insert(module.clone()) {
-        imports.push(module);
-    }
+    sink.push(module, line);
 }
 
 /// Context for processing a single import match — groups the captured fields
@@ -403,18 +430,19 @@ pub(super) struct ImportContext<'a> {
     pub name_text: Option<String>,
     pub import_node: Option<tree_sitter::Node<'a>>,
     pub match_node: Option<tree_sitter::Node<'a>>,
+    pub import_line: u32,
 }
 
 /// Try brace expansion and AST-based extraction from an import node.
 fn resolve_import_from_node(
     node: tree_sitter::Node,
+    line: u32,
     content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
     transform: &str,
     dots_are_seps: bool,
     namespace_sep: &str,
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
 ) {
     let strategy = &profile.semantics.import_ast.strategy;
     if strategy != "scoped_path" {
@@ -423,7 +451,7 @@ fn resolve_import_from_node(
             if !expanded.is_empty() {
                 for raw in &expanded {
                     let module = apply_module_transform(raw, transform);
-                    insert_normalized(&module, dots_are_seps, namespace_sep, imports, import_set);
+                    insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
                 }
                 return;
             }
@@ -434,7 +462,7 @@ fn resolve_import_from_node(
             node, content, &profile.semantics.import_ast,
         );
         for raw in paths {
-            insert_normalized(&raw, dots_are_seps, namespace_sep, imports, import_set);
+            insert_normalized(&raw, line, dots_are_seps, namespace_sep, sink);
         }
     }
 }
@@ -443,20 +471,26 @@ pub(super) fn process_import(
     ictx: &ImportContext<'_>,
     lang: &str,
     content: &[u8],
-    imports: &mut Vec<String>,
-    import_set: &mut HashSet<String>,
+    sink: &mut ImportSink<'_>,
 ) {
     let profile = crate::analysis::lang_registry::profile(lang);
     let dots_are_seps = lang_uses_dot_separator(lang);
     let namespace_sep = profile.semantics.resolver.namespace_separator.as_str();
     let transform = &profile.semantics.import_ast.module_name_transform;
+    let line = if ictx.import_line > 0 {
+        ictx.import_line
+    } else {
+        ictx.import_node
+            .or(ictx.match_node)
+            .map_or(0, |n| n.start_position().row as u32 + 1)
+    };
     if let Some(module) = &ictx.import_module_text {
         let module = apply_module_transform(module, transform);
-        insert_normalized(&module, dots_are_seps, namespace_sep, imports, import_set);
+        insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
     } else if let Some(module) = &ictx.name_text {
         let module = apply_module_transform(module, transform);
-        insert_normalized(&module, dots_are_seps, namespace_sep, imports, import_set);
+        insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
     } else if let Some(node) = ictx.import_node.or(ictx.match_node) {
-        resolve_import_from_node(node, content, profile, transform, dots_are_seps, namespace_sep, imports, import_set);
+        resolve_import_from_node(node, line, content, profile, transform, dots_are_seps, namespace_sep, sink);
     }
 }

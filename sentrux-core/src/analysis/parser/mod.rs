@@ -21,7 +21,7 @@ mod ast_import_test;
 use super::lang_registry;
 use self::captures::{
     classify_captures, process_func_def, process_class_def, process_import,
-    ImportContext, MatchKind, ParseContext,
+    ImportContext, ImportSink, MatchKind, ParseContext,
 };
 use crate::core::types::{FuncInfo, StructuralAnalysis};
 use std::cell::RefCell;
@@ -32,13 +32,30 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 const CACHE_CAP: usize = 2000;
 
+/// Parsed structural analysis together with 1-based import line numbers.
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedParseResult {
+    pub analysis: StructuralAnalysis,
+    pub import_sites: Vec<(String, u32)>,
+}
+
+/// Explicit outcome of attempting to parse a file with tree-sitter.
+pub(crate) enum ParseOutcome {
+    /// Tree-sitter returned a syntax tree (including trees containing syntax errors).
+    Parsed(DetailedParseResult),
+    /// No compiled grammar / query is loaded for this language.
+    MissingGrammar,
+    /// Grammar is loaded, but `set_language` failed or `parser.parse` returned `None`.
+    ParseFailed,
+}
+
 /// Unified parse cache: HashMap + insertion-order VecDeque under a single Mutex.
 /// Previous design used DashMap + separate Mutex<VecDeque> which raced:
 /// two threads could insert the same hash, creating duplicate CACHE_ORDER
 /// entries while CACHE had only one. Eviction then removed ghost keys,
 /// causing the cache to fill faster than intended. [ref:93cf32d4]
 struct ParseCache {
-    map: HashMap<String, StructuralAnalysis>,
+    map: HashMap<String, DetailedParseResult>,
     order: VecDeque<String>,
 }
 
@@ -50,11 +67,11 @@ impl ParseCache {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&StructuralAnalysis> {
+    fn get(&self, key: &str) -> Option<&DetailedParseResult> {
         self.map.get(key)
     }
 
-    fn insert(&mut self, key: String, value: StructuralAnalysis) {
+    fn insert(&mut self, key: String, value: DetailedParseResult) {
         // Only insert if not already present (dedup)
         if self.map.contains_key(&key) {
             return;
@@ -130,9 +147,10 @@ pub(crate) fn count_comment_lines(tree: &tree_sitter::Tree) -> u32 {
     is_comment.iter().filter(|&&b| b).count() as u32
 }
 
-/// Parse pre-read content and return StructuralAnalysis with comment_lines populated.
-/// Used by the scanner to avoid double-reading files (read once, parse + count lines).
-pub(crate) fn parse_file_from_content(content: &[u8], lang: &str) -> Option<StructuralAnalysis> {
+/// Parse pre-read content and return an explicit `ParseOutcome` so callers can
+/// distinguish missing grammars from `parser.parse` returning `None`.
+/// A file with syntax errors that still produces a tree returns `ParseOutcome::Parsed`.
+pub(crate) fn parse_file_from_content_detailed(content: &[u8], lang: &str) -> ParseOutcome {
     let hash = content_hash_str(content, lang);
 
     // Check cache
@@ -142,20 +160,27 @@ pub(crate) fn parse_file_from_content(content: &[u8], lang: &str) -> Option<Stru
             Err(p) => p.into_inner(),
         };
         if let Some(cached) = cache.get(&hash) {
-            return Some(cached.clone());
+            return ParseOutcome::Parsed(cached.clone());
         }
     }
 
-    let (grammar, query) = super::lang_registry::get_grammar_and_query(lang)?;
+    let Some((grammar, query)) = super::lang_registry::get_grammar_and_query(lang) else {
+        return ParseOutcome::MissingGrammar;
+    };
 
-    let tree = TL_PARSER.with(|parser_cell| {
+    let Some(tree) = TL_PARSER.with(|parser_cell| {
         let mut parser = parser_cell.borrow_mut();
-        parser.set_language(grammar).ok()?;
+        if let Err(e) = parser.set_language(grammar) {
+            crate::debug_log!("[parser] set_language failed for {}: {}", lang, e);
+            return None;
+        }
         parser.parse(content, None)
-    })?;
+    }) else {
+        return ParseOutcome::ParseFailed;
+    };
 
-    let mut sa = extract_with_queries(&tree, content, query, lang);
-    sa.comment_lines = Some(count_comment_lines(&tree));
+    let mut detailed = extract_with_queries_detailed(&tree, content, query, lang);
+    detailed.analysis.comment_lines = Some(count_comment_lines(&tree));
 
     // Cache
     {
@@ -163,10 +188,20 @@ pub(crate) fn parse_file_from_content(content: &[u8], lang: &str) -> Option<Stru
             Ok(c) => c,
             Err(p) => p.into_inner(),
         };
-        cache.insert(hash, sa.clone());
+        cache.insert(hash, detailed.clone());
     }
 
-    Some(sa)
+    ParseOutcome::Parsed(detailed)
+}
+
+/// Parse pre-read content and return StructuralAnalysis with comment_lines populated.
+/// Used by the scanner to avoid double-reading files (read once, parse + count lines).
+#[allow(dead_code)]
+pub(crate) fn parse_file_from_content(content: &[u8], lang: &str) -> Option<StructuralAnalysis> {
+    match parse_file_from_content_detailed(content, lang) {
+        ParseOutcome::Parsed(detailed) => Some(detailed.analysis),
+        ParseOutcome::MissingGrammar | ParseOutcome::ParseFailed => None,
+    }
 }
 
 fn content_hash(content: &[u8], lang: &str) -> u64 {
@@ -194,6 +229,8 @@ struct ExtractionState {
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
     import_set: HashSet<String>,
+    import_sites: Vec<(String, u32)>,
+    import_site_set: HashSet<(String, u32)>,
     calls_raw: Vec<(String, u32)>,
     tags: Vec<String>,
     tag_set: HashSet<String>,
@@ -207,6 +244,8 @@ impl ExtractionState {
             classes: Vec::new(),
             imports: Vec::new(),
             import_set: HashSet::new(),
+            import_sites: Vec::new(),
+            import_site_set: HashSet::new(),
             calls_raw: Vec::new(),
             tags: Vec::new(),
             tag_set: HashSet::new(),
@@ -241,10 +280,15 @@ impl ExtractionState {
                     name_text: r.name_text,
                     import_node: r.import_node,
                     match_node: r.match_node,
+                    import_line: r.import_line,
                 };
-                process_import(
-                    &ictx, pctx.lang, pctx.content, &mut self.imports, &mut self.import_set,
-                );
+                let mut sink = ImportSink {
+                    imports: &mut self.imports,
+                    import_set: &mut self.import_set,
+                    import_sites: &mut self.import_sites,
+                    import_site_set: &mut self.import_site_set,
+                };
+                process_import(&ictx, pctx.lang, pctx.content, &mut sink);
             }
             Some(MatchKind::Call) => {
                 if let Some(name) = r.name_text {
@@ -260,27 +304,31 @@ impl ExtractionState {
     fn post_process_imports(&mut self, _content: &[u8], _lang: &str) {
     }
 
-    /// Convert into a StructuralAnalysis, distributing calls to functions.
-    fn into_structural_analysis(mut self) -> StructuralAnalysis {
+    /// Convert into a DetailedParseResult, distributing calls to functions.
+    fn into_detailed(mut self) -> DetailedParseResult {
         let module_calls = distribute_calls_to_functions(&self.calls_raw, &mut self.functions);
-        StructuralAnalysis {
+        let analysis = StructuralAnalysis {
             functions: if self.functions.is_empty() { None } else { Some(self.functions) },
             cls: if self.classes.is_empty() { None } else { Some(self.classes) },
             imp: if self.imports.is_empty() { None } else { Some(self.imports) },
             co: if module_calls.is_empty() { None } else { Some(module_calls) },
             tags: if self.tags.is_empty() { None } else { Some(self.tags) },
-            comment_lines: None, // Filled later by parse_file_from_content
+            comment_lines: None, // Filled later by parse_file_from_content_detailed
+        };
+        DetailedParseResult {
+            analysis,
+            import_sites: self.import_sites,
         }
     }
 }
 
-/// Extract structural analysis from a parsed syntax tree using language-specific queries.
-pub(crate) fn extract_with_queries(
+/// Extract structural analysis + import line numbers from a parsed syntax tree.
+pub(crate) fn extract_with_queries_detailed(
     tree: &Tree,
     content: &[u8],
     query: &Query,
     lang: &str,
-) -> StructuralAnalysis {
+) -> DetailedParseResult {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content);
     let capture_names = query.capture_names();
@@ -291,15 +339,34 @@ pub(crate) fn extract_with_queries(
         if m.captures.is_empty() {
             continue;
         }
-        let r = classify_captures(
-            m.captures, capture_names, content, lang,
-            &mut state.imports, &mut state.import_set, &mut state.tags, &mut state.tag_set,
-        );
+        let r = {
+            let mut sink = ImportSink {
+                imports: &mut state.imports,
+                import_set: &mut state.import_set,
+                import_sites: &mut state.import_sites,
+                import_site_set: &mut state.import_site_set,
+            };
+            classify_captures(
+                m.captures, capture_names, content, lang,
+                &mut sink, &mut state.tags, &mut state.tag_set,
+            )
+        };
         state.dispatch_match(r, m.captures[0].node, &pctx);
     }
 
     state.post_process_imports(content, lang);
-    state.into_structural_analysis()
+    state.into_detailed()
+}
+
+/// Extract structural analysis from a parsed syntax tree using language-specific queries.
+#[allow(dead_code)]
+pub(crate) fn extract_with_queries(
+    tree: &Tree,
+    content: &[u8],
+    query: &Query,
+    lang: &str,
+) -> StructuralAnalysis {
+    extract_with_queries_detailed(tree, content, query, lang).analysis
 }
 
 
@@ -390,7 +457,7 @@ pub fn parse_file(path: &str, lang: &str, max_parse_size: usize) -> Option<Struc
             Err(p) => p.into_inner(),
         };
         if let Some(cached) = cache.get(&hash) {
-            return Some(cached.clone());
+            return Some(cached.analysis.clone());
         }
     }
 
@@ -407,7 +474,8 @@ pub fn parse_file(path: &str, lang: &str, max_parse_size: usize) -> Option<Struc
         parser.parse(&content, None)
     })?;
 
-    let sa = extract_with_queries(&tree, &content, query, lang);
+    let detailed = extract_with_queries_detailed(&tree, &content, query, lang);
+    let sa = detailed.analysis.clone();
 
     // Insert under lock — single data structure, no race between map and order.
     // ParseCache::insert handles dedup + eviction atomically.
@@ -419,7 +487,7 @@ pub fn parse_file(path: &str, lang: &str, max_parse_size: usize) -> Option<Struc
                 p.into_inner()
             }
         };
-        cache.insert(hash, sa.clone());
+        cache.insert(hash, detailed);
     }
 
     Some(sa)

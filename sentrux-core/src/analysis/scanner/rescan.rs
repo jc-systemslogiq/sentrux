@@ -382,6 +382,8 @@ fn build_snapshot_with_graphs(
             entry_points: gr.entry_points,
             exec_depth: gr.exec_depth,
         },
+        coverage: super::common::ScanCoverage::default(),
+        unresolved_internal: Vec::new(),
     })
 }
 

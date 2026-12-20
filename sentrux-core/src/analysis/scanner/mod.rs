@@ -13,12 +13,14 @@ use self::common::{
     normalize_path, should_ignore_dir, should_ignore_file, ScanLimits, MAX_FILES,
 };
 use self::tree::build_tree;
+use crate::analysis::lang_registry;
+use crate::analysis::parser::ParseOutcome;
 use crate::core::snapshot::{ScanProgress, Snapshot};
 use crate::core::types::AppError;
 use crate::core::types::FileNode;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -167,7 +169,7 @@ fn collect_paths_git(
 
     let dropped = total_git - files.len();
     if dropped > 0 {
-        eprintln!(
+        crate::debug_log!(
             "[scan] git ls-files: {} total, {} kept, {} dropped (project:{}, ext:{}, meta:{}, big:{})",
             total_git, files.len(), dropped, ignored_project, ignored_ext, meta_fail, too_big
         );
@@ -248,13 +250,35 @@ fn collect_paths_walk(
     rx.iter().collect()
 }
 
+/// Classification of what happened when scanning and parsing a single file.
+enum FileCoverageKind {
+    /// Non-source or display-only file (does not require a structural grammar).
+    SkippedNonSource,
+    /// Analyzable source file skipped because it exceeded `max_parse_size_kb`.
+    SkippedTooLarge,
+    /// Analyzable source file whose language has no loaded grammar.
+    MissingGrammar,
+    /// Analyzable source file successfully parsed into a tree-sitter tree.
+    Parsed,
+    /// Analyzable source file for which the parser returned no tree (or read failed).
+    ParseFailed,
+}
+
+/// Output of scanning and parsing one file.
+struct ScannedFile {
+    node: FileNode,
+    coverage_kind: FileCoverageKind,
+    import_sites: Vec<(String, u32)>,
+}
+
 /// Scan + parse a single file in one pass: read once, count lines, tree-sitter parse.
 /// No tokei dependency — line counts computed from raw bytes + AST comment nodes.
+/// Returns `None` if the file vanished (`NotFound`) before reading.
 fn scan_and_parse_file(
     collected: &CollectedFile,
     root: &Path,
     max_parse_size_kb: usize,
-) -> FileNode {
+) -> Option<ScannedFile> {
     let rel = collected.path.strip_prefix(root).unwrap_or(&collected.path);
     // Normalize to forward slashes — ONE place, ALL platforms.
     // Every downstream consumer (resolver, graph builder, treemap) uses `/`.
@@ -266,26 +290,40 @@ fn scan_and_parse_file(
         .to_string_lossy()
         .to_string();
     let lang = detect_lang(&collected.path);
+    let is_analyzable = lang_registry::is_analyzable_language(&lang);
 
     // Read content ONCE — used for both line counting and tree-sitter parse
     let content = match fs::read(&collected.path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // File vanished (e.g. deleted in working tree) — skip cleanly.
+            return None;
+        }
         Err(_) => {
-            return FileNode {
-                path: rel_str,
-                name,
-                is_dir: false,
-                lines: 0,
-                logic: 0,
-                comments: 0,
-                blanks: 0,
-                funcs: 0,
-                mtime: collected.mtime,
-                gs: String::new(),
-                lang,
-                sa: None,
-                children: None,
+            let coverage_kind = if is_analyzable {
+                FileCoverageKind::ParseFailed
+            } else {
+                FileCoverageKind::SkippedNonSource
             };
+            return Some(ScannedFile {
+                node: FileNode {
+                    path: rel_str,
+                    name,
+                    is_dir: false,
+                    lines: 0,
+                    logic: 0,
+                    comments: 0,
+                    blanks: 0,
+                    funcs: 0,
+                    mtime: collected.mtime,
+                    gs: String::new(),
+                    lang,
+                    sa: None,
+                    children: None,
+                },
+                coverage_kind,
+                import_sites: Vec::new(),
+            });
         }
     };
 
@@ -293,18 +331,38 @@ fn scan_and_parse_file(
     let lc = count_lines_from_bytes(&content);
 
     // Tree-sitter parse (if language supported and file within parse size limit)
-    let (sa, comment_count) =
-        if !lang.is_empty() && lang != "unknown" && content.len() <= max_parse_size_kb * 1024 {
-            match crate::analysis::parser::parse_file_from_content(&content, &lang) {
-                Some(sa) => {
-                    let cl = sa.comment_lines.unwrap_or(0);
-                    (Some(sa), cl)
-                }
-                None => (None, 0),
-            }
+    let (sa, comment_count, import_sites, coverage_kind) = if is_analyzable {
+        if content.len() > max_parse_size_kb * 1024 {
+            (None, 0, Vec::new(), FileCoverageKind::SkippedTooLarge)
         } else {
-            (None, 0)
-        };
+            match crate::analysis::parser::parse_file_from_content_detailed(&content, &lang) {
+                ParseOutcome::Parsed(detailed) => {
+                    let cl = detailed.analysis.comment_lines.unwrap_or(0);
+                    (Some(detailed.analysis), cl, detailed.import_sites, FileCoverageKind::Parsed)
+                }
+                ParseOutcome::MissingGrammar => {
+                    (None, 0, Vec::new(), FileCoverageKind::MissingGrammar)
+                }
+                ParseOutcome::ParseFailed => {
+                    (None, 0, Vec::new(), FileCoverageKind::ParseFailed)
+                }
+            }
+        }
+    } else if !lang.is_empty() && lang != "unknown" && content.len() <= max_parse_size_kb * 1024 {
+        // Display-only language (e.g. json/yaml/toml/sql/dockerfile): parse for comment
+        // counts if its grammar happens to be loaded, but never require a grammar.
+        match crate::analysis::parser::parse_file_from_content_detailed(&content, &lang) {
+            ParseOutcome::Parsed(detailed) => {
+                let cl = detailed.analysis.comment_lines.unwrap_or(0);
+                (Some(detailed.analysis), cl, Vec::new(), FileCoverageKind::SkippedNonSource)
+            }
+            ParseOutcome::MissingGrammar | ParseOutcome::ParseFailed => {
+                (None, 0, Vec::new(), FileCoverageKind::SkippedNonSource)
+            }
+        }
+    } else {
+        (None, 0, Vec::new(), FileCoverageKind::SkippedNonSource)
+    };
 
     let total = lc.total;
     let blanks = lc.blanks;
@@ -315,21 +373,114 @@ fn scan_and_parse_file(
         .and_then(|s| s.functions.as_ref())
         .map_or(0, |v| v.len() as u32);
 
-    FileNode {
-        path: rel_str,
-        name,
-        is_dir: false,
-        lines: total,
-        logic,
-        comments,
-        blanks,
-        funcs,
-        mtime: collected.mtime,
-        gs: String::new(),
-        lang,
-        sa,
-        children: None,
+    Some(ScannedFile {
+        node: FileNode {
+            path: rel_str,
+            name,
+            is_dir: false,
+            lines: total,
+            logic,
+            comments,
+            blanks,
+            funcs,
+            mtime: collected.mtime,
+            gs: String::new(),
+            lang,
+            sa,
+            children: None,
+        },
+        coverage_kind,
+        import_sites,
+    })
+}
+
+/// Aggregate per-file scan outcomes into a deterministic `ScanCoverage`.
+fn build_scan_coverage(scanned: &[ScannedFile]) -> ScanCoverage {
+    let mut coverage = ScanCoverage::default();
+    let mut languages: BTreeMap<String, LanguageCoverage> = BTreeMap::new();
+    let mut failed_files: Vec<FailedParseFile> = Vec::new();
+
+    for item in scanned {
+        coverage.files_found += 1;
+        let lang = &item.node.lang;
+        match item.coverage_kind {
+            FileCoverageKind::SkippedNonSource => {
+                coverage.files_skipped += 1;
+            }
+            FileCoverageKind::SkippedTooLarge => {
+                coverage.source_files_found += 1;
+                coverage.files_skipped += 1;
+                let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                    grammar_loaded: lang_registry::is_grammar_loaded(lang),
+                    ..Default::default()
+                });
+                entry.found += 1;
+                entry.skipped += 1;
+            }
+            FileCoverageKind::MissingGrammar => {
+                coverage.source_files_found += 1;
+                coverage.files_skipped += 1;
+                let expected = lang_registry::expected_grammar_path(lang)
+                    .to_string_lossy()
+                    .to_string();
+                let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                    grammar_loaded: false,
+                    expected_grammar_path: Some(expected),
+                    ..Default::default()
+                });
+                entry.found += 1;
+                entry.skipped += 1;
+                entry.grammar_loaded = false;
+            }
+            FileCoverageKind::Parsed => {
+                coverage.source_files_found += 1;
+                coverage.files_parsed += 1;
+                let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                    grammar_loaded: true,
+                    ..Default::default()
+                });
+                entry.found += 1;
+                entry.parsed += 1;
+            }
+            FileCoverageKind::ParseFailed => {
+                coverage.source_files_found += 1;
+                coverage.files_failed += 1;
+                let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                    grammar_loaded: lang_registry::is_grammar_loaded(lang),
+                    ..Default::default()
+                });
+                entry.found += 1;
+                entry.failed += 1;
+                failed_files.push(FailedParseFile {
+                    path: item.node.path.clone(),
+                    language: lang.clone(),
+                });
+            }
+        }
     }
+
+    failed_files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.language.cmp(&b.language)));
+
+    let mut missing_grammars = Vec::new();
+    for (lang, cov) in &languages {
+        if !cov.grammar_loaded && cov.found > 0 {
+            let expected_path = cov
+                .expected_grammar_path
+                .clone()
+                .unwrap_or_else(|| lang_registry::expected_grammar_path(lang).to_string_lossy().to_string());
+            missing_grammars.push(MissingGrammar {
+                language: lang.clone(),
+                file_count: cov.found,
+                expected_path,
+                load_error: lang_registry::plugin_load_error(lang).map(|s| s.to_string()),
+            });
+        }
+    }
+
+    coverage.languages = languages;
+    coverage.missing_grammars = missing_grammars;
+    coverage.failed_files = failed_files;
+    coverage
 }
 
 /// Collect files, scan + parse each in parallel. One read per file, cancellable.
@@ -341,7 +492,7 @@ fn walk_and_scan_files(
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Vec<FileNode> {
+) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<(String, u32)>>) {
     emit("Collecting files\u{2026}", 5);
     let collected = collect_paths(root, max_file_size * 1024);
     let total_files = collected.len();
@@ -356,7 +507,7 @@ fn walk_and_scan_files(
     // Parallel scan + parse per file with cancel check.
     // Progress is reported via atomic counter — the emit callback runs on
     // the main scan thread after rayon completes, not inside rayon workers.
-    let files: Vec<FileNode> = collected
+    let scanned: Vec<ScannedFile> = collected
         .par_iter()
         .filter_map(|c| {
             if let Some(ct) = cancel {
@@ -364,9 +515,19 @@ fn walk_and_scan_files(
                     return None;
                 }
             }
-            Some(scan_and_parse_file(c, root, max_parse_size_kb))
+            scan_and_parse_file(c, root, max_parse_size_kb)
         })
         .collect();
+
+    let coverage = build_scan_coverage(&scanned);
+    let mut files = Vec::with_capacity(scanned.len());
+    let mut import_sites_by_file: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    for item in scanned {
+        if !item.import_sites.is_empty() {
+            import_sites_by_file.insert(item.node.path.clone(), item.import_sites);
+        }
+        files.push(item.node);
+    }
 
     crate::debug_log!(
         "[scan] scan_and_parse: {:.1}ms ({} files)",
@@ -374,7 +535,7 @@ fn walk_and_scan_files(
         files.len()
     );
     emit(&format!("Scanned {total_files} files"), 50);
-    files
+    (files, coverage, import_sites_by_file)
 }
 
 /// Apply git statuses to file nodes in-place.
@@ -411,7 +572,12 @@ struct BuildContext<'a> {
 }
 
 /// Build the file tree and emit a tree-ready snapshot, then build graphs.
-fn build_tree_and_graphs(files: Vec<FileNode>, bctx: &BuildContext<'_>) -> ScanResult {
+fn build_tree_and_graphs(
+    files: Vec<FileNode>,
+    coverage: ScanCoverage,
+    _import_sites: &HashMap<String, Vec<(String, u32)>>,
+    bctx: &BuildContext<'_>,
+) -> ScanResult {
     // Use u64 to prevent overflow when summing line counts across many files. [ref:4e8f1175]
     let total_lines: u32 = files
         .iter()
@@ -477,6 +643,8 @@ fn build_tree_and_graphs(files: Vec<FileNode>, bctx: &BuildContext<'_>) -> ScanR
             entry_points: gr.entry_points,
             exec_depth: gr.exec_depth,
         },
+        coverage,
+        unresolved_internal: Vec::new(),
     }
 }
 
@@ -487,6 +655,25 @@ pub fn scan_directory(
     on_progress: Option<&dyn Fn(ScanProgress)>,
     on_tree_ready: Option<&dyn Fn(Snapshot)>,
     limits: &ScanLimits,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ScanResult, AppError> {
+    scan_directory_with_options(
+        root_path,
+        on_progress,
+        on_tree_ready,
+        limits,
+        &ScanOptions::default(),
+        cancel,
+    )
+}
+
+/// Scan a directory with explicit `ScanOptions` (e.g. `tracked_only`).
+pub fn scan_directory_with_options(
+    root_path: &str,
+    on_progress: Option<&dyn Fn(ScanProgress)>,
+    on_tree_ready: Option<&dyn Fn(Snapshot)>,
+    limits: &ScanLimits,
+    _options: &ScanOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ScanResult, AppError> {
     let scan_t0 = std::time::Instant::now();
@@ -508,7 +695,7 @@ pub fn scan_directory(
     };
 
     // Single pass: collect + scan + parse per file (no tokei, no separate parse phase)
-    let mut files = walk_and_scan_files(
+    let (mut files, coverage, import_sites) = walk_and_scan_files(
         root,
         limits.max_file_size_kb,
         limits.max_parse_size_kb,
@@ -533,8 +720,11 @@ pub fn scan_directory(
         emit: &emit,
         on_tree_ready,
     };
-    Ok(build_tree_and_graphs(files, &bctx))
+    Ok(build_tree_and_graphs(files, coverage, &import_sites, &bctx))
 }
 
-/// Re-export for backward compatibility.
-pub use self::common::ScanResult;
+/// Re-exports for convenient access.
+pub use self::common::{
+    FailedParseFile, LanguageCoverage, MissingGrammar, ScanCoverage, ScanCoverageError,
+    ScanOptions, ScanResult, UnresolvedImport, UnresolvedImportKind,
+};

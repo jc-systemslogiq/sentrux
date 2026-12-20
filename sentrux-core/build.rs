@@ -13,8 +13,74 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+
+/// Expose the fork's git commit hash at compile time without requiring git to be
+/// present (e.g. when building from a source archive).
+fn emit_git_commit() {
+    println!("cargo:rerun-if-env-changed=SENTRUX_GIT_COMMIT");
+    if let Ok(explicit) = std::env::var("SENTRUX_GIT_COMMIT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            println!("cargo:rustc-env=SENTRUX_GIT_COMMIT={trimmed}");
+            return;
+        }
+    }
+
+    let commit = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match commit {
+        Some(sha) => {
+            println!("cargo:rustc-env=SENTRUX_GIT_COMMIT={sha}");
+            emit_git_rerun_hints();
+        }
+        None => {
+            println!("cargo:rustc-env=SENTRUX_GIT_COMMIT=unknown");
+        }
+    }
+}
+
+/// Tell Cargo to re-run build.rs when HEAD or its active ref changes.
+/// Works in both normal repositories and git worktrees.
+fn emit_git_rerun_hints() {
+    for git_rel in ["HEAD", "packed-refs"] {
+        emit_git_path_hint(git_rel);
+    }
+    if let Ok(out) = Command::new("git").args(["symbolic-ref", "-q", "HEAD"]).output() {
+        if out.status.success() {
+            if let Ok(sym) = String::from_utf8(out.stdout) {
+                let sym = sym.trim();
+                if !sym.is_empty() {
+                    emit_git_path_hint(sym);
+                }
+            }
+        }
+    }
+}
+
+fn emit_git_path_hint(git_rel: &str) {
+    if let Ok(out) = Command::new("git").args(["rev-parse", "--git-path", git_rel]).output() {
+        if out.status.success() {
+            if let Ok(path_str) = String::from_utf8(out.stdout) {
+                let p = Path::new(path_str.trim());
+                if p.exists() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+        }
+    }
+}
 
 fn main() {
+    emit_git_commit();
+
     let plugins_dir = Path::new("../plugins");
 
     // If submodule not initialized, use existing embedded.rs
