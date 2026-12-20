@@ -1,13 +1,14 @@
 //! Architecture advisor reports for CLI and agent consumption.
 
 use super::arch::ArchReport;
+use super::rules::Severity;
 use super::{CycleDetail, FileMetric, FuncMetric, HealthReport};
 use crate::core::snapshot::{flatten_files_ref, Snapshot};
-use crate::REPORT_SCHEMA_VERSION;
-use serde::Serialize;
+use crate::{GIT_COMMIT, REPORT_SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum AdviceCategory {
     GodFile,
@@ -29,7 +30,7 @@ impl AdviceCategory {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     Cycle,
@@ -40,10 +41,28 @@ pub enum FindingKind {
     LongFunction,
     CogComplexFunction,
     HighParamFunction,
+    RuleViolation,
+}
+
+/// Details for an atomic `.sentrux/rules.toml` violation finding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RuleViolationDetail {
+    /// Rule identifier (e.g. `"boundary"`, `"layer_direction"`, `"max_cc"`, `"language.python.max_cog"`).
+    pub rule: String,
+    /// Configured severity (`"error"` or `"warning"`).
+    pub severity: Severity,
+    /// Human-readable description of the violation.
+    pub message: String,
+    /// Target file for directed edge violations (`boundary`, `layer_direction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
+    /// Optional rule reason or sub-identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A single un-merged, un-truncated structural finding for machine comparison across runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Finding {
     pub kind: FindingKind,
     pub file: String,
@@ -52,11 +71,13 @@ pub struct Finding {
     pub end_line: Option<u32>,
     pub value: usize,
     pub threshold: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle: Option<CycleDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_violation: Option<RuleViolationDetail>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdviceSummary {
     pub quality_signal: u32,
     pub coupling_score: f64,
@@ -70,7 +91,7 @@ pub struct AdviceSummary {
     pub main_sequence_distance: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdviceTarget {
     pub category: AdviceCategory,
     pub path: String,
@@ -80,9 +101,11 @@ pub struct AdviceTarget {
     pub suggested_actions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdviceReport {
     pub schema_version: u32,
+    pub analyzer_commit: String,
+    pub excludes: Vec<String>,
     pub summary: AdviceSummary,
     pub targets: Vec<AdviceTarget>,
     pub cycles: Vec<Vec<String>>,
@@ -125,6 +148,8 @@ pub struct AdviceParts {
     pub cycles: Vec<Vec<String>>,
     pub cycle_details: Vec<CycleDetail>,
     pub type_cycles: Vec<CycleDetail>,
+    pub rule_violations: Vec<Finding>,
+    pub excludes: Vec<String>,
     pub limit: usize,
 }
 
@@ -132,6 +157,16 @@ pub fn build_advice_report(
     health: &HealthReport,
     arch: &ArchReport,
     limit: usize,
+) -> AdviceReport {
+    build_advice_report_with_rules(health, arch, limit, Vec::new(), Vec::new())
+}
+
+pub fn build_advice_report_with_rules(
+    health: &HealthReport,
+    arch: &ArchReport,
+    limit: usize,
+    excludes: Vec<String>,
+    rule_violations: Vec<Finding>,
 ) -> AdviceReport {
     let cycle_paths: Vec<Vec<String>> = if !health.cycles.is_empty() {
         health.cycles.iter().map(|c| c.path.clone()).collect()
@@ -154,6 +189,8 @@ pub fn build_advice_report(
         cycles: cycle_paths,
         cycle_details: health.cycles.clone(),
         type_cycles: health.type_cycles.clone(),
+        rule_violations,
+        excludes,
         limit,
     })
     .with_main_sequence_distance(if arch.distance_metrics.is_empty() {
@@ -261,6 +298,8 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
 
     AdviceReport {
         schema_version: REPORT_SCHEMA_VERSION,
+        analyzer_commit: GIT_COMMIT.to_string(),
+        excludes: parts.excludes,
         summary: AdviceSummary {
             quality_signal: score(parts.quality_signal),
             coupling_score: round2(parts.coupling_score),
@@ -300,6 +339,7 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
                 value: detail.members.len(),
                 threshold: 0,
                 cycle: Some(detail.clone()),
+                rule_violation: None,
             });
         }
     } else {
@@ -324,7 +364,9 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
                     path: members.clone(),
                     members: sorted_members,
                     cut_edges: Vec::new(),
+                    edges: Vec::new(),
                 }),
+                rule_violation: None,
             });
         }
     }
@@ -336,6 +378,7 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
     push_func_findings(&mut findings, FindingKind::LongFunction, &parts.long_functions);
     push_func_findings(&mut findings, FindingKind::CogComplexFunction, &parts.cog_complex_functions);
     push_func_findings(&mut findings, FindingKind::HighParamFunction, &parts.high_param_functions);
+    findings.extend(parts.rule_violations.iter().cloned());
 
     findings.sort_by(|a, b| {
         a.kind
@@ -356,6 +399,7 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
                 let bm = b.cycle.as_ref().map(|c| c.members.as_slice()).unwrap_or(&[]);
                 am.cmp(bm)
             })
+            .then_with(|| a.rule_violation.cmp(&b.rule_violation))
     });
 
     findings
@@ -372,6 +416,7 @@ fn push_file_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FileMe
             value: metric.value,
             threshold: metric.threshold,
             cycle: None,
+            rule_violation: None,
         });
     }
 }
@@ -392,6 +437,7 @@ fn push_func_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FuncMe
             value: metric.value as usize,
             threshold: metric.threshold as usize,
             cycle: None,
+            rule_violation: None,
         });
     }
 }
@@ -580,6 +626,11 @@ mod tests {
                 from: "src/b.ts".into(),
                 to: "src/a.ts".into(),
             }],
+            edges: vec![
+                CycleEdge { from: "src/a.ts".into(), to: "src/c.ts".into() },
+                CycleEdge { from: "src/b.ts".into(), to: "src/a.ts".into() },
+                CycleEdge { from: "src/c.ts".into(), to: "src/b.ts".into() },
+            ],
         };
 
         let report = build_advice_report_from_parts(AdviceParts {

@@ -8,18 +8,28 @@
 //!   every cycle in the SCC (a cut — not guaranteed to be the exact minimum cut).
 
 use crate::core::types::ImportEdge;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Single predicate deciding which import edges participate in cycle detection
+/// and count as edges inside a cycle group.
+///
+/// When edge kinds (runtime vs type-only) land, restrict this predicate here so
+/// cycle detection and intra-cycle edge comparison stay in one place.
+#[inline]
+pub(crate) fn is_cycle_edge(edge: &ImportEdge) -> bool {
+    !crate::metrics::types::is_mod_declaration_edge(edge)
+}
+
 /// A directed import edge inside a cycle (`from` imports `to`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CycleEdge {
     pub from: String,
     pub to: String,
 }
 
 /// Detailed description of one strongly connected component (import cycle).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleDetail {
     /// Shortest directed cycle in import direction, closed back to its starting file
     /// (e.g. `["a.ts", "c.ts", "b.ts", "a.ts"]`).
@@ -28,18 +38,23 @@ pub struct CycleDetail {
     pub members: Vec<String>,
     /// A small set of directed edges in this SCC whose removal leaves it acyclic (a cut).
     pub cut_edges: Vec<CycleEdge>,
+    /// All directed cycle-relevant import edges whose endpoints are both inside this SCC,
+    /// sorted lexicographically by `(from, to)`.
+    #[serde(default)]
+    pub edges: Vec<CycleEdge>,
 }
 
 /// Detect all import-graph cycles (SCCs with > 1 file) with deterministic ordering,
-/// real shortest directed paths, full member lists, and a cut for each SCC.
+/// real shortest directed paths, full member lists, all internal edges, and a cut for each SCC.
 pub fn detect_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
-    if edges.is_empty() {
+    let relevant: Vec<&ImportEdge> = edges.iter().filter(|e| is_cycle_edge(e)).collect();
+    if relevant.is_empty() {
         return Vec::new();
     }
 
     // Collect and sort all nodes for deterministic Tarjan traversal.
     let mut node_set: HashSet<&str> = HashSet::new();
-    for edge in edges {
+    for edge in &relevant {
         node_set.insert(edge.from_file.as_str());
         node_set.insert(edge.to_file.as_str());
     }
@@ -53,7 +68,7 @@ pub fn detect_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
 
     // Deduplicated, sorted adjacency list (ignoring self-loops).
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for edge in edges {
+    for edge in &relevant {
         if edge.from_file == edge.to_file {
             continue;
         }
@@ -182,10 +197,21 @@ fn build_cycle_detail(scc: &[usize], nodes: &[&str], global_adj: &[Vec<usize>]) 
         })
         .collect();
 
+    let mut edges: Vec<CycleEdge> = Vec::new();
+    for (u, neighbors) in sub_adj.iter().enumerate() {
+        for &v in neighbors {
+            edges.push(CycleEdge {
+                from: members[u].clone(),
+                to: members[v].clone(),
+            });
+        }
+    }
+
     CycleDetail {
         path,
         members,
         cut_edges,
+        edges,
     }
 }
 

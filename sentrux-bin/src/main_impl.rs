@@ -114,6 +114,23 @@ enum Command {
         path: String,
     },
 
+    /// Compare two complete JSON reports (pure report diff)
+    CompareReports {
+        /// Path to the base JSON report
+        base: String,
+
+        /// Path to the head JSON report
+        head: String,
+
+        /// Optional file mapping git renames (`git diff -M --name-status` or JSON object)
+        #[arg(long)]
+        renames: Option<String>,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
     /// Print advisory architecture debt targets without failing the build
     Debt {
         /// Directory to inspect
@@ -306,6 +323,7 @@ pub fn run() -> eframe::Result<()> {
 
     let scan_options = analysis::scanner::ScanOptions {
         tracked_only: cli.tracked_only,
+        ..Default::default()
     };
     let show_unresolved = cli.unresolved_internal;
 
@@ -315,6 +333,9 @@ pub fn run() -> eframe::Result<()> {
         }
         Some(Command::Gate { save, path }) => {
             std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
+        }
+        Some(Command::CompareReports { base, head, renames, format }) => {
+            std::process::exit(run_compare_reports(&base, &head, renames.as_deref(), format));
         }
         Some(Command::Debt { path, limit, format }) => {
             std::process::exit(run_debt(&path, limit, format, &scan_options, show_unresolved));
@@ -845,13 +866,34 @@ fn run_debt(
         Ok(c) => Some(c),
         Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
         Err(e) => {
+            if format == OutputFormat::Json {
+                eprintln!("{e}");
+                return 2;
+            }
             eprintln!("Warning: {e}");
             None
         }
     };
     let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
-    let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
+    let rule_findings = rules_cfg
+        .as_ref()
+        .map(|cfg| {
+            metrics::rules::build_rule_violation_findings(
+                cfg,
+                &health,
+                &arch_report,
+                &result.snapshot.import_graph,
+            )
+        })
+        .unwrap_or_default();
+    let report = metrics::advisor::build_advice_report_with_rules(
+        &health,
+        &arch_report,
+        limit.max(1),
+        result.excludes.clone(),
+        rule_findings,
+    );
 
     match format {
         OutputFormat::Text => {
@@ -956,13 +998,34 @@ fn run_diagnostics(
         Ok(c) => Some(c),
         Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
         Err(e) => {
+            if format == OutputFormat::Json {
+                eprintln!("{e}");
+                return 2;
+            }
             eprintln!("Warning: {e}");
             None
         }
     };
     let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
-    let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
+    let rule_findings = rules_cfg
+        .as_ref()
+        .map(|cfg| {
+            metrics::rules::build_rule_violation_findings(
+                cfg,
+                &health,
+                &arch_report,
+                &result.snapshot.import_graph,
+            )
+        })
+        .unwrap_or_default();
+    let report = metrics::advisor::build_advice_report_with_rules(
+        &health,
+        &arch_report,
+        limit.max(1),
+        result.excludes.clone(),
+        rule_findings,
+    );
 
     match format {
         OutputFormat::Text => {
@@ -1294,6 +1357,89 @@ fn print_cycles(title: &str, cycles: &[metrics::CycleDetail], limit: usize) {
 fn print_more_count(total: usize, limit: usize) {
     if total > limit {
         println!("  ... {} more", total - limit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compare reports (pure comparison of two JSON reports)
+// ---------------------------------------------------------------------------
+
+fn emit_compare_output(report: &metrics::compare::CompareReport, format: OutputFormat) -> i32 {
+    match format {
+        OutputFormat::Text => {
+            print!("{}", metrics::compare::format_compare_text(report));
+        }
+        OutputFormat::Json => match serde_json::to_string_pretty(report) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("Failed to render JSON: {e}");
+                return 2;
+            }
+        },
+    }
+    if report.passed { 0 } else { 1 }
+}
+
+fn load_comparable_report(
+    path: &str,
+    side: &str,
+) -> Result<metrics::compare::ComparableReport, i32> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: could not read {side} report {path}: {e}");
+            return Err(2);
+        }
+    };
+    match serde_json::from_str::<metrics::compare::ComparableReport>(&raw) {
+        Ok(report) => Ok(report),
+        Err(e) => {
+            eprintln!("Error: invalid {side} report {path}: {e}");
+            Err(2)
+        }
+    }
+}
+
+fn run_compare_reports(
+    base_path: &str,
+    head_path: &str,
+    renames_path: Option<&str>,
+    format: OutputFormat,
+) -> i32 {
+    let base = match load_comparable_report(base_path, "base") {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let head = match load_comparable_report(head_path, "head") {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let renames = match renames_path {
+        Some(path) => {
+            let content = match std::fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Error: could not read renames file {path}: {e}");
+                    return 2;
+                }
+            };
+            match metrics::compare::parse_renames_text(&content) {
+                Ok(map) => map,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return 2;
+                }
+            }
+        }
+        None => std::collections::BTreeMap::new(),
+    };
+
+    match metrics::compare::compare_reports(&base, &head, &renames, base_path, head_path) {
+        Ok(report) => emit_compare_output(&report, format),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            2
+        }
     }
 }
 

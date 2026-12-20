@@ -14,6 +14,7 @@ pub mod evo;      // evo/mod.rs + git_walker.rs
 pub mod rules;    // rules/mod.rs + checks.rs
 
 // ── Flat modules (remain at metrics root) ──
+pub mod compare;
 pub mod cross_validation; // FREE: compression-based quality cross-check
 pub mod cycles;
 pub mod dsm;

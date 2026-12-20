@@ -9,9 +9,9 @@ pub mod rescan;
 mod tree;
 
 use self::common::{
-    count_lines_from_bytes, detect_lang, is_project_excluded, load_project_excludes,
-    normalize_path, should_ignore_dir, should_ignore_file, should_ignore_path_for_lang,
-    ScanLimits, MAX_FILES,
+    canonicalize_excludes, count_lines_from_bytes, detect_lang, is_project_excluded,
+    load_project_excludes, normalize_path, should_ignore_dir, should_ignore_file,
+    should_ignore_path_for_lang, ScanLimits, MAX_FILES,
 };
 use self::tree::build_tree;
 use crate::analysis::lang_registry;
@@ -123,19 +123,30 @@ fn process_walk_entry(
     ignore::WalkState::Continue
 }
 
-/// Collect file paths using `git ls-files` for git repos, falling back to
-/// filesystem walk for non-git directories.
+/// Collect file paths using explicit file list (when provided), `git ls-files` for git repos,
+/// or filesystem walk for non-git directories.
 ///
-/// When `tracked_only` is false (default), includes tracked files and untracked
-/// files not ignored by git (`--cached --others --exclude-standard`).
-/// When `tracked_only` is true, lists tracked files only (`git ls-files -z`).
+/// Returns `(collection_output, canonical_project_excludes)`.
 fn collect_paths_with_cap(
     root: &Path,
     file_size_limit: u64,
-    tracked_only: bool,
+    options: &ScanOptions,
     max_files: usize,
-) -> CollectionOutput {
-    let project_excludes = load_project_excludes(root);
+) -> (CollectionOutput, Vec<String>) {
+    let project_excludes = match &options.exclude_overrides {
+        Some(overrides) => canonicalize_excludes(overrides.clone()),
+        None => canonicalize_excludes(load_project_excludes(root)),
+    };
+    if let Some(ref explicit) = options.explicit_files {
+        let out = collect_paths_explicit(root, explicit, &project_excludes, file_size_limit, max_files);
+        crate::debug_log!(
+            "[scan] using explicit file list ({} files, {} oversized)",
+            out.files.len(),
+            out.oversized_files.len()
+        );
+        return (out, project_excludes);
+    }
+    let tracked_only = options.tracked_only;
     // Try git ls-files first for git repositories.
     if let Some((out, total_git)) =
         collect_paths_git(root, &project_excludes, file_size_limit, tracked_only, max_files)
@@ -152,12 +163,75 @@ fn collect_paths_with_cap(
                 out.oversized_files.len(),
                 tracked_only
             );
-            return out;
+            return (out, project_excludes);
         }
     }
     // Fallback: filesystem walk for non-git directories
     crate::debug_log!("[scan] not a git repo, falling back to filesystem walk");
-    collect_paths_walk(root, &project_excludes, file_size_limit, max_files)
+    let out = collect_paths_walk(root, &project_excludes, file_size_limit, max_files);
+    (out, project_excludes)
+}
+
+/// Collect files from an explicit list of repo-relative paths using the same filtering
+/// pipeline as `collect_paths_git`.
+fn collect_paths_explicit(
+    root: &Path,
+    explicit_rel_paths: &[String],
+    project_excludes: &[String],
+    file_size_limit: u64,
+    max_files: usize,
+) -> CollectionOutput {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut files: Vec<CollectedFile> = Vec::new();
+    let mut oversized_files: Vec<OversizedFile> = Vec::new();
+    let mut file_cap_reached = false;
+
+    for rel in explicit_rel_paths {
+        if rel.is_empty() {
+            continue;
+        }
+        let rel_norm = normalize_path(std::borrow::Cow::Borrowed(rel));
+        if !seen.insert(rel_norm.clone()) {
+            continue;
+        }
+        if is_project_excluded(&rel_norm, project_excludes) {
+            continue;
+        }
+        let abs = root.join(&rel_norm);
+        if should_ignore_file(&abs) {
+            continue;
+        }
+        let meta = match fs::metadata(&abs) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > file_size_limit {
+            oversized_files.push(OversizedFile {
+                rel_path: rel_norm,
+                lang: detect_lang(&abs),
+            });
+            continue;
+        }
+        if files.len() >= max_files {
+            file_cap_reached = true;
+            break;
+        }
+        let mtime = extract_mtime(&meta, &abs);
+        files.push(CollectedFile { path: abs, mtime });
+        if files.len() >= max_files {
+            file_cap_reached = true;
+            break;
+        }
+    }
+
+    CollectionOutput {
+        files,
+        oversized_files,
+        file_cap_reached,
+    }
 }
 
 /// Collect files via `git ls-files` — returns None if not a git repo or git fails.
@@ -658,14 +732,15 @@ fn walk_and_scan_files(
     root: &Path,
     max_file_size: u64,
     max_parse_size_kb: usize,
-    tracked_only: bool,
+    options: &ScanOptions,
     max_files: usize,
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<ImportSite>>) {
+) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<ImportSite>>, Vec<String>) {
     emit("Collecting files\u{2026}", 5);
-    let collected_out = collect_paths_with_cap(root, max_file_size * 1024, tracked_only, max_files);
+    let (collected_out, project_excludes) =
+        collect_paths_with_cap(root, max_file_size * 1024, options, max_files);
     let total_files = collected_out.files.len();
     crate::debug_log!(
         "[scan] collect_paths: {:.1}ms ({} files, {} oversized, cap_reached={})",
@@ -713,7 +788,7 @@ fn walk_and_scan_files(
         files.len()
     );
     emit(&format!("Scanned {total_files} files"), 50);
-    (files, coverage, import_sites_by_file)
+    (files, coverage, import_sites_by_file, project_excludes)
 }
 
 /// Apply git statuses to file nodes in-place.
@@ -754,6 +829,7 @@ fn build_tree_and_graphs(
     files: Vec<FileNode>,
     mut coverage: ScanCoverage,
     import_sites: &HashMap<String, Vec<ImportSite>>,
+    excludes: Vec<String>,
     bctx: &BuildContext<'_>,
 ) -> ScanResult {
     // Use u64 to prevent overflow when summing line counts across many files. [ref:4e8f1175]
@@ -828,6 +904,7 @@ fn build_tree_and_graphs(
         },
         coverage,
         unresolved_internal: gr.unresolved_internal,
+        excludes,
     }
 }
 
@@ -899,11 +976,11 @@ pub(crate) fn scan_directory_with_cap(
     };
 
     // Single pass: collect + scan + parse per file (no tokei, no separate parse phase)
-    let (mut files, coverage, import_sites) = walk_and_scan_files(
+    let (mut files, coverage, import_sites, excludes) = walk_and_scan_files(
         root,
         limits.max_file_size_kb,
         limits.max_parse_size_kb,
-        options.tracked_only,
+        options,
         max_files,
         scan_t0,
         &emit,
@@ -926,7 +1003,7 @@ pub(crate) fn scan_directory_with_cap(
         emit: &emit,
         on_tree_ready,
     };
-    Ok(build_tree_and_graphs(files, coverage, &import_sites, &bctx))
+    Ok(build_tree_and_graphs(files, coverage, &import_sites, excludes, &bctx))
 }
 
 /// Re-exports for convenient access.
@@ -1000,7 +1077,7 @@ mod tests {
             None,
             None,
             &default_limits(),
-            &ScanOptions { tracked_only: false },
+            &ScanOptions { tracked_only: false, ..Default::default() },
             None,
         )
         .expect("default git scan succeeds");
@@ -1019,7 +1096,7 @@ mod tests {
             None,
             None,
             &default_limits(),
-            &ScanOptions { tracked_only: true },
+            &ScanOptions { tracked_only: true, ..Default::default() },
             None,
         )
         .expect("tracked-only git scan succeeds");
@@ -1230,7 +1307,7 @@ mod tests {
                 None,
                 None,
                 &limits,
-                &ScanOptions { tracked_only: false },
+                &ScanOptions { tracked_only: false, ..Default::default() },
                 None,
             )
             .expect("scan succeeds");
@@ -1289,7 +1366,7 @@ mod tests {
                 None,
                 None,
                 &default_limits(),
-                &ScanOptions { tracked_only: false },
+                &ScanOptions { tracked_only: false, ..Default::default() },
                 3,
                 None,
             )
