@@ -324,6 +324,44 @@ fn detect_lang_for_rel_path(path: &str) -> String {
     crate::analysis::scanner::common::detect_lang(Path::new(path))
 }
 
+/// Resolve the `[language.<key>]` section governing `path` for a scoped constraint.
+/// An explicit `[language.tsx]` override wins for `.tsx`/`.jsx`; otherwise `.tsx`
+/// falls back to `[language.typescript]` and `.jsx` falls back to `[language.javascript]`.
+fn matching_rule_lang<'a>(
+    config: &'a RulesConfig,
+    path: &str,
+    mut is_customized: impl FnMut(&LanguageConstraints) -> bool,
+) -> Option<&'a str> {
+    let lang = detect_lang_for_rel_path(path);
+    if let Some((key, lc)) = config.language.get_key_value(&lang) {
+        if is_customized(lc) {
+            return Some(key.as_str());
+        }
+    }
+    if lang == "tsx" {
+        let fallback = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|ext| {
+                if ext.eq_ignore_ascii_case("tsx") {
+                    Some("typescript")
+                } else if ext.eq_ignore_ascii_case("jsx") {
+                    Some("javascript")
+                } else {
+                    None
+                }
+            });
+        if let Some(fb) = fallback {
+            if let Some((key, lc)) = config.language.get_key_value(fb) {
+                if is_customized(lc) {
+                    return Some(key.as_str());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Check all rules against current health and architecture reports.
 /// Orchestrates per-rule helpers from `checks` module.
 pub fn check_rules(
@@ -420,6 +458,8 @@ fn check_scoped_constraints(
     let c = &config.constraints;
 
     // max_cc: global (excluding languages with a limit or severity override) + per-language rules
+    let customizes_max_cc =
+        |lc: &LanguageConstraints| lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity).is_some();
     if let Some(limit) = c.max_cc {
         *rules_checked += 1;
         if let Some(v) = check_max_cc_filtered(
@@ -428,12 +468,7 @@ fn check_scoped_constraints(
             limit,
             c.severity,
             &health.all_function_ccs,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.file);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity).is_some()
-                })
-            },
+            |f| matching_rule_lang(config, &f.file, customizes_max_cc).is_none(),
         ) {
             violations.push(v);
         }
@@ -450,7 +485,7 @@ fn check_scoped_constraints(
                 limit,
                 sev,
                 &health.all_function_ccs,
-                |f| detect_lang_for_rel_path(&f.file) == *lang,
+                |f| matching_rule_lang(config, &f.file, customizes_max_cc) == Some(lang.as_str()),
             ) {
                 violations.push(v);
             }
@@ -458,6 +493,9 @@ fn check_scoped_constraints(
     }
 
     // max_file_lines
+    let customizes_max_file_lines = |lc: &LanguageConstraints| {
+        lang_customizes_u32(lc, lc.constraints.max_file_lines, c.max_file_lines, c.severity).is_some()
+    };
     if let Some(limit) = c.max_file_lines {
         *rules_checked += 1;
         if let Some(v) = check_max_file_lines_filtered(
@@ -466,18 +504,7 @@ fn check_scoped_constraints(
             limit,
             c.severity,
             &health.all_file_lines,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.path);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(
-                        lc,
-                        lc.constraints.max_file_lines,
-                        c.max_file_lines,
-                        c.severity,
-                    )
-                    .is_some()
-                })
-            },
+            |f| matching_rule_lang(config, &f.path, customizes_max_file_lines).is_none(),
         ) {
             violations.push(v);
         }
@@ -497,7 +524,7 @@ fn check_scoped_constraints(
                 limit,
                 sev,
                 &health.all_file_lines,
-                |f| detect_lang_for_rel_path(&f.path) == *lang,
+                |f| matching_rule_lang(config, &f.path, customizes_max_file_lines) == Some(lang.as_str()),
             ) {
                 violations.push(v);
             }
@@ -505,6 +532,9 @@ fn check_scoped_constraints(
     }
 
     // max_fn_lines
+    let customizes_max_fn_lines = |lc: &LanguageConstraints| {
+        lang_customizes_u32(lc, lc.constraints.max_fn_lines, c.max_fn_lines, c.severity).is_some()
+    };
     if let Some(limit) = c.max_fn_lines {
         *rules_checked += 1;
         if let Some(v) = check_max_fn_lines_filtered(
@@ -513,18 +543,7 @@ fn check_scoped_constraints(
             limit,
             c.severity,
             &health.all_function_lines,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.file);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(
-                        lc,
-                        lc.constraints.max_fn_lines,
-                        c.max_fn_lines,
-                        c.severity,
-                    )
-                    .is_some()
-                })
-            },
+            |f| matching_rule_lang(config, &f.file, customizes_max_fn_lines).is_none(),
         ) {
             violations.push(v);
         }
@@ -541,7 +560,7 @@ fn check_scoped_constraints(
                 limit,
                 sev,
                 &health.all_function_lines,
-                |f| detect_lang_for_rel_path(&f.file) == *lang,
+                |f| matching_rule_lang(config, &f.file, customizes_max_fn_lines) == Some(lang.as_str()),
             ) {
                 violations.push(v);
             }
@@ -549,6 +568,9 @@ fn check_scoped_constraints(
     }
 
     // no_god_files
+    let customizes_no_god_files = |lc: &LanguageConstraints| {
+        lang_customizes_no_god_files(lc, c.no_god_files, c.severity).is_some()
+    };
     if c.no_god_files {
         *rules_checked += 1;
         if let Some(v) = check_no_god_files_filtered(
@@ -556,12 +578,7 @@ fn check_scoped_constraints(
             None,
             c.severity,
             &health.god_files,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.path);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_no_god_files(lc, c.no_god_files, c.severity).is_some()
-                })
-            },
+            |f| matching_rule_lang(config, &f.path, customizes_no_god_files).is_none(),
         ) {
             violations.push(v);
         }
@@ -575,7 +592,7 @@ fn check_scoped_constraints(
                 Some(lang),
                 sev,
                 &health.god_files,
-                |f| detect_lang_for_rel_path(&f.path) == *lang,
+                |f| matching_rule_lang(config, &f.path, customizes_no_god_files) == Some(lang.as_str()),
             ) {
                 violations.push(v);
             }

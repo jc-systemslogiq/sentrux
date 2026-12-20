@@ -880,4 +880,182 @@ reason = "soft boundary"
         let value = serde_json::to_value(&json_report).unwrap();
         assert_eq!(value["violations"][0]["severity"], "warning");
     }
+
+    #[test]
+    fn tsx_and_jsx_inherit_typescript_and_javascript_language_rules_with_tsx_precedence() {
+        use crate::core::types::{FuncInfo, StructuralAnalysis};
+
+        let make_heavy = |path: &str, cc: u32, fn_lines: u32, file_lines: u32| FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir: false,
+            lines: file_lines,
+            logic: file_lines.saturating_sub(10),
+            comments: 5,
+            blanks: 5,
+            funcs: 1,
+            mtime: 0.0,
+            gs: String::new(),
+            lang: "tsx".into(),
+            sa: Some(StructuralAnalysis {
+                functions: Some(vec![FuncInfo {
+                    n: "Render".into(),
+                    qn: None,
+                    sl: 1,
+                    el: fn_lines,
+                    ln: fn_lines,
+                    cc: Some(cc),
+                    cog: None,
+                    pc: None,
+                    bh: None,
+                    d: None,
+                    co: None,
+                    is_public: true,
+                    is_method: false,
+                }]),
+                cls: None,
+                imp: None,
+                co: None,
+                tags: None,
+                comment_lines: None,
+                imp_sites: Vec::new(),
+            }),
+            children: None,
+        };
+
+        let mut edges = Vec::new();
+        let mut files = vec![
+            make_heavy("src/App.tsx", 12, 45, 220),
+            make_heavy("src/Legacy.jsx", 14, 55, 260),
+        ];
+        for i in 0..17 {
+            let dep = format!("src/dep{i}.ts");
+            edges.push(edge("src/App.tsx", &dep));
+            edges.push(edge("src/Legacy.jsx", &dep));
+            let mut dep_file = file(&dep);
+            dep_file.lang = "typescript".into();
+            dep_file.lines = 10;
+            files.push(dep_file);
+        }
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        // 1. Without [language.tsx], [language.typescript] governs .tsx and [language.javascript] governs .jsx
+        // for all scoped checks (max_cc, max_file_lines, max_fn_lines, no_god_files) and severities.
+        let inherited = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+max_file_lines = 500
+max_fn_lines = 100
+no_god_files = true
+
+[language.typescript.constraints]
+max_cc = 10
+max_file_lines = 200
+max_fn_lines = 40
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+max_file_lines = 250
+max_fn_lines = 50
+no_god_files = false
+severity = "warning"
+"#).unwrap();
+
+        let res1 = check_rules(&inherited, &health, &arch_report, &edges);
+        assert!(
+            res1.passed,
+            "all violations come from warning-severity ts/js overrides, so check must pass: {:?}",
+            res1.violations
+        );
+        for rule in [
+            "language.typescript.max_cc",
+            "language.typescript.max_file_lines",
+            "language.typescript.max_fn_lines",
+            "language.typescript.no_god_files",
+        ] {
+            let v = res1
+                .violations
+                .iter()
+                .find(|v| v.rule == rule)
+                .unwrap_or_else(|| panic!("expected {rule} for App.tsx: {:?}", res1.violations));
+            assert_eq!(v.severity, Severity::Warning);
+            assert!(
+                v.files.iter().all(|f| f.contains("App.tsx")),
+                "{rule} should match only App.tsx: {:?}",
+                v.files
+            );
+        }
+        for rule in [
+            "language.javascript.max_cc",
+            "language.javascript.max_file_lines",
+            "language.javascript.max_fn_lines",
+        ] {
+            let v = res1
+                .violations
+                .iter()
+                .find(|v| v.rule == rule)
+                .unwrap_or_else(|| panic!("expected {rule} for Legacy.jsx: {:?}", res1.violations));
+            assert_eq!(v.severity, Severity::Warning);
+            assert!(
+                v.files.iter().all(|f| f.contains("Legacy.jsx")),
+                "{rule} should match only Legacy.jsx: {:?}",
+                v.files
+            );
+        }
+        assert!(
+            !res1.violations.iter().any(|v| v.rule == "no_god_files" || v.rule == "language.javascript.no_god_files"),
+            "no_god_files=false in javascript and warning override in typescript must exclude both from global no_god_files: {:?}",
+            res1.violations
+        );
+
+        // 2. An explicit [language.tsx] wins over both [language.typescript] and [language.javascript].
+        let explicit_tsx = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+no_god_files = true
+
+[language.typescript.constraints]
+max_cc = 10
+max_fn_lines = 40
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+max_fn_lines = 50
+severity = "warning"
+
+[language.tsx.constraints]
+max_cc = 13
+no_god_files = false
+severity = "error"
+"#).unwrap();
+
+        let res2 = check_rules(&explicit_tsx, &health, &arch_report, &edges);
+        assert!(!res2.passed, "explicit language.tsx.max_cc=13 error must fail on Legacy.jsx (cc=14)");
+        let tsx_cc = res2
+            .violations
+            .iter()
+            .find(|v| v.rule == "language.tsx.max_cc")
+            .unwrap_or_else(|| panic!("expected language.tsx.max_cc: {:?}", res2.violations));
+        assert_eq!(tsx_cc.severity, Severity::Error);
+        assert_eq!(tsx_cc.files.len(), 1);
+        assert!(tsx_cc.files[0].contains("Legacy.jsx"), "App.tsx (cc=12 <= 13) must pass under tsx override: {:?}", tsx_cc.files);
+        assert!(
+            !res2.violations.iter().any(|v| v.rule == "language.typescript.max_cc" || v.rule == "language.javascript.max_cc"),
+            "explicit tsx max_cc must supersede both typescript and javascript max_cc: {:?}",
+            res2.violations
+        );
+        assert!(
+            !res2.violations.iter().any(|v| v.rule.contains("no_god_files")),
+            "explicit tsx no_god_files=false must supersede global and typescript/javascript: {:?}",
+            res2.violations
+        );
+        // Checks not overridden in [language.tsx] still fall back to typescript/javascript.
+        assert!(res2.violations.iter().any(|v| v.rule == "language.typescript.max_fn_lines"));
+        assert!(res2.violations.iter().any(|v| v.rule == "language.javascript.max_fn_lines"));
+    }
 }
