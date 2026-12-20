@@ -225,7 +225,7 @@ fn content_hash_str(content: &[u8], lang: &str) -> String {
 /// Accumulated state during query extraction.
 struct ExtractionState {
     functions: Vec<FuncInfo>,
-    func_spans: HashMap<(String, u32), Vec<(usize, usize)>>,
+    func_nodes: HashMap<usize, usize>,
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
     import_set: HashSet<String>,
@@ -240,7 +240,7 @@ impl ExtractionState {
     fn new() -> Self {
         Self {
             functions: Vec::new(),
-            func_spans: HashMap::new(),
+            func_nodes: HashMap::new(),
             classes: Vec::new(),
             imports: Vec::new(),
             import_set: HashSet::new(),
@@ -263,8 +263,8 @@ impl ExtractionState {
             Some(MatchKind::FuncDef) => {
                 if let Some(name) = r.name_text {
                     process_func_def(
-                        name, r.match_node, fallback_node,
-                        pctx, &mut self.functions, &mut self.func_spans,
+                        name, r.match_node, r.name_node, fallback_node,
+                        pctx, &mut self.functions, &mut self.func_nodes,
                     );
                 }
             }

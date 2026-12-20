@@ -26,6 +26,8 @@ pub(super) struct CaptureResult<'a> {
     pub(super) match_type: Option<MatchKind>,
     pub(super) match_node: Option<tree_sitter::Node<'a>>,
     pub(super) name_text: Option<String>,
+    pub(super) name_node: Option<tree_sitter::Node<'a>>,
+    pub(super) is_method_capture: bool,
     pub(super) class_kind: Option<&'a str>,
     pub(super) import_module_text: Option<String>,
     pub(super) import_node: Option<tree_sitter::Node<'a>>,
@@ -90,6 +92,9 @@ fn handle_definition_capture<'a>(
         "definition.function" | "definition.method" | "func.def" => {
             r.match_type = Some(MatchKind::FuncDef);
             r.match_node = Some(cap.node);
+            if cname == "definition.method" {
+                r.is_method_capture = true;
+            }
             true
         }
         "definition.class" => { set_class_def(r, cap.node, "class"); true }
@@ -115,6 +120,7 @@ fn handle_definition_capture<'a>(
         }
         "name" | "func.name" | "class.name" | "call.name" | "mod.name" => {
             r.name_text = cap.node.utf8_text(content).ok().map(|s| s.to_string());
+            r.name_node = Some(cap.node);
             true
         }
         _ => false,
@@ -188,6 +194,8 @@ pub(super) fn classify_captures<'a>(
         match_type: None,
         match_node: None,
         name_text: None,
+        name_node: None,
+        is_method_capture: false,
         class_kind: None,
         import_module_text: None,
         import_node: None,
@@ -473,6 +481,10 @@ fn extract_qualified_name(
     let mut cur = node.parent();
     let mut direct_parent = true;
     while let Some(anc) = cur {
+        if anc.kind() == "parenthesized_expression" {
+            cur = anc.parent();
+            continue;
+        }
         if let Some(scope) = container_scope_name(anc, content) {
             let is_own_wrapper = direct_parent
                 && matches!(anc.kind(), "variable_declarator" | "pair")
@@ -494,44 +506,157 @@ fn extract_qualified_name(
     }
 }
 
+pub(super) fn is_function_ast_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "arrow_function"
+            | "function_expression"
+            | "function"
+            | "function_declaration"
+            | "function_definition"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "method_declaration"
+            | "function_item"
+            | "function_signature"
+            | "method_signature"
+            | "abstract_method_signature"
+    )
+}
+
+fn unwrap_parens<'a>(mut node: tree_sitter::Node<'a>) -> tree_sitter::Node<'a> {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+/// Resolve the underlying function AST node for a function capture so that
+/// multiple query patterns matching the same function (e.g. a `variable_declarator`
+/// wrapping a named `function_expression`, or C `function_declarator` inside a
+/// `function_definition`) share the exact same node identity.
+pub(super) fn canonical_func_node<'a>(
+    node: tree_sitter::Node<'a>,
+    name_node: Option<tree_sitter::Node<'a>>,
+) -> tree_sitter::Node<'a> {
+    match node.kind() {
+        "variable_declarator" | "pair" | "public_field_definition" | "field_definition" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                let unwrapped = unwrap_parens(val);
+                if is_function_ast_kind(unwrapped.kind()) {
+                    return unwrapped;
+                }
+            }
+            node
+        }
+        "assignment_expression" => {
+            if let Some(rhs) = node.child_by_field_name("right") {
+                let unwrapped = unwrap_parens(rhs);
+                if is_function_ast_kind(unwrapped.kind()) {
+                    return unwrapped;
+                }
+            }
+            node
+        }
+        "function_declarator" => {
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                match p.kind() {
+                    "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                        cur = p.parent();
+                    }
+                    "function_definition" => return p,
+                    _ => break,
+                }
+            }
+            node
+        }
+        "template_declaration" => {
+            for i in 0..node.named_child_count() {
+                if let Some(child) = node.named_child(i) {
+                    if child.kind() == "function_definition" {
+                        return child;
+                    }
+                }
+            }
+            node
+        }
+        "table_constructor" => {
+            if let Some(nn) = name_node {
+                if let Some(field) = nn.parent() {
+                    if field.kind() == "field" {
+                        if let Some(val) = field.child_by_field_name("value") {
+                            if is_function_ast_kind(val.kind()) {
+                                return val;
+                            }
+                        }
+                    }
+                }
+            }
+            node
+        }
+        "assignment_statement" => {
+            for i in 0..node.named_child_count() {
+                if let Some(child) = node.named_child(i) {
+                    if child.kind() == "expression_list" {
+                        if let Some(val) = child.named_child(0) {
+                            if is_function_ast_kind(val.kind()) {
+                                return val;
+                            }
+                        }
+                    }
+                }
+            }
+            node
+        }
+        _ => node,
+    }
+}
+
 pub(super) fn process_func_def(
     name: String,
     match_node: Option<tree_sitter::Node>,
+    name_node: Option<tree_sitter::Node>,
     fallback_node: tree_sitter::Node,
     pctx: &ParseContext<'_>,
     functions: &mut Vec<FuncInfo>,
-    func_spans: &mut HashMap<(String, u32), Vec<(usize, usize)>>,
+    func_nodes: &mut HashMap<usize, usize>,
 ) {
-    let node = match_node.unwrap_or(fallback_node);
-    let sl = node.start_position().row as u32 + 1;
-    let span = (node.start_byte(), node.end_byte());
-    let kept = func_spans.entry((name.clone(), sl)).or_default();
-    let is_duplicate = kept
-        .iter()
-        .any(|&(s, e)| (s <= span.0 && span.1 <= e) || (span.0 <= s && e <= span.1));
-    if !is_duplicate {
-        kept.push(span);
-        let el = node.end_position().row as u32 + 1;
-        let ln = el - sl + 1;
-        let body = node.utf8_text(pctx.content).unwrap_or("");
-        let profile = crate::analysis::lang_registry::profile(pctx.lang);
-        let (cc, cog) = compute_complexity(node, pctx.content, profile);
-        let pc = count_parameters(node, pctx.content, pctx.lang);
-        let bh = hash_body(body, pctx.lang);
-        let is_public = detect_visibility(node, body, profile);
-        let is_test = detect_is_test(node, body, pctx.content, profile);
-        let qn = extract_qualified_name(node, &name, pctx.content);
-        functions.push(FuncInfo {
-            n: name, qn, sl, el, ln,
-            cc: Some(cc),
-            cog: Some(cog),
-            pc: Some(pc),
-            bh: if bh != 0 { Some(bh) } else { None },
-            d: None, co: None,
-            is_public: is_public || is_test,
-            is_method: false,
-        });
+    let raw_node = match_node.unwrap_or(fallback_node);
+    let node = canonical_func_node(raw_node, name_node);
+    let node_id = node.id();
+    if func_nodes.contains_key(&node_id) {
+        return;
     }
+    let idx = functions.len();
+    func_nodes.insert(node_id, idx);
+
+    let sl = node.start_position().row as u32 + 1;
+    let el = node.end_position().row as u32 + 1;
+    let ln = el - sl + 1;
+    let body = node.utf8_text(pctx.content).unwrap_or("");
+    let profile = crate::analysis::lang_registry::profile(pctx.lang);
+    let (cc, cog) = compute_complexity(node, pctx.content, profile);
+    let pc = count_parameters(node, pctx.content, pctx.lang);
+    let bh = hash_body(body, pctx.lang);
+    let is_public = detect_visibility(node, body, profile);
+    let is_test = detect_is_test(raw_node, body, pctx.content, profile);
+    let qn = extract_qualified_name(node, &name, pctx.content);
+    functions.push(FuncInfo {
+        n: name, qn, sl, el, ln,
+        cc: Some(cc),
+        cog: Some(cog),
+        pc: Some(pc),
+        bh: if bh != 0 { Some(bh) } else { None },
+        d: None, co: None,
+        is_public: is_public || is_test,
+        is_method: false,
+    });
 }
 
 pub(super) fn process_class_def(

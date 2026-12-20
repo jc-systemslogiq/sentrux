@@ -682,4 +682,40 @@ class Worker:
         );
     }
 
+    #[test]
+    fn same_line_nested_same_name_functions_keep_both() {
+        let ts_code = b"function run() { function run() {} }\n";
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let qns: Vec<(&str, Option<&str>)> = ts_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert_eq!(ts_fns.len(), 2, "expected outer and inner run, got {:?}", qns);
+        assert!(qns.contains(&("run", None)), "missing outer run: {:?}", qns);
+        assert!(qns.contains(&("run", Some("run::run"))), "missing inner run::run: {:?}", qns);
+    }
+
+    #[test]
+    fn multiline_named_function_expression_counts_once() {
+        let ts_code = b"const run =\n  function run() {};\n";
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        assert_eq!(ts_fns.len(), 1, "expected 1 function, got {:?}", ts_fns);
+        assert_eq!(ts_fns[0].n, "run");
+
+        let obj_code = b"const box = {\n  run:\n    function run() {}\n};\n";
+        let obj_sa = parse_bytes(obj_code, "typescript").expect("ts parse failed");
+        let obj_fns = obj_sa.functions.as_ref().expect("no ts functions");
+        assert_eq!(obj_fns.len(), 1, "expected 1 function for pair, got {:?}", obj_fns);
+        assert_eq!(obj_fns[0].n, "run");
+        assert_eq!(obj_fns[0].qn.as_deref(), Some("box::run"));
+
+        let assign_code = b"let run: () => void;\nrun =\n  function run() {};\n";
+        let assign_sa = parse_bytes(assign_code, "typescript").expect("ts parse failed");
+        let assign_fns = assign_sa.functions.as_ref().expect("no ts functions");
+        assert_eq!(assign_fns.len(), 1, "expected 1 function for assignment, got {:?}", assign_fns);
+        assert_eq!(assign_fns[0].n, "run");
+    }
+
 }
