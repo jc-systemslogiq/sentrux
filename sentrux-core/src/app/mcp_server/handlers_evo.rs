@@ -156,7 +156,9 @@ fn handle_dsm(args: &Value, tier: &Tier, state: &mut McpState) -> Result<Value, 
         result["matrix"] = json!(crate::metrics::dsm::render_text(&dsm, 30));
     }
     result["clusters"] = json!(stats.clusters.iter().take(5).map(|c| json!({
-        "level": c.level, "files": c.files.len(),
+        "level": c.level,
+        "files": c.files.len(),
+        "files_count": c.files.len(),
         "internal_edges": c.internal_edges,
         "file_list": c.files.iter().take(10).collect::<Vec<_>>()
     })).collect::<Vec<_>>());

@@ -437,11 +437,21 @@ pub fn check_min_redundancy(c: &Constraints, health: &HealthReport) -> Option<Ru
 pub fn check_max_upward(c: &Constraints, arch: &ArchReport) -> Option<RuleViolation> {
     let max_upward = c.max_upward_violations?;
     if arch.upward_violations.len() > max_upward {
+        let mut sorted: Vec<_> = arch.upward_violations.iter().collect();
+        sorted.sort_by(|a, b| {
+            let a_diff = a.to_level.abs_diff(a.from_level);
+            let b_diff = b.to_level.abs_diff(b.from_level);
+            b_diff
+                .cmp(&a_diff)
+                .then_with(|| a.from_file.cmp(&b.from_file))
+                .then_with(|| a.to_file.cmp(&b.to_file))
+        });
         Some(RuleViolation {
             rule: "max_upward_violations".into(),
             severity: c.severity,
             message: format!("{} upward dependency violations, maximum allowed is {}", arch.upward_violations.len(), max_upward),
-            files: arch.upward_violations.iter().take(5)
+            files: sorted
+                .iter()
                 .map(|v| format!("{} (L{}) \u{2192} {} (L{})", v.from_file, v.from_level, v.to_file, v.to_level))
                 .collect(),
         })

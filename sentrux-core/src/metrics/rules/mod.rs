@@ -379,6 +379,35 @@ pub fn check_rules(
     RuleCheckResult { passed, violations, rules_checked }
 }
 
+fn lang_customizes_u32(
+    lc: &LanguageConstraints,
+    lang_limit: Option<u32>,
+    global_limit: Option<u32>,
+    global_severity: Severity,
+) -> Option<(u32, Severity)> {
+    let severity_override = lc.constraints.severity.filter(|&s| s != global_severity);
+    let effective_limit = match (lang_limit, severity_override) {
+        (Some(limit), _) => limit,
+        (None, Some(_)) => global_limit?,
+        (None, None) => return None,
+    };
+    Some((effective_limit, lc.constraints.severity.unwrap_or(global_severity)))
+}
+
+fn lang_customizes_no_god_files(
+    lc: &LanguageConstraints,
+    global_enabled: bool,
+    global_severity: Severity,
+) -> Option<(bool, Severity)> {
+    let severity_override = lc.constraints.severity.filter(|&s| s != global_severity);
+    let effective_enabled = match (lc.constraints.no_god_files, severity_override) {
+        (Some(enabled), _) => enabled,
+        (None, Some(_)) if global_enabled => true,
+        _ => return None,
+    };
+    Some((effective_enabled, lc.constraints.severity.unwrap_or(global_severity)))
+}
+
 fn check_scoped_constraints(
     config: &RulesConfig,
     health: &HealthReport,
@@ -389,7 +418,7 @@ fn check_scoped_constraints(
 
     let c = &config.constraints;
 
-    // max_cc: global (excluding languages with their own max_cc) + per-language overrides
+    // max_cc: global (excluding languages with a limit or severity override) + per-language rules
     if let Some(limit) = c.max_cc {
         *rules_checked += 1;
         if let Some(v) = check_max_cc_filtered(
@@ -400,20 +429,20 @@ fn check_scoped_constraints(
             &health.all_function_ccs,
             |f| {
                 let lang = detect_lang_for_rel_path(&f.file);
-                !config
-                    .language
-                    .get(&lang)
-                    .is_some_and(|lc| lc.constraints.max_cc.is_some())
+                !config.language.get(&lang).is_some_and(|lc| {
+                    lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity).is_some()
+                })
             },
         ) {
             violations.push(v);
         }
     }
     for (lang, lc) in &config.language {
-        if let Some(limit) = lc.constraints.max_cc {
+        if let Some((limit, sev)) =
+            lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity)
+        {
             *rules_checked += 1;
             let rule = format!("language.{lang}.max_cc");
-            let sev = lc.constraints.severity.unwrap_or(c.severity);
             if let Some(v) = check_max_cc_filtered(
                 &rule,
                 Some(lang),
@@ -438,20 +467,29 @@ fn check_scoped_constraints(
             &health.all_file_lines,
             |f| {
                 let lang = detect_lang_for_rel_path(&f.path);
-                !config
-                    .language
-                    .get(&lang)
-                    .is_some_and(|lc| lc.constraints.max_file_lines.is_some())
+                !config.language.get(&lang).is_some_and(|lc| {
+                    lang_customizes_u32(
+                        lc,
+                        lc.constraints.max_file_lines,
+                        c.max_file_lines,
+                        c.severity,
+                    )
+                    .is_some()
+                })
             },
         ) {
             violations.push(v);
         }
     }
     for (lang, lc) in &config.language {
-        if let Some(limit) = lc.constraints.max_file_lines {
+        if let Some((limit, sev)) = lang_customizes_u32(
+            lc,
+            lc.constraints.max_file_lines,
+            c.max_file_lines,
+            c.severity,
+        ) {
             *rules_checked += 1;
             let rule = format!("language.{lang}.max_file_lines");
-            let sev = lc.constraints.severity.unwrap_or(c.severity);
             if let Some(v) = check_max_file_lines_filtered(
                 &rule,
                 Some(lang),
@@ -476,20 +514,26 @@ fn check_scoped_constraints(
             &health.all_function_lines,
             |f| {
                 let lang = detect_lang_for_rel_path(&f.file);
-                !config
-                    .language
-                    .get(&lang)
-                    .is_some_and(|lc| lc.constraints.max_fn_lines.is_some())
+                !config.language.get(&lang).is_some_and(|lc| {
+                    lang_customizes_u32(
+                        lc,
+                        lc.constraints.max_fn_lines,
+                        c.max_fn_lines,
+                        c.severity,
+                    )
+                    .is_some()
+                })
             },
         ) {
             violations.push(v);
         }
     }
     for (lang, lc) in &config.language {
-        if let Some(limit) = lc.constraints.max_fn_lines {
+        if let Some((limit, sev)) =
+            lang_customizes_u32(lc, lc.constraints.max_fn_lines, c.max_fn_lines, c.severity)
+        {
             *rules_checked += 1;
             let rule = format!("language.{lang}.max_fn_lines");
-            let sev = lc.constraints.severity.unwrap_or(c.severity);
             if let Some(v) = check_max_fn_lines_filtered(
                 &rule,
                 Some(lang),
@@ -513,20 +557,18 @@ fn check_scoped_constraints(
             &health.god_files,
             |f| {
                 let lang = detect_lang_for_rel_path(&f.path);
-                !config
-                    .language
-                    .get(&lang)
-                    .is_some_and(|lc| lc.constraints.no_god_files.is_some())
+                !config.language.get(&lang).is_some_and(|lc| {
+                    lang_customizes_no_god_files(lc, c.no_god_files, c.severity).is_some()
+                })
             },
         ) {
             violations.push(v);
         }
     }
     for (lang, lc) in &config.language {
-        if lc.constraints.no_god_files == Some(true) {
+        if let Some((true, sev)) = lang_customizes_no_god_files(lc, c.no_god_files, c.severity) {
             *rules_checked += 1;
             let rule = format!("language.{lang}.no_god_files");
-            let sev = lc.constraints.severity.unwrap_or(c.severity);
             if let Some(v) = check_no_god_files_filtered(
                 &rule,
                 Some(lang),
@@ -614,8 +656,24 @@ fn find_layer<'a>(
 }
 
 /// Match a file path against a rule pattern using the scanner's segment-wise matcher.
+///
+/// Like `.gitignore`, a rule pattern containing no `/` matches the file name at any depth
+/// (for example `*.ts` matches both `a.ts` and `src/nested/a.ts`), while patterns with a `/`
+/// are anchored to the repository root. Plain single-segment names also continue to match
+/// root directory prefixes on segment boundaries.
 pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
-    crate::analysis::scanner::common::matches_path_pattern(pattern, path)
+    let normalized = pattern.replace('\\', "/");
+    if !normalized.is_empty() && !normalized.contains('/') && normalized != "**" {
+        let any_depth = format!("**/{normalized}");
+        if crate::analysis::scanner::common::matches_path_pattern(&any_depth, path) {
+            return true;
+        }
+        if !normalized.contains('*') && !normalized.contains('?') {
+            return crate::analysis::scanner::common::matches_path_pattern(&normalized, path);
+        }
+        return false;
+    }
+    crate::analysis::scanner::common::matches_path_pattern(&normalized, path)
 }
 
 /// Check a single boundary rule against all edges.

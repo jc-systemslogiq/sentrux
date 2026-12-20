@@ -795,7 +795,8 @@ fn print_check_results(
                 metrics::rules::Severity::Warning => { warnings += 1; "⚠" }
             };
             println!("{icon} [{:?}] {}: {}", v.severity, v.rule, v.message);
-            for f in &v.files {
+            let preview_limit = if v.rule == "max_upward_violations" { 5 } else { v.files.len() };
+            for f in v.files.iter().take(preview_limit) {
                 println!("    {f}");
             }
         }

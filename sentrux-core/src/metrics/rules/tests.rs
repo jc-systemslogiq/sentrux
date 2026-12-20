@@ -124,13 +124,35 @@ reason = "Renderer must not know about scanning"
 
     #[test]
     fn glob_extension_match() {
-        // Segment-wise matching: `*.rs` matches root-level only; `**/*.rs` matches any depth.
+        // Like .gitignore, a rule pattern without a slash matches the file name at any depth.
         assert!(glob_match("*.rs", "app.rs"));
-        assert!(!glob_match("*.rs", "src/app.rs"));
+        assert!(glob_match("*.rs", "src/app.rs"));
+        assert!(glob_match("*.rs", "deep/nested/file.rs"));
+        assert!(!glob_match("*.rs", "src/app.ts"));
         assert!(glob_match("**/*.rs", "app.rs"));
         assert!(glob_match("**/*.rs", "src/app.rs"));
         assert!(glob_match("**/*.rs", "deep/nested/file.rs"));
         assert!(!glob_match("**/*.rs", "src/app.ts"));
+    }
+
+    #[test]
+    fn glob_slashless_pattern_matches_filename_at_any_depth() {
+        assert!(glob_match("*.ts", "top.ts"));
+        assert!(glob_match("*.ts", "src/nested/file.ts"));
+        assert!(!glob_match("*.ts", "src/nested/file.js"));
+
+        assert!(glob_match("index.ts", "index.ts"));
+        assert!(glob_match("index.ts", "src/feature/index.ts"));
+        assert!(!glob_match("index.ts", "src/feature/other.ts"));
+
+        // Leading slash anchors to repo root.
+        assert!(glob_match("/top.ts", "top.ts"));
+        assert!(!glob_match("/top.ts", "src/top.ts"));
+
+        // .sentrux/exclude keeps its root-anchored behaviour unchanged.
+        let excludes = vec!["*.ts".to_string()];
+        assert!(crate::analysis::scanner::common::is_project_excluded("top.ts", &excludes));
+        assert!(!crate::analysis::scanner::common::is_project_excluded("src/nested/file.ts", &excludes));
     }
 
     #[test]
@@ -690,6 +712,132 @@ order = 2
         assert!(result.passed, "layer with warning severity must not fail the run");
         assert_eq!(result.violations.len(), 1);
         assert_eq!(result.violations[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn language_severity_only_override_applies_to_inherited_global_limits() {
+        use crate::core::types::{FuncInfo, StructuralAnalysis};
+
+        let make_heavy = |path: &str, lang: &str| FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir: false,
+            lines: 250,
+            logic: 200,
+            comments: 20,
+            blanks: 30,
+            funcs: 1,
+            mtime: 0.0,
+            gs: String::new(),
+            lang: lang.into(),
+            sa: Some(StructuralAnalysis {
+                functions: Some(vec![FuncInfo {
+                    n: "heavy".into(),
+                    qn: None,
+                    sl: 1,
+                    el: 60,
+                    ln: 60,
+                    cc: Some(25),
+                    cog: None,
+                    pc: None,
+                    bh: None,
+                    d: None,
+                    co: None,
+                    is_public: false,
+                    is_method: false,
+                }]),
+                cls: None,
+                imp: None,
+                co: None,
+                tags: None,
+                comment_lines: None,
+            }),
+            children: None,
+        };
+
+        let mut edges = Vec::new();
+        let mut files = vec![make_heavy("src/warn.py", "python")];
+        for i in 0..17 {
+            let dep = format!("src/dep{i}.py");
+            edges.push(edge("src/warn.py", &dep));
+            let mut dep_file = file(&dep);
+            dep_file.lang = "python".into();
+            dep_file.lines = 10;
+            files.push(dep_file);
+        }
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+max_file_lines = 200
+max_fn_lines = 50
+no_god_files = true
+
+[language.python.constraints]
+severity = "warning"
+"#).unwrap();
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        let result = check_rules(&config, &health, &arch_report, &edges);
+        assert!(
+            result.passed,
+            "python-only violations under severity=\"warning\" override must not fail: {:?}",
+            result.violations
+        );
+        for rule in [
+            "language.python.max_cc",
+            "language.python.max_file_lines",
+            "language.python.max_fn_lines",
+            "language.python.no_god_files",
+        ] {
+            let v = result
+                .violations
+                .iter()
+                .find(|v| v.rule == rule)
+                .unwrap_or_else(|| panic!("missing inherited warning violation {rule}: {:?}", result.violations));
+            assert_eq!(v.severity, Severity::Warning, "{rule} should be warning");
+        }
+        assert!(
+            !result.violations.iter().any(|v| v.severity == Severity::Error),
+            "no global error violations expected for python-only files: {:?}",
+            result.violations
+        );
+    }
+
+    #[test]
+    fn check_max_upward_lists_every_upward_violation() {
+        // A 7-node directed cycle produces 7 intra-SCC upward violations.
+        let names: Vec<String> = (0..7).map(|i| format!("src/n{i}.rs")).collect();
+        let edges: Vec<ImportEdge> = (0..7)
+            .map(|i| edge(&names[i], &names[(i + 1) % 7]))
+            .collect();
+        let files: Vec<FileNode> = names.iter().map(|n| file(n)).collect();
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_upward_violations = 0
+"#).unwrap();
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+        assert_eq!(arch_report.upward_violations.len(), 7);
+
+        let result = check_rules(&config, &health, &arch_report, &edges);
+        assert!(!result.passed);
+        let upward = result
+            .violations
+            .iter()
+            .find(|v| v.rule == "max_upward_violations")
+            .unwrap();
+        assert_eq!(
+            upward.files.len(),
+            7,
+            "RuleViolation and JSON must list all 7 upward violations, not truncate to 5"
+        );
     }
 
     // ── Severity warning ──

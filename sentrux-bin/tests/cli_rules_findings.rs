@@ -423,6 +423,9 @@ fn mcp_server_returns_computed_results_without_pro_upgrade_gate() {
     repo.write("src/a.ts", "import { c } from './c';\nexport const a = () => c();\n");
     repo.write("src/c.ts", "import { b } from './b';\nexport const c = () => b();\n");
     repo.write("src/b.ts", "import { a } from './a';\nexport const b = () => a();\n");
+    // Mutual dependency pair guarantees a non-empty DSM cluster.
+    repo.write("src/x.ts", "import { y } from './y';\nexport const x = () => y();\n");
+    repo.write("src/y.ts", "import { x } from './x';\nexport const y = () => x();\n");
     repo.write("src/untested.ts", "export function calc(x: number) { return x > 0 ? x : -x; }\n");
     repo.write("src/a.test.ts", "import { a } from './a';\nexport const t = a;\n");
     repo.init_git();
@@ -489,10 +492,16 @@ fn mcp_server_returns_computed_results_without_pro_upgrade_gate() {
 
     let dsm = tool_payload(5);
     assert!(dsm["matrix"].is_string(), "dsm missing text matrix: {dsm}");
-    assert!(dsm["clusters"].is_array(), "dsm missing clusters: {dsm}");
-    if let Some(first_cluster) = dsm["clusters"].as_array().unwrap().first() {
-        assert!(first_cluster["file_list"].is_array(), "dsm cluster missing file_list: {first_cluster}");
-    }
+    let clusters = dsm["clusters"].as_array().expect("dsm missing clusters");
+    assert!(!clusters.is_empty(), "expected at least one DSM cluster from mutual pair: {dsm}");
+    let first_cluster = &clusters[0];
+    assert!(first_cluster["file_list"].is_array(), "dsm cluster missing file_list: {first_cluster}");
+    assert_eq!(
+        first_cluster["files_count"].as_u64(),
+        first_cluster["files"].as_u64(),
+        "dsm cluster must keep files_count alongside files and file_list: {first_cluster}"
+    );
+    assert!(first_cluster["files_count"].as_u64().unwrap() >= 2);
 
     let test_gaps = tool_payload(6);
     assert!(test_gaps["riskiest_untested"].is_array(), "test_gaps missing riskiest_untested: {test_gaps}");
@@ -544,4 +553,52 @@ fn mcp_check_rules_reports_invalid_rules_instead_of_missing() {
     assert!(msg.contains("unknown_opt"), "expected key name in MCP error: {msg}");
     assert!(msg.contains("line 2"), "expected line 2 in MCP error: {msg}");
     assert!(!msg.contains("No rules file found"), "must not claim rules file missing: {msg}");
+}
+
+#[test]
+fn check_json_lists_all_upward_violations_while_text_previews_five() {
+    let repo = TempRepo::new("upward-all-json");
+    // 7-node cycle creates 7 upward violations.
+    for i in 0..7 {
+        let next = (i + 1) % 7;
+        repo.write(
+            &format!("src/n{i}.ts"),
+            &format!("import {{ v{next} }} from './n{next}';\nexport const v{i} = v{next};\n"),
+        );
+    }
+    repo.write(
+        ".sentrux/rules.toml",
+        "[constraints]\nmax_upward_violations = 0\n",
+    );
+    repo.init_git();
+
+    let path = repo.path().to_str().unwrap();
+    let text_out = run_sentrux(&["check", path]);
+    let json_out = run_sentrux(&["check", path, "--format", "json"]);
+    assert_eq!(text_out.status.code(), Some(1));
+    assert_eq!(json_out.status.code(), Some(1));
+
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    let preview_lines: Vec<&str> = text_stdout
+        .lines()
+        .filter(|line| line.starts_with("    ") && line.contains('\u{2192}'))
+        .collect();
+    assert_eq!(
+        preview_lines.len(),
+        5,
+        "text output must keep 5-line preview for upward violations:\n{text_stdout}"
+    );
+
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let upward = parsed["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["rule"] == "max_upward_violations")
+        .unwrap();
+    assert_eq!(
+        upward["files"].as_array().unwrap().len(),
+        7,
+        "check --format json must list every upward violation: {upward}"
+    );
 }

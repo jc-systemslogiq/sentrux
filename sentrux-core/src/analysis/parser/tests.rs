@@ -610,4 +610,44 @@ class Worker:
         );
     }
 
+    #[test]
+    fn two_functions_on_same_line_distinguished_by_position() {
+        let ts_code = b"class First { run() { return 1; } } class Second { run() { return 2; } }\n";
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let ts_qns: Vec<(&str, Option<&str>)> = ts_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert_eq!(ts_fns.len(), 2, "expected both same-line methods, got {:?}", ts_qns);
+        assert!(ts_qns.contains(&("run", Some("First::run"))), "got {:?}", ts_qns);
+        assert!(ts_qns.contains(&("run", Some("Second::run"))), "got {:?}", ts_qns);
+
+        let rs_code = b"mod a { fn f() {} } mod b { fn f() {} }\n";
+        let rs_sa = parse_bytes(rs_code, "rust").expect("rust parse failed");
+        let rs_fns = rs_sa.functions.as_ref().expect("no rust functions");
+        let rs_qns: Vec<(&str, Option<&str>)> = rs_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert_eq!(rs_fns.len(), 2, "expected both same-line rust fns, got {:?}", rs_qns);
+        assert!(rs_qns.contains(&("f", Some("a::f"))), "got {:?}", rs_qns);
+        assert!(rs_qns.contains(&("f", Some("b::f"))), "got {:?}", rs_qns);
+    }
+
+    #[test]
+    fn long_enclosing_name_over_120_bytes_is_preserved() {
+        let long_class = format!("VeryLongServiceName{}", "Segment".repeat(20));
+        assert!(long_class.len() > 120);
+        let ts_code = format!("export class {long_class} {{\n  handle() {{ return 1; }}\n}}\n");
+        let ts_sa = parse_bytes(ts_code.as_bytes(), "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let expected = format!("{long_class}::handle");
+        assert_eq!(
+            ts_fns[0].qn.as_deref(),
+            Some(expected.as_str()),
+            "enclosing name longer than 120 bytes must not be dropped"
+        );
+    }
+
 }

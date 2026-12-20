@@ -354,7 +354,7 @@ fn detect_is_test(
 fn node_clean_ident(node: tree_sitter::Node<'_>, content: &[u8]) -> Option<String> {
     let text = node.utf8_text(content).ok()?.trim();
     let trimmed = text.trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    if trimmed.is_empty() || trimmed.len() > 120 || trimmed.contains('\n') {
+    if trimmed.is_empty() || trimmed.contains('\n') {
         return None;
     }
     Some(trimmed.to_string())
@@ -500,11 +500,11 @@ pub(super) fn process_func_def(
     fallback_node: tree_sitter::Node,
     pctx: &ParseContext<'_>,
     functions: &mut Vec<FuncInfo>,
-    func_set: &mut HashSet<(String, u32)>,
+    func_set: &mut HashSet<(usize, usize)>,
 ) {
     let node = match_node.unwrap_or(fallback_node);
     let sl = node.start_position().row as u32 + 1;
-    if func_set.insert((name.clone(), sl)) {
+    if func_set.insert((node.start_byte(), node.end_byte())) {
         let el = node.end_position().row as u32 + 1;
         let ln = el - sl + 1;
         let body = node.utf8_text(pctx.content).unwrap_or("");

@@ -225,7 +225,7 @@ fn content_hash_str(content: &[u8], lang: &str) -> String {
 /// Accumulated state during query extraction.
 struct ExtractionState {
     functions: Vec<FuncInfo>,
-    func_set: HashSet<(String, u32)>,
+    func_set: HashSet<(usize, usize)>,
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
     import_set: HashSet<String>,
