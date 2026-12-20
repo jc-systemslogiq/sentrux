@@ -14,6 +14,8 @@ use super::helpers::{
     resolve_relative, try_resolve_name,
     try_suffix_resolve, file_to_module_path, SuffixIndex, ResolveEnv,
 };
+use super::tsconfig::{is_relative_specifier, is_ts_js_lang, TsJsResolution, TsJsResolver};
+use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImport};
 // Re-export normalize_path so existing callers (tests, graph) still find it here.
 pub(crate) use super::helpers::normalize_path;
 
@@ -75,13 +77,39 @@ static MANIFEST_FILES: std::sync::LazyLock<Vec<String>> =
             .collect()
     });
 
-/// Unified import resolution for ALL languages via suffix-index.
-/// No tier split — JS/TS goes through the same resolver with path alias support.
+/// Combined output of import resolution: resolved edges plus unresolved internal imports
+/// and any missing local/workspace tsconfig `extends` targets.
+pub(crate) struct ImportResolveOutput {
+    pub edges: Vec<ImportEdge>,
+    pub unresolved_internal: Vec<UnresolvedImport>,
+    pub missing_tsconfig_extends: Vec<MissingTsConfigExtends>,
+}
+
+/// Unified import resolution for all languages.
+/// TypeScript and JavaScript use deterministic tsconfig + workspace resolution;
+/// all other languages use the suffix-index resolver unchanged.
+#[allow(dead_code)]
 pub(crate) fn resolve_path_imports_ref(files: &[&FileNode], scan_root: Option<&Path>) -> Vec<ImportEdge> {
+    resolve_path_imports_detailed(files, scan_root, None).edges
+}
+
+/// Resolve imports with optional per-file `(specifier, 1-based line)` sites,
+/// returning both resolved `ImportEdge`s and unresolved internal imports.
+pub(crate) fn resolve_path_imports_detailed(
+    files: &[&FileNode],
+    scan_root: Option<&Path>,
+    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+) -> ImportResolveOutput {
     let t0 = std::time::Instant::now();
     let scan_root = match scan_root {
         Some(r) => r,
-        None => return Vec::new(),
+        None => {
+            return ImportResolveOutput {
+                edges: Vec::new(),
+                unresolved_internal: Vec::new(),
+                missing_tsconfig_extends: Vec::new(),
+            };
+        }
     };
 
     let known_files: HashSet<&str> = files
@@ -96,11 +124,18 @@ pub(crate) fn resolve_path_imports_ref(files: &[&FileNode], scan_root: Option<&P
     let project_map = build_project_map(files, scan_root);
     let t_project_map = t0.elapsed();
 
+    let has_ts_js = files.iter().any(|f| !f.is_dir && is_ts_js_lang(&f.lang));
+    let ts_js_resolver = if has_ts_js {
+        Some(TsJsResolver::new(files, scan_root, &project_map))
+    } else {
+        None
+    };
+
     let suffix_index = build_module_suffix_index(&known_files, scan_root, &project_map);
 
-    // Load path aliases from two sources:
-    // 1. Config files (tsconfig.json paths) — declared in plugin.toml
-    // 2. Manifest names (package.json "name", Cargo.toml "package.name") — auto-discovered
+    // Load path aliases from two sources (for non-TS/JS languages):
+    // 1. Config files — declared in plugin.toml
+    // 2. Manifest names (Cargo.toml "package.name", etc.) — auto-discovered
     let mut path_aliases = load_path_aliases(&project_map, scan_root);
     let manifest_aliases = collect_manifest_path_aliases(&project_map, scan_root);
     if !manifest_aliases.is_empty() {
@@ -108,10 +143,19 @@ pub(crate) fn resolve_path_imports_ref(files: &[&FileNode], scan_root: Option<&P
     }
     let t_suffix = t0.elapsed();
 
-    let edges = resolve_tier2_imports(files, &known_files, &project_map, &suffix_index, &exts, &path_aliases);
+    let output = resolve_all_imports(
+        files,
+        &known_files,
+        &project_map,
+        &suffix_index,
+        &exts,
+        &path_aliases,
+        ts_js_resolver.as_ref(),
+        import_sites,
+    );
     let t_total = t0.elapsed();
 
-    eprintln!(
+    crate::debug_log!(
         "[resolve_imports] project_map {:.1}ms, suffix_idx {:.1}ms, suffix_resolve {:.1}ms, total {:.1}ms",
         t_project_map.as_secs_f64() * 1000.0,
         (t_suffix - t_project_map).as_secs_f64() * 1000.0,
@@ -119,7 +163,7 @@ pub(crate) fn resolve_path_imports_ref(files: &[&FileNode], scan_root: Option<&P
         t_total.as_secs_f64() * 1000.0,
     );
 
-    edges
+    output
 }
 
 /// Resolve a single import specifier for a file and classify the result.
@@ -150,24 +194,73 @@ fn resolve_single_specifier(
     }
 }
 
-/// Resolve non-JS/TS imports in parallel using suffix-index and relative-path strategies.
-fn resolve_tier2_imports(
+/// Resolve imports in parallel: deterministic tsconfig + workspace resolution for
+/// TypeScript/JavaScript, and suffix-index resolution for all other languages.
+#[allow(clippy::too_many_arguments)]
+fn resolve_all_imports(
     files: &[&FileNode],
     known_files: &HashSet<&str>,
     project_map: &HashMap<String, String>,
     suffix_index: &SuffixIndex<'_>,
     exts: &[&str],
     path_aliases: &HashMap<String, Vec<PathAlias>>,
-) -> Vec<ImportEdge> {
+    ts_js_resolver: Option<&TsJsResolver>,
+    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+) -> ImportResolveOutput {
     let stats = ResolutionStats::new();
     let idx = ResolutionIndex { known_files, project_map, suffix_index };
-    let edges: Vec<ImportEdge> = files
+    let per_file: Vec<(Vec<ImportEdge>, Vec<UnresolvedImport>, HashMap<String, usize>)> = files
         .par_iter()
         .filter(|f| !f.is_dir)
-        .flat_map_iter(|file| {
+        .map(|file| {
+            let file_dir = Path::new(&file.path).parent().unwrap_or(Path::new(""));
+
+            if is_ts_js_lang(&file.lang) {
+                let Some(resolver) = ts_js_resolver else {
+                    return (Vec::new(), Vec::new(), HashMap::new());
+                };
+                let mut file_edges = Vec::new();
+                let mut file_unresolved = Vec::new();
+                let mut file_missing_bare: HashMap<String, usize> = HashMap::new();
+
+                if let Some(sites) = import_sites.and_then(|m| m.get(&file.path)) {
+                    for (specifier, line) in sites {
+                        handle_ts_js_specifier(
+                            resolver,
+                            specifier,
+                            *line,
+                            file,
+                            file_dir,
+                            known_files,
+                            &stats,
+                            &mut file_edges,
+                            &mut file_unresolved,
+                            &mut file_missing_bare,
+                        );
+                    }
+                } else if let Some(imports) = file.sa.as_ref().and_then(|sa| sa.imp.as_ref()) {
+                    for specifier in imports {
+                        handle_ts_js_specifier(
+                            resolver,
+                            specifier,
+                            0,
+                            file,
+                            file_dir,
+                            known_files,
+                            &stats,
+                            &mut file_edges,
+                            &mut file_unresolved,
+                            &mut file_missing_bare,
+                        );
+                    }
+                }
+
+                return (file_edges, file_unresolved, file_missing_bare);
+            }
+
             let imports = match file.sa.as_ref().and_then(|sa| sa.imp.as_ref()) {
                 Some(imp) => imp,
-                None => return Vec::new(),
+                None => return (Vec::new(), Vec::new(), HashMap::new()),
             };
             // Per-file env: directory_is_package comes from the file's language profile (TOML)
             let profile = crate::analysis::lang_registry::profile(&file.lang);
@@ -175,7 +268,6 @@ fn resolve_tier2_imports(
                 suffix_index, known_files, exts,
                 directory_is_package: profile.semantics.project.directory_is_package,
             };
-            let file_dir = Path::new(&file.path).parent().unwrap_or(Path::new(""));
             let src_project = project_map.get(&file.path).map(|s| s.as_str()).unwrap_or("");
 
             // Get path aliases for this file's project
@@ -184,7 +276,8 @@ fn resolve_tier2_imports(
             // Also try root-level aliases (from manifest name discovery)
             let root_aliases = path_aliases.get("").map(|v| v.as_slice()).unwrap_or(&[]);
 
-            imports.iter()
+            let file_edges: Vec<ImportEdge> = imports
+                .iter()
                 .filter_map(|specifier| {
                     // Try alias-substituted specifier first, fall back to original.
                     // Aliases are hints, not absolute — if the substituted path
@@ -205,20 +298,99 @@ fn resolve_tier2_imports(
                     let src = SourceContext { specifier, file, file_dir, src_project };
                     resolve_single_specifier(&src, &idx, &env, &stats)
                 })
-                .collect()
+                .collect();
+            (file_edges, Vec::new(), HashMap::new())
         })
         .collect();
+
+    let mut edges = Vec::new();
+    let mut unresolved_internal = Vec::new();
+    let mut missing_bare_counts: HashMap<String, usize> = HashMap::new();
+    for (file_edges, file_unresolved, file_missing_bare) in per_file {
+        edges.extend(file_edges);
+        unresolved_internal.extend(file_unresolved);
+        for (mp, cnt) in file_missing_bare {
+            *missing_bare_counts.entry(mp).or_insert(0) += cnt;
+        }
+    }
+    unresolved_internal.sort();
+    unresolved_internal.dedup();
+
+    let missing_tsconfig_extends = ts_js_resolver
+        .map(|r| r.build_missing_tsconfig_extends(&missing_bare_counts))
+        .unwrap_or_default();
 
     let unresolved = stats.unresolved_count.load(std::sync::atomic::Ordering::Relaxed);
     let resolved = stats.resolved_count.load(std::sync::atomic::Ordering::Relaxed);
     let total_specs = resolved + unresolved;
     if total_specs > 0 {
-        eprintln!(
+        crate::debug_log!(
             "[resolve] {} resolved, {} unresolved (of {} total specs)",
             resolved, unresolved, total_specs
         );
     }
-    edges
+    ImportResolveOutput {
+        edges,
+        unresolved_internal,
+        missing_tsconfig_extends,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ts_js_specifier(
+    resolver: &TsJsResolver,
+    specifier: &str,
+    line: u32,
+    file: &FileNode,
+    file_dir: &Path,
+    known_files: &HashSet<&str>,
+    stats: &ResolutionStats,
+    file_edges: &mut Vec<ImportEdge>,
+    file_unresolved: &mut Vec<UnresolvedImport>,
+    file_missing_bare: &mut HashMap<String, usize>,
+) {
+    match resolver.resolve(specifier, file, file_dir, known_files) {
+        TsJsResolution::Resolved(target) => {
+            stats
+                .resolved_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            file_edges.push(ImportEdge {
+                from_file: file.path.clone(),
+                to_file: target,
+            });
+        }
+        TsJsResolution::SelfImport => {}
+        TsJsResolution::External => {
+            if !specifier.is_empty()
+                && !specifier.starts_with('<')
+                && !is_relative_specifier(specifier)
+            {
+                for missing_path in resolver.missing_extends_paths_for_file(&file.path) {
+                    *file_missing_bare.entry(missing_path.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        TsJsResolution::UnresolvedInternal(kind) => {
+            stats
+                .unresolved_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            file_unresolved.push(UnresolvedImport {
+                file: file.path.clone(),
+                line,
+                specifier: specifier.to_string(),
+                kind,
+            });
+            if matches!(
+                kind,
+                crate::analysis::scanner::common::UnresolvedImportKind::Alias
+                    | crate::analysis::scanner::common::UnresolvedImportKind::Workspace
+            ) {
+                for missing_path in resolver.missing_extends_paths_for_file(&file.path) {
+                    *file_missing_bare.entry(missing_path.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Backfill all visited directories with the found project root.
@@ -300,7 +472,7 @@ fn build_project_map(files: &[&FileNode], scan_root: &Path) -> HashMap<String, S
         };
         project_map.insert(file.path.clone(), project_root);
     }
-    eprintln!(
+    crate::debug_log!(
         "[build_project_map] {} files, {} unique dirs, {} cache misses, {:.1}ms",
         files.len(), dir_cache.len(), cache_misses, t0.elapsed().as_secs_f64() * 1000.0
     );

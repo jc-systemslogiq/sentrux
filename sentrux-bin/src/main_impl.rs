@@ -33,9 +33,20 @@ fn version_string() -> &'static str {
     VERSION.get_or_init(|| {
         let edition = edition_name();
         let base = if edition.is_empty() {
-            env!("CARGO_PKG_VERSION").to_string()
+            format!(
+                "{} (commit {}, schema {})",
+                env!("CARGO_PKG_VERSION"),
+                sentrux_core::GIT_COMMIT,
+                sentrux_core::REPORT_SCHEMA_VERSION,
+            )
         } else {
-            format!("{} ({})", env!("CARGO_PKG_VERSION"), edition)
+            format!(
+                "{} ({}, commit {}, schema {})",
+                env!("CARGO_PKG_VERSION"),
+                edition,
+                sentrux_core::GIT_COMMIT,
+                sentrux_core::REPORT_SCHEMA_VERSION,
+            )
         };
         if let Some(latest) = sentrux_core::app::update_check::available_update() {
             format!("{}\n  Update available: v{} → brew upgrade sentrux", base, latest)
@@ -63,6 +74,14 @@ struct Cli {
     /// Start MCP server (hidden alias for `sentrux mcp`)
     #[arg(long = "mcp", hide = true)]
     mcp_flag: bool,
+
+    /// In a git repository, scan only git-tracked files (skip untracked files)
+    #[arg(long, global = true)]
+    tracked_only: bool,
+
+    /// List relative, alias, and workspace imports that resolved to nothing (with file and line)
+    #[arg(long, global = true)]
+    unresolved_internal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -246,6 +265,9 @@ enum PluginAction {
         /// Path to the plugin directory
         dir: String,
     },
+
+    /// Write embedded plugin configs (plugin.toml and queries/tags.scm) without network access
+    Sync,
 }
 
 // ---------------------------------------------------------------------------
@@ -256,18 +278,21 @@ pub fn run() -> eframe::Result<()> {
     // Initialize license + Pro plugin (reads ~/.sentrux/license.key, loads pro.dylib if valid)
     sentrux_core::license::init();
 
-    // Step 1: Download missing grammar binaries (may overwrite configs with old versions)
-    ensure_grammars_installed();
-
-    // Step 2: Sync embedded plugin configs LAST — always wins over downloaded configs.
-    // This ensures configs match the binary version even if the grammar tarball
-    // included old plugin.toml/tags.scm files.
-    sentrux_core::analysis::plugin::sync_embedded_plugins();
-
-    // Non-blocking update check (once per day, background thread)
-    app::update_check::check_for_updates_async(env!("CARGO_PKG_VERSION"));
-
+    // Parse CLI before touching local plugin configs so --version / --help stay pure.
     let cli = Cli::parse();
+
+    // Sync embedded plugin configs locally without any network access.
+    // Grammar binaries are never downloaded automatically at startup or during a scan.
+    // Skip implicit sync for `plugin remove` and explicit `plugin sync`.
+    let skip_implicit_sync = matches!(
+        cli.command,
+        Some(Command::Plugin {
+            action: PluginAction::Remove { .. } | PluginAction::Sync
+        })
+    );
+    if !skip_implicit_sync {
+        sentrux_core::analysis::plugin::sync_embedded_plugins();
+    }
 
     // Hidden --mcp flag for backward compat with MCP client configs
     if cli.mcp_flag {
@@ -275,24 +300,38 @@ pub fn run() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let scan_options = analysis::scanner::ScanOptions {
+        tracked_only: cli.tracked_only,
+    };
+    let show_unresolved = cli.unresolved_internal;
+
     match cli.command {
         Some(Command::Check { path }) => {
-            std::process::exit(run_check(&path));
+            std::process::exit(run_check(&path, &scan_options, show_unresolved));
         }
         Some(Command::Gate { save, path }) => {
-            std::process::exit(run_gate(&path, save));
+            std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
         }
         Some(Command::Debt { path, limit, format }) => {
-            std::process::exit(run_debt(&path, limit, format));
+            std::process::exit(run_debt(&path, limit, format, &scan_options, show_unresolved));
         }
         Some(Command::Diagnostics { path, limit, format }) => {
-            std::process::exit(run_diagnostics(&path, limit, format));
+            std::process::exit(run_diagnostics(&path, limit, format, &scan_options, show_unresolved));
         }
         Some(Command::FileDetail { path, file, format }) => {
-            std::process::exit(run_file_detail(&path, &file, format));
+            std::process::exit(run_file_detail(&path, &file, format, &scan_options, show_unresolved));
         }
         Some(Command::WhatIf { path, remove_edge, remove_file, move_file, break_cycle, format }) => {
-            std::process::exit(run_what_if(&path, remove_edge, remove_file, move_file, break_cycle, format));
+            std::process::exit(run_what_if(
+                &path,
+                remove_edge,
+                remove_file,
+                move_file,
+                break_cycle,
+                format,
+                &scan_options,
+                show_unresolved,
+            ));
         }
         Some(Command::Mcp) => {
             app::mcp_server::run_mcp_server(None);
@@ -315,9 +354,15 @@ pub fn run() -> eframe::Result<()> {
             Ok(())
         }
         Some(Command::Scan { path }) => {
+            if show_unresolved {
+                std::process::exit(run_unresolved_internal(path.as_deref().unwrap_or("."), &scan_options));
+            }
             run_gui(path)
         }
         None => {
+            if show_unresolved {
+                std::process::exit(run_unresolved_internal(cli.path.as_deref().unwrap_or("."), &scan_options));
+            }
             run_gui(cli.path)
         }
     }
@@ -332,8 +377,7 @@ pub fn run() -> eframe::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn analytics_opt_out_path() -> Option<std::path::PathBuf> {
-    sentrux_core::analysis::plugin::plugins_dir()
-        .map(|d| d.parent().unwrap().join("telemetry_opt_out"))
+    dirs::home_dir().map(|h| h.join(".sentrux").join("telemetry_opt_out"))
 }
 
 fn run_login() {
@@ -510,8 +554,144 @@ fn run_analytics(action: Option<AnalyticsAction>) {
 // Check
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoveragePolicy {
+    /// `check` and `gate`: fail closed on parse errors, missing tsconfig extends, and 100k file cap.
+    StrictGate,
+    /// JSON reports: fail closed on parse/grammar/empty-source errors; warn on stderr for gate-only issues.
+    StrictJson,
+    /// Advisory text commands and `--unresolved-internal`: warn on stderr and still produce output.
+    WarnOnly,
+}
+
+/// Scan a directory for CLI commands and apply the command's coverage validation policy.
+fn scan_for_cli(
+    path: &str,
+    options: &analysis::scanner::ScanOptions,
+    policy: CoveragePolicy,
+) -> Result<analysis::scanner::ScanResult, i32> {
+    let root = std::path::Path::new(path);
+    if !root.is_dir() {
+        eprintln!("Error: not a directory: {path}");
+        return Err(1);
+    }
+
+    sentrux_core::debug_log!("Scanning {path}...");
+    let result = match analysis::scanner::scan_directory_with_options(
+        path,
+        None,
+        None,
+        &cli_scan_limits(),
+        options,
+        None,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Scan failed: {e}");
+            return Err(1);
+        }
+    };
+
+    match policy {
+        CoveragePolicy::StrictGate => {
+            if let Err(err) = result.coverage.validate_gate(path) {
+                eprintln!("{err}");
+                return Err(1);
+            }
+        }
+        CoveragePolicy::StrictJson => {
+            if let Err(err) = result.coverage.validate_parse(path) {
+                eprintln!("{err}");
+                return Err(1);
+            }
+            for err in result.coverage.gate_errors() {
+                eprintln!("{err}");
+            }
+        }
+        CoveragePolicy::WarnOnly => {
+            for warning in result.coverage.warnings(path) {
+                eprintln!("{warning}");
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Inject `schema_version`, `coverage`, and optionally `unresolved_internal` into a JSON report.
+fn render_versioned_json(
+    mut value: serde_json::Value,
+    coverage: &analysis::scanner::ScanCoverage,
+    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
+) -> Result<String, serde_json::Error> {
+    if let serde_json::Value::Object(ref mut map) = value {
+        map.insert(
+            "schema_version".to_string(),
+            serde_json::json!(sentrux_core::REPORT_SCHEMA_VERSION),
+        );
+        map.insert("coverage".to_string(), serde_json::to_value(coverage)?);
+        if let Some(items) = unresolved {
+            map.insert(
+                "unresolved_internal".to_string(),
+                serde_json::to_value(items)?,
+            );
+        }
+    }
+    serde_json::to_string_pretty(&value)
+}
+
+/// Render a versioned JSON report and compute the CLI exit code.
+/// Gate-level coverage errors (`missing_tsconfig_extends`, `file_cap_reached`) still
+/// produce the full JSON output so callers can inspect `coverage`, while exiting non-zero.
+fn format_versioned_json_with_exit(
+    value: serde_json::Value,
+    coverage: &analysis::scanner::ScanCoverage,
+    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
+    base_exit_code: i32,
+) -> (Result<String, serde_json::Error>, i32) {
+    let rendered = render_versioned_json(value, coverage, unresolved);
+    let gate_failed = !coverage.gate_errors().is_empty();
+    let code = match &rendered {
+        Ok(_) if gate_failed => 1,
+        Ok(_) => base_exit_code,
+        Err(_) => 1,
+    };
+    (rendered, code)
+}
+
+fn print_unresolved_internal(items: &[analysis::scanner::UnresolvedImport]) {
+    println!("\nUnresolved internal imports ({})", items.len());
+    if items.is_empty() {
+        println!("  none");
+        return;
+    }
+    for item in items {
+        println!(
+            "  {}:{}  {} ({})",
+            item.file,
+            item.line,
+            item.specifier,
+            item.kind.as_str()
+        );
+    }
+}
+
+fn run_unresolved_internal(path: &str, options: &analysis::scanner::ScanOptions) -> i32 {
+    let result = match scan_for_cli(path, options, CoveragePolicy::WarnOnly) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    println!("{}", result.coverage.summary_line());
+    print_unresolved_internal(&result.unresolved_internal);
+    0
+}
+
 /// Run architectural rules check from CLI. Returns exit code.
-fn run_check(path: &str) -> i32 {
+fn run_check(
+    path: &str,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
     let root = std::path::Path::new(path);
     if !root.is_dir() {
         eprintln!("Error: not a directory: {path}");
@@ -527,24 +707,20 @@ fn run_check(path: &str) -> i32 {
         }
     };
 
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let health = metrics::compute_health(&result.snapshot);
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let check = metrics::rules::check_rules(&config, &health, &arch_report, &result.snapshot.import_graph);
 
-    print_check_results(&check, &health, &arch_report)
+    let code = print_check_results(&check, &health, &arch_report, &result.coverage);
+    if show_unresolved {
+        print_unresolved_internal(&result.unresolved_internal);
+    }
+    code
 }
 
 /// Print check results and return exit code (0 = pass, 1 = violations).
@@ -552,8 +728,10 @@ fn print_check_results(
     check: &metrics::rules::RuleCheckResult,
     health: &metrics::HealthReport,
     _arch_report: &metrics::arch::ArchReport,
+    coverage: &analysis::scanner::ScanCoverage,
 ) -> i32 {
-    println!("sentrux check — {} rules checked\n", check.rules_checked);
+    println!("sentrux check — {} rules checked", check.rules_checked);
+    println!("{}\n", coverage.summary_line());
     println!("Quality: {}\n",
         (health.quality_signal * 10000.0).round() as u32);
 
@@ -581,25 +759,21 @@ fn print_check_results(
 // ---------------------------------------------------------------------------
 
 /// Print advisory refactoring targets from the same scan data used by check/gate.
-/// This command is intentionally non-failing: use `check` or `gate` for CI policy.
-fn run_debt(path: &str, limit: usize, format: OutputFormat) -> i32 {
-    let root = std::path::Path::new(path);
-    if !root.is_dir() {
-        eprintln!("Error: not a directory: {path}");
-        return 1;
-    }
-
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+/// Text output warns on coverage problems and still prints; JSON fails closed.
+fn run_debt(
+    path: &str,
+    limit: usize,
+    format: OutputFormat,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let health = metrics::compute_health(&result.snapshot);
@@ -607,14 +781,34 @@ fn run_debt(path: &str, limit: usize, format: OutputFormat) -> i32 {
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
     match format {
-        OutputFormat::Text => print_debt_report(&health, &arch_report, limit.max(1)),
-        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_debt_report(&health, &arch_report, &result.coverage, limit.max(1));
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
@@ -622,9 +816,11 @@ fn run_debt(path: &str, limit: usize, format: OutputFormat) -> i32 {
 fn print_debt_report(
     health: &metrics::HealthReport,
     arch_report: &metrics::arch::ArchReport,
+    coverage: &analysis::scanner::ScanCoverage,
     limit: usize,
 ) {
-    println!("sentrux debt — advisory refactoring targets\n");
+    println!("sentrux debt — advisory refactoring targets");
+    println!("{}\n", coverage.summary_line());
     println!("Quality:      {}",
         (health.quality_signal * 10000.0).round() as u32);
     println!("Coupling:     {:.2}", health.coupling_score);
@@ -654,24 +850,20 @@ fn print_debt_report(
     );
 }
 
-fn run_diagnostics(path: &str, limit: usize, format: OutputFormat) -> i32 {
-    let root = std::path::Path::new(path);
-    if !root.is_dir() {
-        eprintln!("Error: not a directory: {path}");
-        return 1;
-    }
-
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+fn run_diagnostics(
+    path: &str,
+    limit: usize,
+    format: OutputFormat,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let health = metrics::compute_health(&result.snapshot);
@@ -679,20 +871,44 @@ fn run_diagnostics(path: &str, limit: usize, format: OutputFormat) -> i32 {
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
     match format {
-        OutputFormat::Text => print_diagnostics_report(&report),
-        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_diagnostics_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
 
-fn print_diagnostics_report(report: &metrics::advisor::AdviceReport) {
-    println!("sentrux diagnostics - root-cause refactoring queue\n");
+fn print_diagnostics_report(
+    report: &metrics::advisor::AdviceReport,
+    coverage: &analysis::scanner::ScanCoverage,
+) {
+    println!("sentrux diagnostics - root-cause refactoring queue");
+    println!("{}\n", coverage.summary_line());
     println!("Quality: {}", report.summary.quality_signal);
     println!("Cycles:  {}", report.summary.cycle_count);
     println!("Targets:");
@@ -710,24 +926,20 @@ fn print_diagnostics_report(report: &metrics::advisor::AdviceReport) {
     }
 }
 
-fn run_file_detail(path: &str, file: &str, format: OutputFormat) -> i32 {
-    let root = std::path::Path::new(path);
-    if !root.is_dir() {
-        eprintln!("Error: not a directory: {path}");
-        return 1;
-    }
-
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+fn run_file_detail(
+    path: &str,
+    file: &str,
+    format: OutputFormat,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let report = metrics::advisor::build_file_detail_report(
@@ -738,20 +950,45 @@ fn run_file_detail(path: &str, file: &str, format: OutputFormat) -> i32 {
     );
 
     match format {
-        OutputFormat::Text => print_file_detail_report(&report),
-        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_file_detail_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let base_code = if report.found { 0 } else { 1 };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, base_code);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     if report.found { 0 } else { 1 }
 }
 
-fn print_file_detail_report(report: &metrics::advisor::FileDetailReport) {
-    println!("sentrux file-detail\n");
+fn print_file_detail_report(
+    report: &metrics::advisor::FileDetailReport,
+    coverage: &analysis::scanner::ScanCoverage,
+) {
+    println!("sentrux file-detail");
+    println!("{}\n", coverage.summary_line());
     println!("Path:  {}", report.path);
     println!("Found: {}", report.found);
     if let Some(language) = &report.language {
@@ -831,6 +1068,8 @@ fn run_what_if(
     move_file: Option<String>,
     break_cycle: Option<String>,
     format: OutputFormat,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let action = match parse_what_if_action(remove_edge, remove_file, move_file, break_cycle) {
         Ok(action) => action,
@@ -839,23 +1078,13 @@ fn run_what_if(
             return 2;
         }
     };
-    let root = std::path::Path::new(path);
-    if !root.is_dir() {
-        eprintln!("Error: not a directory: {path}");
-        return 1;
-    }
-
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
     let report = metrics::whatif::simulate(
         &result.snapshot.import_graph,
@@ -864,20 +1093,44 @@ fn run_what_if(
     );
 
     match format {
-        OutputFormat::Text => print_what_if_report(&report),
-        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_what_if_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
 
-fn print_what_if_report(report: &metrics::whatif::WhatIfResult) {
-    println!("sentrux what-if\n");
+fn print_what_if_report(
+    report: &metrics::whatif::WhatIfResult,
+    coverage: &analysis::scanner::ScanCoverage,
+) {
+    println!("sentrux what-if");
+    println!("{}\n", coverage.summary_line());
     println!("Action: {}", report.action_description);
     println!("Score:  {} -> {}", report.score_before, report.score_after);
     println!("Depth:  {} -> {}", report.max_level_before, report.max_level_after);
@@ -948,42 +1201,39 @@ fn print_more_count(total: usize, limit: usize) {
 // ---------------------------------------------------------------------------
 
 /// Run structural regression gate from CLI. Returns exit code.
-fn run_gate(path: &str, save_mode: bool) -> i32 {
+fn run_gate(
+    path: &str,
+    save_mode: bool,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
     let root = std::path::Path::new(path);
-    if !root.is_dir() {
-        eprintln!("Error: not a directory: {path}");
-        return 1;
-    }
-
     let baseline_path = root.join(".sentrux").join("baseline.json");
 
-    eprintln!("Scanning {path}...");
-    let result = match analysis::scanner::scan_directory(
-        path, None, None,
-        &cli_scan_limits(),
-        None,
-    ) {
+    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Scan failed: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let health = metrics::compute_health(&result.snapshot);
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
 
-    if save_mode {
-        gate_save(&baseline_path, &health, &arch_report)
+    let code = if save_mode {
+        gate_save(&baseline_path, &health, &arch_report, &result.coverage)
     } else {
-        gate_compare(&baseline_path, &health, &arch_report)
+        gate_compare(&baseline_path, &health, &arch_report, &result.coverage)
+    };
+    if show_unresolved {
+        print_unresolved_internal(&result.unresolved_internal);
     }
+    code
 }
 
 fn gate_save(
     baseline_path: &std::path::Path,
     health: &metrics::HealthReport,
     _arch_report: &metrics::arch::ArchReport,
+    coverage: &analysis::scanner::ScanCoverage,
 ) -> i32 {
     if let Some(parent) = baseline_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -995,6 +1245,7 @@ fn gate_save(
     match baseline.save(baseline_path) {
         Ok(()) => {
             println!("Baseline saved to {}", baseline_path.display());
+            println!("{}", coverage.summary_line());
             println!("Quality: {}",
                 (health.quality_signal * 10000.0).round() as u32);
             println!("\nRun `sentrux gate` after making changes to compare.");
@@ -1011,6 +1262,7 @@ fn gate_compare(
     baseline_path: &std::path::Path,
     health: &metrics::HealthReport,
     arch_report: &metrics::arch::ArchReport,
+    coverage: &analysis::scanner::ScanCoverage,
 ) -> i32 {
     let baseline = match metrics::arch::ArchBaseline::load(baseline_path) {
         Ok(b) => b,
@@ -1023,7 +1275,8 @@ fn gate_compare(
 
     let diff = baseline.diff(health);
 
-    println!("sentrux gate — structural regression check\n");
+    println!("sentrux gate — structural regression check");
+    println!("{}\n", coverage.summary_line());
     println!("Quality:      {} -> {}",
         (diff.signal_before * 10000.0).round() as u32,
         (diff.signal_after * 10000.0).round() as u32);
@@ -1059,6 +1312,17 @@ fn run_plugin(action: PluginAction) {
         PluginAction::AddStandard => plugin_add_standard(),
         PluginAction::Add { name } => plugin_add(&name),
         PluginAction::Remove { name } => plugin_remove(&name),
+        PluginAction::Sync => plugin_sync(),
+    }
+}
+
+fn plugin_sync() {
+    match sentrux_core::analysis::plugin::try_sync_embedded_plugins() {
+        Ok(dir) => println!("Synced embedded plugin configs to {}", dir.display()),
+        Err(e) => {
+            eprintln!("Error: failed to sync embedded plugin configs: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1160,7 +1424,7 @@ fn plugin_validate(dir: &str) {
 
 fn plugin_add_standard() {
     sentrux_core::analysis::plugin::sync_embedded_plugins();
-    ensure_grammars_installed();
+    download_standard_grammars();
     println!("Done. All plugins synced from embedded data.");
 }
 
@@ -1168,14 +1432,18 @@ fn plugin_add(name: &str) {
     let dir = sentrux_core::analysis::plugin::plugins_dir()
         .unwrap_or_else(|| { eprintln!("Cannot determine home directory"); std::process::exit(1); });
     let plugin_dir = dir.join(name);
-    if plugin_dir.exists() {
-        eprintln!("Plugin '{}' already installed at {}", name, plugin_dir.display());
+    let platform = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    let platform_key = platform.rsplit_once('.').map_or(platform, |(k, _)| k);
+    let grammar_path = plugin_dir.join("grammars").join(platform);
+    if grammar_path.is_file() {
+        eprintln!(
+            "Plugin '{}' grammar is already installed at {}",
+            name,
+            grammar_path.display()
+        );
         eprintln!("Remove it first: sentrux plugin remove {}", name);
         std::process::exit(1);
     }
-
-    let platform = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
-    let platform_key = platform.rsplit_once('.').map_or(platform, |(k, _)| k);
 
     let version = match sentrux_core::analysis::plugin::embedded::EMBEDDED_PLUGINS
         .iter()
@@ -1198,7 +1466,7 @@ fn plugin_add(name: &str) {
 
     std::fs::create_dir_all(&dir).unwrap();
     let tarball = dir.join(format!("{name}.tar.gz"));
-    download_and_extract_plugin(&dir, name, &tarball, &url, &plugin_dir);
+    download_and_extract_plugin(&dir, name, &tarball, &url, &plugin_dir, &grammar_path);
 }
 
 fn download_and_extract_plugin(
@@ -1207,6 +1475,7 @@ fn download_and_extract_plugin(
     tarball: &std::path::Path,
     url: &str,
     plugin_dir: &std::path::Path,
+    grammar_path: &std::path::Path,
 ) {
     let output = std::process::Command::new("curl")
         .args(["-fsSL", url, "-o"])
@@ -1222,6 +1491,15 @@ fn download_and_extract_plugin(
             let _ = std::fs::remove_file(tarball);
             match extract {
                 Ok(s) if s.success() => {
+                    // Keep embedded plugin.toml and queries/tags.scm current alongside the installed grammar.
+                    sentrux_core::analysis::plugin::sync_embedded_plugins();
+                    if !grammar_path.is_file() {
+                        eprintln!(
+                            "Archive extracted, but expected grammar binary was not found at {}",
+                            grammar_path.display()
+                        );
+                        std::process::exit(1);
+                    }
                     println!("Installed {} to {}", name, plugin_dir.display());
                 }
                 _ => {
@@ -1410,16 +1688,9 @@ fn cli_scan_limits() -> analysis::scanner::common::ScanLimits {
     }
 }
 
-/// Ensure grammar binaries are installed for all embedded plugins.
-/// Downloads ONE tarball with ALL grammars — not 49 individual downloads.
-///
-/// Architecture:
-///   Each binary release on GitHub includes asset:
-///     grammars-darwin-arm64.tar.gz (all grammars in one archive)
-///   This function downloads that ONE file and extracts all grammars at once.
-///
-/// Handles: first launch, upgrade, accidental deletion.
-fn ensure_grammars_installed() {
+/// Download missing grammar binaries on explicit `sentrux plugin add-standard`.
+/// Never invoked automatically at startup or during a scan.
+fn download_standard_grammars() {
     // CI sets this to prevent overwriting already-installed grammars
     // with a 404 from a version tag that doesn't have grammar assets yet
     if std::env::var("SENTRUX_SKIP_GRAMMAR_DOWNLOAD").is_ok() {
@@ -1642,5 +1913,49 @@ mod tests {
             None,
         ).unwrap_err();
         assert!(error.contains("exactly one"));
+    }
+
+    #[test]
+    fn json_reports_exit_nonzero_and_still_render_full_json_on_missing_extends_and_file_cap() {
+        let mut cov_cap = analysis::scanner::ScanCoverage {
+            files_found: 100_000,
+            files_parsed: 100_000,
+            source_files_found: 100_000,
+            file_cap_reached: true,
+            ..Default::default()
+        };
+        let (rendered, code) = format_versioned_json_with_exit(
+            serde_json::json!({"summary": {"ok": true}}),
+            &cov_cap,
+            None,
+            0,
+        );
+        assert_eq!(code, 1, "file_cap_reached must exit non-zero for JSON reports");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered.expect("full JSON must still render")).unwrap();
+        assert_eq!(parsed["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
+        assert_eq!(parsed["coverage"]["file_cap_reached"], true);
+        assert_eq!(parsed["summary"]["ok"], true);
+
+        cov_cap.file_cap_reached = false;
+        cov_cap.missing_tsconfig_extends.push(analysis::scanner::MissingTsConfigExtends {
+            missing_path: "app/.gen/tsconfig.json".into(),
+            needed_by: vec!["app/tsconfig.json".into()],
+            unresolved_bare_imports: 4,
+        });
+        let (rendered2, code2) = format_versioned_json_with_exit(
+            serde_json::json!({"summary": {"ok": true}}),
+            &cov_cap,
+            None,
+            0,
+        );
+        assert_eq!(code2, 1, "missing_tsconfig_extends must exit non-zero for JSON reports");
+        let parsed2: serde_json::Value =
+            serde_json::from_str(&rendered2.expect("full JSON must still render")).unwrap();
+        assert_eq!(
+            parsed2["coverage"]["missing_tsconfig_extends"][0]["missing_path"],
+            "app/.gen/tsconfig.json"
+        );
+        assert_eq!(parsed2["summary"]["ok"], true);
     }
 }

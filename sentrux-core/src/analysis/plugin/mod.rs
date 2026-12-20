@@ -17,15 +17,13 @@ pub use loader::{LoadedPlugin, PluginLoadError, load_all_plugins, plugins_dir};
 pub use manifest::PluginManifest;
 pub use profile::{LanguageProfile, LanguageSemantics, LanguageThresholds, ComplexityNodes, ProjectConfig, ResolverConfig, DEFAULT_PROFILE};
 
-/// Silently sync embedded plugin configs to ~/.sentrux/plugins/ at startup.
-/// Overwrites plugin.toml and tags.scm if the binary version is newer.
-/// Preserves grammar .dylib files (expensive, platform-specific).
-/// Users never need to think about plugin versions.
-pub fn sync_embedded_plugins() {
-    let dir = match plugins_dir() {
-        Some(d) => d,
-        None => return,
-    };
+/// Sync embedded plugin configs to ~/.sentrux/plugins/ (or `SENTRUX_PLUGINS_DIR`),
+/// returning an error if any directory creation or file write fails.
+/// Preserves grammar binary files (.so/.dylib/.dll).
+pub fn try_sync_embedded_plugins() -> Result<std::path::PathBuf, String> {
+    let dir = plugins_dir().ok_or_else(|| "Cannot determine plugins directory".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create plugins directory {}: {e}", dir.display()))?;
 
     for &(name, toml_content, scm_content) in embedded::EMBEDDED_PLUGINS {
         let plugin_dir = dir.join(name);
@@ -33,37 +31,48 @@ pub fn sync_embedded_plugins() {
         let scm_dir = plugin_dir.join("queries");
         let scm_path = scm_dir.join("tags.scm");
 
-        // Check if config needs update: compare CONTENT, not just version.
-        // This handles: grammar tarballs overwriting with old configs,
-        // user corruption, any mismatch between embedded and installed.
-        let needs_update = if toml_path.exists() {
-            let installed = std::fs::read_to_string(&toml_path).unwrap_or_default();
-            installed.trim() != toml_content.trim()
-        } else {
-            true
+        // Compare content (not just version) so stale/corrupt configs are refreshed.
+        let needs_update = match std::fs::read_to_string(&toml_path) {
+            Ok(installed) => installed.trim() != toml_content.trim(),
+            Err(_) => true,
         };
-        let scm_needs_update = if scm_path.exists() && !scm_content.is_empty() {
-            let installed_scm = std::fs::read_to_string(&scm_path).unwrap_or_default();
-            installed_scm.trim() != scm_content.trim()
+        let scm_needs_update = if scm_content.is_empty() {
+            false
         } else {
-            !scm_content.is_empty()
+            match std::fs::read_to_string(&scm_path) {
+                Ok(installed_scm) => installed_scm.trim() != scm_content.trim(),
+                Err(_) => true,
+            }
         };
 
         if !needs_update && !scm_needs_update {
             continue;
         }
 
-        // Create directories
-        let _ = std::fs::create_dir_all(&plugin_dir);
-        let _ = std::fs::create_dir_all(&scm_dir);
-        let _ = std::fs::create_dir_all(plugin_dir.join("grammars"));
+        let grammars_dir = plugin_dir.join("grammars");
+        std::fs::create_dir_all(&plugin_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", plugin_dir.display()))?;
+        std::fs::create_dir_all(&scm_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", scm_dir.display()))?;
+        std::fs::create_dir_all(&grammars_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", grammars_dir.display()))?;
 
-        // Write plugin.toml and tags.scm — preserve grammar .dylib
         if needs_update {
-            let _ = std::fs::write(&toml_path, toml_content);
+            std::fs::write(&toml_path, toml_content)
+                .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
         }
-        if scm_needs_update && !scm_content.is_empty() {
-            let _ = std::fs::write(&scm_path, scm_content);
+        if scm_needs_update {
+            std::fs::write(&scm_path, scm_content)
+                .map_err(|e| format!("Failed to write {}: {e}", scm_path.display()))?;
         }
+    }
+
+    Ok(dir)
+}
+
+/// Best-effort sync of embedded plugin configs at startup (logs errors only under `SENTRUX_DEBUG=1`).
+pub fn sync_embedded_plugins() {
+    if let Err(e) = try_sync_embedded_plugins() {
+        crate::debug_log!("[plugin] sync failed: {e}");
     }
 }

@@ -1,7 +1,8 @@
 //! Import resolution — resolves import specifiers to file paths.
 //!
-//! Unified suffix-index resolver for ALL languages. No tier split.
-//! JS/TS path aliases (tsconfig.json) handled via plugin-declared config.
+//! TypeScript and JavaScript use deterministic tsconfig + workspace resolution.
+//! Other languages use the suffix-index resolver.
 
 pub mod helpers;
 pub mod suffix;
+pub mod tsconfig;

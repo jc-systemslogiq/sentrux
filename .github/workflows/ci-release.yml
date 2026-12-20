@@ -57,7 +57,9 @@ jobs:
           curl -fsSL "$URL" -o /tmp/grammars.tar.gz
           tar xzf /tmp/grammars.tar.gz -C ~/.sentrux/plugins/
           echo "Grammar bundle downloaded from ${TAG}"
-          SENTRUX_SKIP_GRAMMAR_DOWNLOAD=1 cargo run -- --version || true
+
+      - name: Sync embedded plugin configs
+        run: cargo run -- plugin sync
 
       - name: Test
         run: cargo test

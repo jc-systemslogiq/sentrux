@@ -262,10 +262,13 @@ sentrux check .
 sentrux plugin list              # see installed plugins
 sentrux plugin add <name>        # install from registry
 sentrux plugin add-standard      # install all 52 languages
+sentrux plugin sync              # write embedded plugin configs without network access
 sentrux plugin init my-lang      # scaffold a new language plugin
 ```
 
 Architecture: the binary is a **generic platform** — all language knowledge lives in `plugin.toml` + `tags.scm` query files. Adding a new language requires zero Rust code.
+
+Note: a plugin's `ignored_dirs` setting applies only outside Git repositories (for filesystem walks). Inside a Git repository, Sentrux scans every tracked file and every non-ignored untracked file (or tracked files only with `--tracked-only`); use `.sentrux/exclude` for project-level exclusions.
 
 Missing a language? [Open an issue](https://github.com/sentrux/sentrux/issues) or add a plugin to [`plugins/`](plugins/).
 

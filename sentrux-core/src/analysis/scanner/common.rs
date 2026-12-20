@@ -4,9 +4,465 @@
 //! Both modules import from here instead of from each other.
 
 use crate::core::snapshot::Snapshot;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 pub(crate) const MAX_FILES: usize = 100_000;
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Classification of an unresolved internal import specifier.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedImportKind {
+    Relative,
+    Alias,
+    Workspace,
+}
+
+impl UnresolvedImportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnresolvedImportKind::Relative => "relative",
+            UnresolvedImportKind::Alias => "alias",
+            UnresolvedImportKind::Workspace => "workspace",
+        }
+    }
+}
+
+/// An internal import (relative, alias, or workspace) that resolved to no file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnresolvedImport {
+    pub file: String,
+    pub line: u32,
+    pub specifier: String,
+    pub kind: UnresolvedImportKind,
+}
+
+/// Per-language parsing coverage summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanguageCoverage {
+    pub found: usize,
+    pub parsed: usize,
+    pub skipped: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: usize,
+    pub grammar_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_grammar_path: Option<String>,
+}
+
+/// Details for an analyzable language found in a scan whose grammar is not loaded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingGrammar {
+    pub language: String,
+    pub file_count: usize,
+    pub expected_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
+}
+
+/// A file for which the tree-sitter parser returned no syntax tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedParseFile {
+    pub path: String,
+    pub language: String,
+}
+
+/// A missing local or workspace `tsconfig.json` / `jsconfig.json` `extends` target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingTsConfigExtends {
+    /// Expected repo-relative path to the missing parent config.
+    pub missing_path: String,
+    /// Repo-relative paths of config files that depend on this missing target.
+    pub needed_by: Vec<String>,
+    /// Number of bare imports from files governed by those configs that resolved to nothing.
+    pub unresolved_bare_imports: usize,
+}
+
+/// Coverage metrics collected during a directory scan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanCoverage {
+    /// Total files collected by the scanner (including files skipped for size limits).
+    pub files_found: usize,
+    /// Total analyzable source files successfully parsed into a syntax tree.
+    pub files_parsed: usize,
+    /// Total collected files not parsed (non-source/display-only, too large, or missing grammar).
+    pub files_skipped: usize,
+    /// Total analyzable source files for which the parser returned no syntax tree.
+    pub files_failed: usize,
+    /// Total collected files belonging to known analyzable languages.
+    pub source_files_found: usize,
+    /// Per-language breakdown for known analyzable languages.
+    pub languages: BTreeMap<String, LanguageCoverage>,
+    /// Analyzable languages found in the scan whose grammar is not loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_grammars: Vec<MissingGrammar>,
+    /// Files where the tree-sitter parser returned no syntax tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_files: Vec<FailedParseFile>,
+    /// Files skipped because they exceeded the file size or parse size limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_large_files: Vec<String>,
+    /// True when the scan hit the `MAX_FILES` (100,000) file cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_cap_reached: bool,
+    /// Missing local or workspace `tsconfig.json` / `jsconfig.json` `extends` targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_tsconfig_extends: Vec<MissingTsConfigExtends>,
+}
+
+/// Error returned when a CLI scan cannot be trusted to pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanCoverageError {
+    MissingGrammars {
+        missing: Vec<MissingGrammar>,
+        failed_files: Vec<FailedParseFile>,
+    },
+    ParseFailures {
+        failed_files: Vec<FailedParseFile>,
+    },
+    NoKnownSourceFiles {
+        scan_path: String,
+        non_source_files: usize,
+    },
+    NoFilesParsed {
+        scan_path: String,
+        source_files_found: usize,
+        files_skipped: usize,
+    },
+    MissingTsConfigExtends {
+        missing: Vec<MissingTsConfigExtends>,
+    },
+    FileCapReached {
+        max_files: usize,
+        files_found: usize,
+    },
+}
+
+impl fmt::Display for ScanCoverageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScanCoverageError::MissingGrammars { missing, failed_files } => {
+                writeln!(f, "Error: missing grammar(s) for detected language(s):")?;
+                for m in missing {
+                    let noun = if m.file_count == 1 { "file" } else { "files" };
+                    write!(
+                        f,
+                        "  - {}: {} {} found, expected grammar at {}",
+                        m.language, m.file_count, noun, m.expected_path
+                    )?;
+                    if let Some(err) = &m.load_error {
+                        write!(f, " ({err})")?;
+                    }
+                    writeln!(f)?;
+                }
+                if !failed_files.is_empty() {
+                    writeln!(
+                        f,
+                        "\nAdditionally, the parser returned no syntax tree for {} file(s):",
+                        failed_files.len()
+                    )?;
+                    write_failed_files_sample(f, failed_files)?;
+                }
+                writeln!(f)?;
+                writeln!(f, "How to resolve:")?;
+                let install_cmd = if missing.len() == 1 {
+                    format!("sentrux plugin add {}", missing[0].language)
+                } else {
+                    "sentrux plugin add <language>".to_string()
+                };
+                writeln!(
+                    f,
+                    "  1. Install the grammar (e.g. `{install_cmd}` or `sentrux plugin add-standard`, or place the compiled grammar at the expected path above), or"
+                )?;
+                write!(f, "  2. Exclude those files in `.sentrux/exclude`.")
+            }
+            ScanCoverageError::ParseFailures { failed_files } => {
+                writeln!(
+                    f,
+                    "Error: parser returned no syntax tree for {} file(s):",
+                    failed_files.len()
+                )?;
+                write_failed_files_sample(f, failed_files)
+            }
+            ScanCoverageError::NoKnownSourceFiles { scan_path, non_source_files } => {
+                if *non_source_files == 0 {
+                    write!(
+                        f,
+                        "Error: no source files of a known language were found in {scan_path} (no scannable files present)."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Error: no source files of a known language were found in {scan_path} (found {non_source_files} non-source file(s))."
+                    )
+                }
+            }
+            ScanCoverageError::NoFilesParsed {
+                scan_path,
+                source_files_found,
+                files_skipped,
+            } => {
+                write!(
+                    f,
+                    "Error: no files could be parsed in {scan_path} ({source_files_found} source file(s) found, {files_skipped} skipped)."
+                )
+            }
+            ScanCoverageError::MissingTsConfigExtends { missing } => {
+                writeln!(f, "Error: missing tsconfig extends target(s):")?;
+                for item in missing {
+                    let noun = if item.unresolved_bare_imports == 1 {
+                        "bare import"
+                    } else {
+                        "bare imports"
+                    };
+                    writeln!(
+                        f,
+                        "  - {} (needed by {}; {} {} resolved to nothing)",
+                        item.missing_path,
+                        item.needed_by.join(", "),
+                        item.unresolved_bare_imports,
+                        noun
+                    )?;
+                }
+                write!(
+                    f,
+                    "\nTo resolve: generate it or fix the path in the config(s) above."
+                )
+            }
+            ScanCoverageError::FileCapReached { max_files, files_found } => {
+                write!(
+                    f,
+                    "Error: file cap reached ({max_files} files; {files_found} found) — scan results are incomplete. Exclude generated or vendor directories in `.sentrux/exclude`."
+                )
+            }
+        }
+    }
+}
+
+fn write_failed_files_sample(f: &mut fmt::Formatter<'_>, failed_files: &[FailedParseFile]) -> fmt::Result {
+    const MAX_SHOWN: usize = 20;
+    for item in failed_files.iter().take(MAX_SHOWN) {
+        writeln!(f, "  - {} ({})", item.path, item.language)?;
+    }
+    if failed_files.len() > MAX_SHOWN {
+        writeln!(f, "  ... and {} more", failed_files.len() - MAX_SHOWN)?;
+    }
+    Ok(())
+}
+
+fn to_warning_message(err: &ScanCoverageError) -> String {
+    let text = err.to_string();
+    if let Some(rest) = text.strip_prefix("Error: ") {
+        format!("Warning: {rest}")
+    } else {
+        format!("Warning: {text}")
+    }
+}
+
+impl ScanCoverage {
+    /// Validate that every detected analyzable language has a loaded grammar and
+    /// files actually parsed cleanly (used by JSON reports and as the first stage of gates).
+    pub fn validate_parse(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+        if !self.missing_grammars.is_empty() {
+            return Err(ScanCoverageError::MissingGrammars {
+                missing: self.missing_grammars.clone(),
+                failed_files: self.failed_files.clone(),
+            });
+        }
+        if !self.failed_files.is_empty() {
+            return Err(ScanCoverageError::ParseFailures {
+                failed_files: self.failed_files.clone(),
+            });
+        }
+        if self.source_files_found == 0 {
+            return Err(ScanCoverageError::NoKnownSourceFiles {
+                scan_path: scan_path.to_string(),
+                non_source_files: self.files_found,
+            });
+        }
+        if self.files_parsed == 0 {
+            return Err(ScanCoverageError::NoFilesParsed {
+                scan_path: scan_path.to_string(),
+                source_files_found: self.source_files_found,
+                files_skipped: self.files_skipped,
+            });
+        }
+        Ok(())
+    }
+
+    /// Full gate validation for `check` and `gate`: parse coverage plus missing
+    /// tsconfig `extends` targets and the 100,000-file cap.
+    pub fn validate_gate(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+        self.validate_parse(scan_path)?;
+        if !self.missing_tsconfig_extends.is_empty() {
+            return Err(ScanCoverageError::MissingTsConfigExtends {
+                missing: self.missing_tsconfig_extends.clone(),
+            });
+        }
+        if self.file_cap_reached {
+            return Err(ScanCoverageError::FileCapReached {
+                max_files: MAX_FILES,
+                files_found: self.files_found,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate that the scan can be trusted for `check`/`gate`.
+    pub fn validate(&self, scan_path: &str) -> Result<(), ScanCoverageError> {
+        self.validate_gate(scan_path)
+    }
+
+    /// Non-parse gate errors (missing tsconfig `extends` and file cap).
+    pub fn gate_errors(&self) -> Vec<ScanCoverageError> {
+        let mut out = Vec::new();
+        if !self.missing_tsconfig_extends.is_empty() {
+            out.push(ScanCoverageError::MissingTsConfigExtends {
+                missing: self.missing_tsconfig_extends.clone(),
+            });
+        }
+        if self.file_cap_reached {
+            out.push(ScanCoverageError::FileCapReached {
+                max_files: MAX_FILES,
+                files_found: self.files_found,
+            });
+        }
+        out
+    }
+
+    /// Non-parse gate warnings (missing tsconfig `extends` and file cap).
+    pub fn gate_warnings(&self) -> Vec<String> {
+        self.gate_errors()
+            .iter()
+            .map(to_warning_message)
+            .collect()
+    }
+
+    /// All human-readable coverage warnings for advisory text commands.
+    pub fn warnings(&self, scan_path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Err(err) = self.validate_parse(scan_path) {
+            out.push(to_warning_message(&err));
+        }
+        out.extend(self.gate_warnings());
+        out
+    }
+
+    /// Format a compact single-line human-readable coverage summary.
+    pub fn summary_line(&self) -> String {
+        let mut langs: Vec<(&String, &LanguageCoverage)> = self.languages.iter().collect();
+        langs.sort_by(|a, b| b.1.found.cmp(&a.1.found).then_with(|| a.0.cmp(b.0)));
+
+        let lang_parts: Vec<String> = langs
+            .into_iter()
+            .map(|(lang, c)| {
+                let mut notes = Vec::new();
+                if !c.grammar_loaded {
+                    notes.push("missing grammar".to_string());
+                } else if c.skipped > 0 {
+                    notes.push(format!("{} skipped", c.skipped));
+                }
+                if c.failed > 0 {
+                    notes.push(format!("{} failed", c.failed));
+                }
+                if notes.is_empty() {
+                    format!("{}: {}/{}", lang, c.parsed, c.found)
+                } else {
+                    format!("{}: {}/{} [{}]", lang, c.parsed, c.found, notes.join(", "))
+                }
+            })
+            .collect();
+
+        let failed_part = if self.files_failed > 0 {
+            format!(", {} failed", self.files_failed)
+        } else {
+            String::new()
+        };
+
+        let mut line = if lang_parts.is_empty() {
+            format!(
+                "Coverage: {} found, {} parsed, {} skipped{}",
+                self.files_found, self.files_parsed, self.files_skipped, failed_part
+            )
+        } else {
+            format!(
+                "Coverage: {} found, {} parsed, {} skipped{} ({})",
+                self.files_found,
+                self.files_parsed,
+                self.files_skipped,
+                failed_part,
+                lang_parts.join(", ")
+            )
+        };
+
+        if !self.skipped_large_files.is_empty() {
+            const MAX_LISTED: usize = 5;
+            let shown: Vec<&str> = self
+                .skipped_large_files
+                .iter()
+                .take(MAX_LISTED)
+                .map(|s| s.as_str())
+                .collect();
+            let extra = self.skipped_large_files.len().saturating_sub(MAX_LISTED);
+            if extra > 0 {
+                line.push_str(&format!(
+                    "; {} skipped (size limit): {} (+{} more)",
+                    self.skipped_large_files.len(),
+                    shown.join(", "),
+                    extra
+                ));
+            } else {
+                line.push_str(&format!(
+                    "; {} skipped (size limit): {}",
+                    self.skipped_large_files.len(),
+                    shown.join(", ")
+                ));
+            }
+        }
+
+        if !self.missing_tsconfig_extends.is_empty() {
+            let parts: Vec<String> = self
+                .missing_tsconfig_extends
+                .iter()
+                .map(|m| {
+                    let noun = if m.unresolved_bare_imports == 1 {
+                        "unresolved bare import"
+                    } else {
+                        "unresolved bare imports"
+                    };
+                    format!(
+                        "{} (needed by {}, {} {})",
+                        m.missing_path,
+                        m.needed_by.join(", "),
+                        m.unresolved_bare_imports,
+                        noun
+                    )
+                })
+                .collect();
+            line.push_str(&format!("; missing tsconfig extends: {}", parts.join(", ")));
+        }
+
+        if self.file_cap_reached {
+            line.push_str(&format!("; file cap reached ({MAX_FILES} files)"));
+        }
+
+        line
+    }
+}
+
+/// Optional scan behavior flags.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanOptions {
+    /// When true, only scan git-tracked files (`git ls-files -z`).
+    /// When false (default), include untracked files not ignored by git.
+    pub tracked_only: bool,
+}
 
 /// Normalize a path to forward slashes. Called at every entry point where
 /// OS paths become string keys. All downstream code uses `/` only.
@@ -35,6 +491,10 @@ pub trait DirectoryScanner {
 pub struct ScanResult {
     /// The complete snapshot produced by the scan
     pub snapshot: Snapshot,
+    /// Per-file and per-language parse coverage recorded during the scan
+    pub coverage: ScanCoverage,
+    /// Internal imports (relative, alias, workspace) that resolved to nothing
+    pub unresolved_internal: Vec<UnresolvedImport>,
 }
 
 /// Resource limits for scanning — always passed together across scan functions.
@@ -65,7 +525,8 @@ pub(crate) fn detect_lang(path: &Path) -> String {
 }
 
 /// Global ignored dirs (OS/tool artifacts, not language-specific).
-/// Language-specific ignored dirs come from plugin.toml [semantics.project].
+/// Language-specific ignored dirs come from plugin.toml [semantics.project]
+/// and are applied only to files of that language via `should_ignore_path_for_lang`.
 const GLOBAL_IGNORED_DIRS: &[&str] = &[
     ".git",
     ".DS_Store",
@@ -75,17 +536,6 @@ const GLOBAL_IGNORED_DIRS: &[&str] = &[
     "lib64",
     "include",
 ];
-
-/// Merged ignored dirs: global + all plugins. Cached at first access.
-static ALL_IGNORED_DIRS: std::sync::LazyLock<std::collections::HashSet<String>> =
-    std::sync::LazyLock::new(|| {
-        let mut set: std::collections::HashSet<String> =
-            GLOBAL_IGNORED_DIRS.iter().map(|s| s.to_string()).collect();
-        for dir in crate::analysis::lang_registry::all_ignored_dirs() {
-            set.insert(dir.to_string());
-        }
-        set
-    });
 
 /// Extensions to ignore
 const IGNORED_EXTENSIONS: &[&str] = &[
@@ -149,10 +599,33 @@ const IGNORED_EXTENSIONS: &[&str] = &[
     "dmg",
 ];
 
-/// Check if a directory name should be ignored during scanning.
-/// Checks both global ignored dirs and per-language ignored dirs from plugins.
+/// Check if a directory name should always be ignored during scanning
+/// (OS/VCS/tool directories only — never merged across language plugins).
 pub(crate) fn should_ignore_dir(name: &str) -> bool {
-    ALL_IGNORED_DIRS.contains(name)
+    GLOBAL_IGNORED_DIRS.contains(&name)
+}
+
+/// Check if a repo-relative file path falls under an ignored directory declared
+/// by its own language plugin. Only parent directory segments are checked, and
+/// another language's `ignored_dirs` never hides this file.
+pub(crate) fn should_ignore_path_for_lang(rel_path: &str, lang: &str) -> bool {
+    if lang.is_empty() || lang == "unknown" {
+        return false;
+    }
+    let ignored = crate::analysis::lang_registry::ignored_dirs_for_lang(lang);
+    if ignored.is_empty() {
+        return false;
+    }
+    let mut segments = rel_path.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() {
+            break; // filename itself, not a directory
+        }
+        if !seg.is_empty() && ignored.contains(&seg) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check if a file should be ignored based on its extension.

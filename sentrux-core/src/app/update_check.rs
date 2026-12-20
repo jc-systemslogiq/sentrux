@@ -410,13 +410,11 @@ mod tests {
 
     #[test]
     fn test_record_scan_increments() {
-        // record_scan must increment scans and set files/grade
+        // Telemetry is disabled in this fork; record_scan is an intentional no-op.
+        let before = TELEMETRY_LOCK.lock().unwrap().scans;
         record_scan(100, 0.7);
-        let state = TELEMETRY_LOCK.lock().unwrap();
-        assert!(state.scans >= 1);
-        // Can't assert exact value since tests share state,
-        // but files/grade are set (not additive)
-        drop(state);
+        let after = TELEMETRY_LOCK.lock().unwrap().scans;
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -470,6 +468,8 @@ mod tests {
         // Use the real lock to verify no deadlocks.
         {
             let mut state = TELEMETRY_LOCK.lock().unwrap();
+            let orig_scans = state.scans;
+            let orig_mcp = state.mcp_calls;
             state.scans += 100;
             state.mcp_calls += 50;
             let snap = state.snapshot_and_reset();
@@ -482,6 +482,8 @@ mod tests {
             state.restore(&snap);
             assert!(state.scans >= 100);
             assert!(state.mcp_calls >= 50);
+            state.scans = orig_scans;
+            state.mcp_calls = orig_mcp;
         }
     }
 

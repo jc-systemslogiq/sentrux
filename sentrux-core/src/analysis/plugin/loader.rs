@@ -39,8 +39,15 @@ pub struct PluginLoadError {
     pub error: String,
 }
 
-/// Get the user's plugins directory path (~/.sentrux/plugins/).
+/// Get the user's plugins directory path (~/.sentrux/plugins/), or the
+/// `SENTRUX_PLUGINS_DIR` override when set and non-empty.
 pub fn plugins_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("SENTRUX_PLUGINS_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     dirs::home_dir().map(|h| h.join(".sentrux").join("plugins"))
 }
 
