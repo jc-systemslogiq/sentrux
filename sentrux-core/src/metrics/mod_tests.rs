@@ -298,8 +298,9 @@ mod tests {
                 co: None,
                 is_public: true,
                 is_method: false,
+                is_anonymous: false,
             }]),
-            cls: None, imp: None, co: None, tags: None, comment_lines: None,
+            cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
         });
         assert!(
             make_edges_and_files(boundary).god_files.is_empty(),
@@ -331,8 +332,9 @@ mod tests {
                 co: None,
                 is_public: true,
                 is_method: false,
+                is_anonymous: false,
             }]),
-            cls: None, imp: None, co: None, tags: None, comment_lines: None,
+            cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
         });
         let complex_report = make_edges_and_files(complex);
         assert_eq!(complex_report.god_files.len(), 1);
@@ -418,6 +420,11 @@ mod tests {
 
         // 2. God-file fan-out: `type_heavy.ts` has 18 type_only imports (NOT a god file);
         //    `runtime_heavy.ts` has 16 runtime/dynamic/re_export imports (IS a god file).
+        //    Both exceed 300 lines so composite god-file sizing is satisfied and only import kinds differ.
+        let mut type_heavy = file("src/type_heavy.ts");
+        type_heavy.lines = 350;
+        let mut runtime_heavy = file("src/runtime_heavy.ts");
+        runtime_heavy.lines = 350;
         let mut files = vec![
             file("src/r1.ts"),
             file("src/r2.ts"),
@@ -425,8 +432,8 @@ mod tests {
             file("src/t2.ts"),
             file("src/m1.ts"),
             file("src/m2.ts"),
-            file("src/type_heavy.ts"),
-            file("src/runtime_heavy.ts"),
+            type_heavy,
+            runtime_heavy,
             file("src/stable_hub.ts"),
             file("src/domain/a.ts"),
             file("src/ui/b.ts"),

@@ -696,14 +696,10 @@ pub fn compute_health_with_rules(
         .collect();
     // Runtime dependency edges exclude compile-time type-only imports.
     let runtime_edges: Vec<ImportEdge> = dep_edges.iter()
-        .filter(|e| !e.kind.is_type_only())
+        .filter(|e| cycles::is_cycle_edge(e))
         .cloned()
         .collect();
-    let type_only_edges: Vec<ImportEdge> = dep_edges.iter()
-        .filter(|e| e.kind.is_type_only())
-        .cloned()
-        .collect();
-    let type_cycles = cycles::detect_cycles_detailed(&type_only_edges);
+    let type_cycles = cycles::detect_type_cycles_detailed(&dep_edges);
 
     let roles = rules_config.map(|c| &c.roles);
     let fm = compute_file_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points, roles);

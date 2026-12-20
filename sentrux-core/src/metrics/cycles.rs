@@ -11,14 +11,15 @@ use crate::core::types::ImportEdge;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Single predicate deciding which import edges participate in cycle detection
-/// and count as edges inside a cycle group.
+/// Single predicate deciding which import edges participate in runtime cycle
+/// detection and count as edges inside a cycle group.
 ///
-/// When edge kinds (runtime vs type-only) land, restrict this predicate here so
-/// cycle detection and intra-cycle edge comparison stay in one place.
+/// Only runtime (non-type-only) dependency edges participate in cycles; type-only
+/// cycles are reported separately as informational `type_cycles` and never fail
+/// a comparison.
 #[inline]
 pub(crate) fn is_cycle_edge(edge: &ImportEdge) -> bool {
-    !crate::metrics::types::is_mod_declaration_edge(edge)
+    !crate::metrics::types::is_mod_declaration_edge(edge) && !edge.kind.is_type_only()
 }
 
 /// A directed import edge inside a cycle (`from` imports `to`).
@@ -44,10 +45,25 @@ pub struct CycleDetail {
     pub edges: Vec<CycleEdge>,
 }
 
-/// Detect all import-graph cycles (SCCs with > 1 file) with deterministic ordering,
-/// real shortest directed paths, full member lists, all internal edges, and a cut for each SCC.
+/// Detect all runtime import-graph cycles (SCCs with > 1 file) using `is_cycle_edge`,
+/// with deterministic ordering, real shortest directed paths, full member lists,
+/// all internal runtime edges, and a cut for each SCC.
 pub fn detect_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
-    let relevant: Vec<&ImportEdge> = edges.iter().filter(|e| is_cycle_edge(e)).collect();
+    detect_cycles_filtered(edges, is_cycle_edge)
+}
+
+/// Detect informational cycles formed solely by type-only import edges.
+pub fn detect_type_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
+    detect_cycles_filtered(edges, |e| {
+        !crate::metrics::types::is_mod_declaration_edge(e) && e.kind.is_type_only()
+    })
+}
+
+fn detect_cycles_filtered(
+    edges: &[ImportEdge],
+    include: impl Fn(&ImportEdge) -> bool,
+) -> Vec<CycleDetail> {
+    let relevant: Vec<&ImportEdge> = edges.iter().filter(|e| include(e)).collect();
     if relevant.is_empty() {
         return Vec::new();
     }
@@ -593,5 +609,36 @@ mod tests {
         edges_b.reverse();
 
         assert_eq!(detect_cycles_detailed(&edges_a), detect_cycles_detailed(&edges_b));
+    }
+
+    #[test]
+    fn runtime_cycle_detection_excludes_type_only_edges() {
+        let mut type_ab = edge("a.ts", "b.ts");
+        type_ab.kind = crate::core::types::ImportKind::TypeOnly;
+        let mut type_ba = edge("b.ts", "a.ts");
+        type_ba.kind = crate::core::types::ImportKind::TypeOnly;
+
+        // Pure type-only cycle is excluded from runtime cycles and reported in type_cycles.
+        let pure_type = vec![type_ab.clone(), type_ba.clone()];
+        assert!(detect_cycles_detailed(&pure_type).is_empty());
+        assert_eq!(detect_type_cycles_detailed(&pure_type).len(), 1);
+
+        // Runtime cycle a <-> b with a type-only edge a -> c and c -> a: c is not pulled in,
+        // and a type-only edge b -> a is excluded from runtime internal edges if a -> b is runtime.
+        let mut type_ac = edge("a.ts", "c.ts");
+        type_ac.kind = crate::core::types::ImportKind::TypeOnly;
+        let mut type_ca = edge("c.ts", "a.ts");
+        type_ca.kind = crate::core::types::ImportKind::TypeOnly;
+        let mixed = vec![edge("a.ts", "b.ts"), edge("b.ts", "a.ts"), type_ac, type_ca];
+        let runtime = detect_cycles_detailed(&mixed);
+        assert_eq!(runtime.len(), 1);
+        assert_eq!(runtime[0].members, vec!["a.ts", "b.ts"]);
+        assert_eq!(
+            runtime[0].edges,
+            vec![
+                CycleEdge { from: "a.ts".into(), to: "b.ts".into() },
+                CycleEdge { from: "b.ts".into(), to: "a.ts".into() },
+            ]
+        );
     }
 }

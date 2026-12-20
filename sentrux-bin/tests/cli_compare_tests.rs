@@ -1071,3 +1071,126 @@ fn compare_allows_moved_complex_fn_and_fails_on_new_rules_violations() {
     assert!(failed_rules.contains(&"boundary"), "expected boundary failure: {failed_rules:?}");
     assert!(failed_rules.contains(&"max_cog"), "expected max_cog failure: {failed_rules:?}");
 }
+
+#[test]
+fn compare_ignores_type_only_cycles_and_type_only_edges() {
+    let repo = TempRepo::new("type-only-cycles");
+    repo.write("src/a.ts", "export interface A { id: string; }\nexport const a = 1;\n");
+    repo.write("src/b.ts", "export interface B { id: string; }\nexport const b = 2;\n");
+    repo.init_git();
+
+    // Introduce a pure type-only cycle: a.ts `import type` b.ts and b.ts `import type` a.ts.
+    repo.write(
+        "src/a.ts",
+        "import type { B } from './b';\nexport interface A { b?: B; }\nexport const a = 1;\n",
+    );
+    repo.write(
+        "src/b.ts",
+        "import type { A } from './a';\nexport interface B { a?: A; }\nexport const b = 2;\n",
+    );
+    repo.commit_all("add type-only cycle");
+
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "type-only cycle must never fail compare:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["passed"], true);
+    assert_eq!(json["head_summary"]["cycle_count"], 0);
+}
+
+#[test]
+fn compare_renumbered_anonymous_callback_passes_and_worsened_fails() {
+    let make_cb = |branches: usize| -> String {
+        let mut body = String::from("  useEffect(() => {\n    let total = 0;\n");
+        for i in 0..branches {
+            body.push_str(&format!("    if (x === {i}) {{ total += {i}; }}\n"));
+        }
+        body.push_str("    return total;\n  });\n");
+        body
+    };
+
+    let repo = TempRepo::new("anon-callbacks");
+    repo.write(
+        "src/Main.tsx",
+        &format!(
+            "function useEffect(fn: () => unknown) {{ return fn(); }}\nexport function Main(x: number) {{\n{}  return <div />;\n}}\n",
+            make_cb(18)
+        ),
+    );
+    repo.init_git();
+
+    // Commit 1: add a simple useEffect ABOVE the complex one, shifting its name to `Main > useEffect#2`.
+    repo.write(
+        "src/Main.tsx",
+        &format!(
+            "function useEffect(fn: () => unknown) {{ return fn(); }}\nexport function Main(x: number) {{\n  useEffect(() => {{\n    const tag = 'init';\n    return tag;\n  }});\n{}  return <div />;\n}}\n",
+            make_cb(18)
+        ),
+    );
+    repo.commit_all("add simple callback above existing complex callback");
+
+    let ok = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "adding a simple callback above an existing complex one must not fail:\n{}\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Commit 2: add another branch inside `Main > useEffect#2` -> must fail as worse!
+    repo.write(
+        "src/Main.tsx",
+        &format!(
+            "function useEffect(fn: () => unknown) {{ return fn(); }}\nexport function Main(x: number) {{\n  useEffect(() => {{\n    const tag = 'init';\n    return tag;\n  }});\n{}  return <div />;\n}}\n",
+            make_cb(20)
+        ),
+    );
+    repo.commit_all("worsen renumbered callback");
+
+    let fail = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(fail.status.code(), Some(1), "worsening renumbered callback must fail");
+    let json: Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(json["failures"][0]["status"], "worse");
+    assert_eq!(json["failures"][0]["qualified_symbol"], "Main > useEffect#2");
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_allows_symlinked_config_dir_staying_inside_temp_root() {
+    use std::os::unix::fs::symlink;
+
+    let repo = TempRepo::new("ts-symlink-inside");
+    repo.write(".gitignore", "internal_cfg/generated.json\n");
+    repo.write("internal_cfg/.keep", "");
+    repo.write("tsconfig.json", r#"{"extends":"./cfg/generated.json"}"#);
+    repo.write("src/lib/util.ts", "export const util = () => 1;\n");
+    repo.write("src/app.ts", "import { util } from '@lib/util';\nexport const run = () => util();\n");
+    symlink("internal_cfg", repo.path().join("cfg")).unwrap();
+    repo.init_git();
+
+    repo.write("src/extra.ts", "export const e = 2;\n");
+    repo.commit_all("second commit");
+
+    // Generated tsconfig sits inside internal_cfg (gitignored) in the working tree.
+    repo.write(
+        "internal_cfg/generated.json",
+        r#"{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["src/lib/*"]}}}"#,
+    );
+
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "symlinked config dir whose real path stays inside temp_root must be allowed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["passed"], true);
+    assert_eq!(json["working_tree_tsconfigs"].as_array().unwrap().len(), 2);
+}

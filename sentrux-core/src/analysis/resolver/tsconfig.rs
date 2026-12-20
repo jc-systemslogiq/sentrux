@@ -1088,11 +1088,12 @@ fn collect_missing_extends_in_dir(temp_root: &Path, ts_js_dirs: &[String]) -> BT
         .collect()
 }
 
-/// Create missing parent directories under `temp_root` without traversing any
-/// symlink component, and verify the destination file does not already exist
-/// (including as a dangling symlink) and stays inside `temp_root_canon`.
+/// Create missing parent directories under `temp_root`, allowing a symlinked
+/// config directory only when its canonical real path stays inside
+/// `temp_root_canon`, and verify the destination file does not already exist
+/// (including as a dangling symlink).
 fn ensure_safe_temp_destination(
-    temp_root: &Path,
+    _temp_root: &Path,
     temp_root_canon: &Path,
     safe_rel: &str,
 ) -> Option<PathBuf> {
@@ -1105,12 +1106,19 @@ fn ensure_safe_temp_destination(
     }
     let (&file_name, parent_dirs) = parts.split_last()?;
 
-    let mut cur = temp_root.to_path_buf();
+    let mut cur = temp_root_canon.to_path_buf();
     for dir_seg in parent_dirs {
         cur.push(dir_seg);
         match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let resolved = cur.canonicalize().ok()?;
+                if !resolved.starts_with(temp_root_canon) || !resolved.is_dir() {
+                    return None;
+                }
+                cur = resolved;
+            }
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if !meta.is_dir() {
                     return None;
                 }
             }
@@ -1126,7 +1134,7 @@ fn ensure_safe_temp_destination(
         return None;
     }
 
-    let dst = cur.join(file_name);
+    let dst = parent_canon.join(file_name);
     if std::fs::symlink_metadata(&dst).is_ok() {
         return None;
     }
@@ -3647,6 +3655,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&workdir);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_missing_extends_allows_symlink_dir_staying_inside_temp_root() {
+        use std::os::unix::fs::symlink;
+
+        let workdir = unique_tmp("tsconfig_inside_link_workdir");
+        let temp_root = unique_tmp("tsconfig_inside_link_temp");
+        std::fs::create_dir_all(workdir.join("cfg")).unwrap();
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join("internal_cfg")).unwrap();
+        std::fs::create_dir_all(temp_root.join("src")).unwrap();
+
+        std::fs::write(
+            workdir.join("cfg/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+        // Relative symlink staying strictly inside temp_root.
+        symlink("internal_cfg", temp_root.join("cfg")).unwrap();
+        std::fs::write(
+            temp_root.join("tsconfig.json"),
+            r#"{"extends":"./cfg/base.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(temp_root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        let copied = TsJsResolver::copy_missing_extends_from_workdir(
+            &temp_root,
+            &workdir,
+            &["src/index.ts".to_string()],
+        );
+        assert_eq!(copied, vec!["cfg/base.json".to_string()]);
+        assert!(temp_root.join("internal_cfg/base.json").is_file());
+
         let _ = std::fs::remove_dir_all(&workdir);
         let _ = std::fs::remove_dir_all(&temp_root);
     }

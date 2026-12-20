@@ -7,12 +7,18 @@
 //!
 //! Failure criteria:
 //! - A new (`introduced`) or worse (`worse`) `complex_function`
-//! - A new (`introduced`) import `cycle`
-//! - A new edge inside an existing cycle group (`cycle` with `worse` / non-empty `new_cycle_edges`)
-//! - A new (`introduced`) `god_file`
+//! - A new (`introduced`) runtime import `cycle` group, or an existing runtime
+//!   cycle group that gains a file (`worse`). Type-only cycles and new edges
+//!   between files already in the same cycle group are reported without failing.
+//! - A new (`introduced`) `god_file` not covered by a departing god file with
+//!   the same or higher fan-out (covered pairs are reported as `moved`).
 //! - A new (`introduced`, or severity upgraded warning -> error) error-severity `rule_violation`
 //!
 //! Everything else is reported without failing the comparison.
+//!
+//! Known limitation: because reports only contain above-threshold functions, a
+//! same-bare-named swap where one function drops below threshold while another
+//! crosses above it matches the crossing function against the departing one.
 
 pub use crate::analysis::compare_git::{run_git_compare, GitCompareRequest};
 use super::advisor::{AdviceReport, AdviceSummary, Finding, FindingKind, RuleViolationDetail};
@@ -244,8 +250,25 @@ fn canon_path<'a>(path: &'a str, renames: &'a BTreeMap<String, String>) -> &'a s
     renames.get(path).map(String::as_str).unwrap_or(path)
 }
 
-fn bare_symbol(qualified: &str) -> &str {
-    qualified.rsplit("::").next().unwrap_or(qualified)
+/// Strip `#<digits>` ordinal suffixes produced for sibling anonymous callbacks
+/// (e.g. `Main > useEffect#2` -> `Main > useEffect`,
+/// `Main > useEffect#2 > map#3` -> `Main > useEffect > map`).
+fn strip_anon_ordinals(symbol: &str) -> String {
+    symbol
+        .split(" > ")
+        .map(|part| match part.rsplit_once('#') {
+            Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
+                head
+            }
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+fn bare_symbol(qualified: &str) -> String {
+    let after_scope = qualified.rsplit("::").next().unwrap_or(qualified);
+    strip_anon_ordinals(after_scope)
 }
 
 /// Pure function comparing two complete reports with an optional rename map.
@@ -829,18 +852,19 @@ fn compare_function_group(
         head_by_qual,
         &is_failing,
         &failure_reason,
-        |canon_file, item| (canon_file.to_string(), bare_symbol(&item.symbol).to_string()),
+        |canon_file, item| (canon_file.to_string(), bare_symbol(&item.symbol)),
         out,
     );
 
-    // Step 2: for what is left, same canonical file and same bare name (e.g. enclosing class rename).
+    // Step 2: for what is left, same canonical file and same bare name (e.g. enclosing class rename
+    // or renumbered anonymous callback `Main > useEffect#2`).
     let (mut left_by_bare, mut arrived_by_bare) = run_in_place_pass(
         kind,
         base_by_file_bare,
         head_by_file_bare,
         &is_failing,
         &failure_reason,
-        |_canon_file, item| bare_symbol(&item.symbol).to_string(),
+        |_canon_file, item| bare_symbol(&item.symbol),
         out,
     );
 
@@ -2148,6 +2172,38 @@ mod tests {
         ]);
         let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
         assert!(comp.passed, "inherited rules.toml errors must not fail: {:?}", comp.failures);
+    }
+
+    #[test]
+    fn anonymous_callback_ordinal_shift_does_not_fail_and_worsening_still_fails() {
+        // Adding a simple callback above an existing complex callback shifts
+        // `Main > useEffect` -> `Main > useEffect#2` (and nested `Main > useEffect > map`
+        // -> `Main > useEffect#2 > map`). Step 2 strips `#n` so unchanged callbacks pass.
+        let base = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect", 20),
+            complex_fn("src/App.tsx", "Main > useEffect > map", 18),
+        ]);
+        let head = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 20),
+            complex_fn("src/App.tsx", "Main > useEffect#2 > map", 18),
+        ]);
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(comp.passed, "renumbered anonymous callbacks must not fail: {:?}", comp.failures);
+        assert_eq!(comp.counts.unchanged, 2);
+
+        // If the shifted callback ALSO got more complex (20 -> 22), Step 2 catches it as worse!
+        let head_worse = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 22),
+            complex_fn("src/App.tsx", "Main > useEffect#2 > map", 18),
+        ]);
+        let comp_worse = compare_reports(&base, &head_worse, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp_worse.passed, "worsened renumbered anonymous callback must fail");
+        assert_eq!(comp_worse.failures.len(), 1);
+        assert_eq!(comp_worse.failures[0].status, FindingStatus::Worse);
+        assert_eq!(comp_worse.failures[0].base_symbol.as_deref(), Some("Main > useEffect"));
+        assert_eq!(comp_worse.failures[0].qualified_symbol.as_deref(), Some("Main > useEffect#2"));
+        assert_eq!(comp_worse.failures[0].base_value, Some(20));
+        assert_eq!(comp_worse.failures[0].head_value, Some(22));
     }
 
     #[test]
