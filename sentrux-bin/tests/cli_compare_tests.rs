@@ -391,11 +391,11 @@ fn build_compare_reports_pair() -> (TempRepo, PathBuf, PathBuf, PathBuf, Vec<u8>
 }
 
 #[test]
-fn compare_reports_handles_renames_and_new_cycle_edge_exit_code_1() {
+fn compare_reports_handles_renames_and_reports_intra_cycle_edge_without_failing() {
     let (_scratch, base_file, head_file, renames_file, _head_raw) = build_compare_reports_pair();
 
-    // Fails with exit 1 specifically due to new edge a -> c inside existing cycle group;
-    // renamed complex function passes without failing.
+    // New edge a -> c between files already in the same 3-file cycle group is reported
+    // without failing, and the renamed complex function passes as unchanged.
     let cmp_out = run_sentrux(
         &[
             "compare-reports",
@@ -409,15 +409,45 @@ fn compare_reports_handles_renames_and_new_cycle_edge_exit_code_1() {
         None,
         &[],
     );
-    assert_eq!(cmp_out.status.code(), Some(1));
+    assert_eq!(cmp_out.status.code(), Some(0));
     let cmp_json: Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
-    assert_eq!(cmp_json["passed"], false);
-    assert_eq!(cmp_json["failure_count"], 1);
-    assert_eq!(cmp_json["failures"][0]["kind"], "cycle");
-    assert_eq!(cmp_json["failures"][0]["status"], "worse");
+    assert_eq!(cmp_json["passed"], true);
+    assert_eq!(cmp_json["failure_count"], 0);
+    let cyc = cmp_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "cycle")
+        .unwrap();
+    assert_eq!(cyc["status"], "worse");
+    assert_eq!(cyc["failing"], false);
     assert_eq!(
-        cmp_json["failures"][0]["new_cycle_edges"],
+        cyc["new_cycle_edges"],
         serde_json::json!([{"from": "src/a.ts", "to": "src/c.ts"}])
+    );
+}
+
+#[test]
+fn compare_reports_skips_plugin_sync_and_writes_nothing() {
+    let (_scratch, base_file, head_file, renames_file, _head_raw) = build_compare_reports_pair();
+    let empty_home = TempRepo::new("cr-readonly-home");
+    let home_str = empty_home.path().to_str().unwrap();
+
+    let cmp_out = run_sentrux(
+        &[
+            "compare-reports",
+            base_file.to_str().unwrap(),
+            head_file.to_str().unwrap(),
+            "--renames",
+            renames_file.to_str().unwrap(),
+        ],
+        None,
+        &[("HOME", home_str)],
+    );
+    assert_eq!(cmp_out.status.code(), Some(0));
+    assert!(
+        !empty_home.path().join(".sentrux").exists(),
+        "compare-reports must not run implicit plugin sync or write ~/.sentrux"
     );
 }
 
@@ -775,35 +805,213 @@ fn compare_fails_on_merged_cycles() {
 }
 
 #[test]
-fn compare_fails_on_new_god_file_replacement() {
-    // Replacing one god file with a genuinely distinct brand-new god file (not a git rename)
-    // keeps count (1 -> 1), yet MUST fail because a new god file was introduced.
+fn compare_fails_when_existing_cycle_group_gains_a_file() {
+    let cyc = TempRepo::new("cycle-gains-file");
+    cyc.write("src/a.ts", "import { b } from './b';\nexport const a = () => b();\n");
+    cyc.write("src/b.ts", "import { a } from './a';\nexport const b = () => a();\n");
+    cyc.write("src/c.ts", "export const c = () => 1;\n");
+    cyc.init_git();
+
+    cyc.write("src/b.ts", "import { c } from './c';\nexport const b = () => c();\n");
+    cyc.write("src/c.ts", "import { a } from './a';\nexport const c = () => a();\n");
+    cyc.commit_all("grow 2-file cycle to 3 files");
+
+    let out = run_sentrux(
+        &["compare", "HEAD~1..HEAD", "--format", "json"],
+        Some(cyc.path()),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "existing cycle group gaining a file must fail");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["failures"][0]["kind"], "cycle");
+    assert_eq!(json["failures"][0]["status"], "worse");
+}
+
+#[test]
+fn compare_god_file_replacement_moves_at_same_fanout_and_fails_at_higher_fanout() {
     let gf = TempRepo::new("god-replacement");
-    let imports = write_fanout_deps(&gf, 18);
+    let imports18 = write_fanout_deps(&gf, 18);
     let old_padding = (0..310)
         .map(|i| format!("const oldAlphaItem{i} = {i} * 2;\n"))
         .collect::<String>();
     let new_padding = (0..310)
         .map(|i| format!("let freshBetaEntry{i} = 'entry-{i}';\n"))
         .collect::<String>();
-    let sum_expr = (0..18).map(|i| format!("d{i}")).collect::<Vec<_>>().join(" + ");
-    gf.write("src/old_god.ts", &format!("{imports}{old_padding}export const x = {sum_expr};\n"));
+    let sum18 = (0..18).map(|i| format!("d{i}")).collect::<Vec<_>>().join(" + ");
+    gf.write("src/old_god.ts", &format!("{imports18}{old_padding}export const x = {sum18};\n"));
     gf.init_git();
 
+    // 1. Replace fan-out=18 god file with distinct fan-out=18 god file -> passes as moved.
     gf.remove("src/old_god.ts");
-    gf.write("src/new_god.ts", &format!("{imports}{new_padding}export const y = {sum_expr};\n"));
-    gf.commit_all("replace god file");
+    gf.write("src/new_god.ts", &format!("{imports18}{new_padding}export const y = {sum18};\n"));
+    gf.commit_all("replace god file at same fan-out");
 
-    let gf_out = run_sentrux(
-        &["compare", "--base", "HEAD~1", "HEAD", "--format", "json"],
+    let same_out = run_sentrux(
+        &["compare", "HEAD~1..HEAD", "--format", "json"],
         Some(gf.path()),
         &[],
     );
-    assert_eq!(gf_out.status.code(), Some(1), "introducing a new god file must fail even if count is 1 -> 1");
-    let gf_json: Value = serde_json::from_slice(&gf_out.stdout).unwrap();
-    assert_eq!(gf_json["failures"][0]["kind"], "god_file");
-    assert_eq!(gf_json["failures"][0]["file"], "src/new_god.ts");
-    assert_eq!(gf_json["failures"][0]["status"], "introduced");
+    assert_eq!(same_out.status.code(), Some(0), "same fan-out god file move must pass");
+    let same_json: Value = serde_json::from_slice(&same_out.stdout).unwrap();
+    assert!(same_json["findings"].as_array().unwrap().iter().any(|f| {
+        f["kind"] == "god_file"
+            && f["status"] == "moved"
+            && f["base_file"] == "src/old_god.ts"
+            && f["file"] == "src/new_god.ts"
+    }));
+
+    // 2. Replace fan-out=18 god file with fan-out=19 god file -> fails as introduced.
+    gf.write("src/deps/d18.ts", "export const d18 = 18;\n");
+    let imports19 = format!("{imports18}import {{ d18 }} from './deps/d18';\n");
+    gf.remove("src/new_god.ts");
+    gf.write(
+        "src/bigger_god.ts",
+        &format!("{imports19}{old_padding}export const z = {sum18} + d18;\n"),
+    );
+    gf.commit_all("replace god file at higher fan-out");
+
+    let higher_out = run_sentrux(
+        &["compare", "HEAD~1..HEAD", "--format", "json"],
+        Some(gf.path()),
+        &[],
+    );
+    assert_eq!(higher_out.status.code(), Some(1), "higher fan-out god file must fail");
+    let higher_json: Value = serde_json::from_slice(&higher_out.stdout).unwrap();
+    assert_eq!(higher_json["failures"][0]["kind"], "god_file");
+    assert_eq!(higher_json["failures"][0]["file"], "src/bigger_god.ts");
+    assert_eq!(higher_json["failures"][0]["status"], "introduced");
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_never_writes_tsconfig_through_symlinked_config_dir() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempRepo::new("ts-symlink-outside");
+    let repo = TempRepo::new("ts-symlink-repo");
+    repo.write(
+        "tsconfig.json",
+        r#"{"extends":"./cfg/generated.json"}"#,
+    );
+    repo.write("src/app.ts", "import { x } from '@lib/x';\nexport const y = x;\n");
+    symlink(outside.path(), repo.path().join("cfg")).unwrap();
+    repo.init_git();
+
+    repo.write("src/extra.ts", "export const e = 1;\n");
+    repo.commit_all("second commit");
+
+    // Replace working-tree symlink with a real directory containing generated.json,
+    // while committed trees still contain the symlink `cfg -> outside`!
+    fs::remove_file(repo.path().join("cfg")).unwrap();
+    repo.write(
+        "cfg/generated.json",
+        r#"{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["src/*"]}}}"#,
+    );
+
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(repo.path()), &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "must refuse writing through symlinked cfg dir and exit 2"
+    );
+    assert!(
+        !outside.path().join("generated.json").exists(),
+        "must never write copied tsconfig outside temp directory through symlink"
+    );
+}
+
+#[test]
+fn compare_boundary_rule_patterns_do_not_hide_error_behind_warning() {
+    let repo = TempRepo::new("boundary-warn-err");
+    repo.write("src/db/secret.ts", "export const secret = 1;\n");
+    repo.write("src/ui/admin.ts", "export const admin = 1;\n");
+    // Put error rule BEFORE warning rule with identical (empty) reason on overlapping globs.
+    repo.write(
+        ".sentrux/rules.toml",
+        r#"
+[[boundaries]]
+from = "src/ui/admin.ts"
+to = "src/db/secret.ts"
+severity = "error"
+
+[[boundaries]]
+from = "src/ui/**"
+to = "src/db/**"
+severity = "warning"
+"#,
+    );
+    repo.init_git();
+
+    repo.write(
+        "src/ui/admin.ts",
+        "import { secret } from '../db/secret';\nexport const admin = secret;\n",
+    );
+    repo.commit_all("add violating edge");
+
+    let out = run_sentrux(
+        &["compare", "HEAD~1..HEAD", "--format", "json"],
+        Some(repo.path()),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "error boundary rule must not be hidden by warning rule");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["failure_count"], 1);
+    assert_eq!(json["failures"][0]["rule_violation"]["from_pattern"], "src/ui/admin.ts");
+    assert_eq!(json["failures"][0]["rule_violation"]["to_pattern"], "src/db/secret.ts");
+}
+
+#[test]
+fn compare_class_rename_rising_cc_fails_and_swapped_methods_are_told_apart() {
+    let make_class_method = |cls: &str, method: &str, branches: usize| {
+        let mut s = format!("export class {cls} {{\n  {method}(x: number): number {{\n    let total = 0;\n");
+        for i in 0..branches {
+            s.push_str(&format!("    if (x === {i}) {{ total += {i}; }}\n"));
+        }
+        s.push_str("    return total;\n  }\n}\n");
+        s
+    };
+
+    let repo = TempRepo::new("fn-3step");
+    repo.write("src/svc.ts", &make_class_method("OldSvc", "handle", 17));
+    repo.write("src/other.ts", &make_class_method("Other", "handle", 24));
+    repo.write(
+        "src/swap.ts",
+        &format!(
+            "{}\n{}",
+            make_class_method("Alpha", "run", 20),
+            make_class_method("Beta", "run", 16)
+        ),
+    );
+    repo.init_git();
+
+    // Commit 1: rename OldSvc -> NewSvc with rising CC (18 -> 20) while Other::handle (25) leaves.
+    repo.write("src/svc.ts", &make_class_method("NewSvc", "handle", 19));
+    repo.write("src/other.ts", "export const ok = 1;\n");
+    repo.commit_all("class rename rising cc");
+
+    let out1 = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(out1.status.code(), Some(1), "class rename with rising CC must fail");
+    let j1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["failures"][0]["status"], "worse");
+    assert_eq!(j1["failures"][0]["base_symbol"], "OldSvc::handle");
+    assert_eq!(j1["failures"][0]["qualified_symbol"], "NewSvc::handle");
+
+    // Commit 2: swap Alpha::run (21 -> 17) and Beta::run (17 -> 21) in swap.ts -> must fail on Beta::run!
+    repo.write(
+        "src/swap.ts",
+        &format!(
+            "{}\n{}",
+            make_class_method("Alpha", "run", 16),
+            make_class_method("Beta", "run", 20)
+        ),
+    );
+    repo.commit_all("swap method complexities");
+
+    let out2 = run_sentrux(&["compare", "HEAD~1..HEAD", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(out2.status.code(), Some(1), "swapped methods must fail on Beta::run worsening");
+    let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["failures"][0]["qualified_symbol"], "Beta::run");
+    assert_eq!(j2["failures"][0]["status"], "worse");
 }
 
 #[test]

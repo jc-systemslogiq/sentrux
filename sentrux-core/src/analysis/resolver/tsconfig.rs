@@ -293,15 +293,22 @@ impl TsJsResolver {
         let Ok(workdir_canon) = workdir.canonicalize() else {
             return Vec::new();
         };
+        let Ok(temp_root_canon) = temp_root.canonicalize() else {
+            return Vec::new();
+        };
 
         let mut copied: BTreeSet<String> = BTreeSet::new();
         for _round in 0..16 {
             let missing_paths = collect_missing_extends_in_dir(temp_root, &ts_js_dirs);
             let mut copied_this_round = 0usize;
             for missing_path in missing_paths {
-                if let Some(found) =
-                    try_copy_missing_extends_file(temp_root, workdir, &workdir_canon, &missing_path)
-                {
+                if let Some(found) = try_copy_missing_extends_file(
+                    temp_root,
+                    &temp_root_canon,
+                    workdir,
+                    &workdir_canon,
+                    &missing_path,
+                ) {
                     copied.insert(found);
                     copied_this_round += 1;
                 }
@@ -1081,8 +1088,54 @@ fn collect_missing_extends_in_dir(temp_root: &Path, ts_js_dirs: &[String]) -> BT
         .collect()
 }
 
+/// Create missing parent directories under `temp_root` without traversing any
+/// symlink component, and verify the destination file does not already exist
+/// (including as a dangling symlink) and stays inside `temp_root_canon`.
+fn ensure_safe_temp_destination(
+    temp_root: &Path,
+    temp_root_canon: &Path,
+    safe_rel: &str,
+) -> Option<PathBuf> {
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in Path::new(safe_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg),
+            _ => return None,
+        }
+    }
+    let (&file_name, parent_dirs) = parts.split_last()?;
+
+    let mut cur = temp_root.to_path_buf();
+    for dir_seg in parent_dirs {
+        cur.push(dir_seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).ok()?;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let parent_canon = cur.canonicalize().ok()?;
+    if !parent_canon.starts_with(temp_root_canon) {
+        return None;
+    }
+
+    let dst = cur.join(file_name);
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        return None;
+    }
+    Some(dst)
+}
+
 fn try_copy_missing_extends_file(
     temp_root: &Path,
+    temp_root_canon: &Path,
     workdir: &Path,
     workdir_canon: &Path,
     missing_path: &str,
@@ -1091,18 +1144,25 @@ fn try_copy_missing_extends_file(
     let found_rel = probe_tsconfig_file(Path::new(&safe_missing), workdir)?;
     let safe_found = normalize_repo_relative(Path::new(&found_rel))?;
     let src = workdir.join(&safe_found);
-    let dst = temp_root.join(&safe_found);
-    if dst.exists() || !src.is_file() {
+    if !src.is_file() {
         return None;
     }
     let src_canon = src.canonicalize().ok()?;
-    if !src_canon.starts_with(workdir_canon) {
+    if !src_canon.starts_with(workdir_canon) || !src_canon.is_file() {
         return None;
     }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+
+    let dst = ensure_safe_temp_destination(temp_root, temp_root_canon, &safe_found)?;
+    let mut src_file = std::fs::File::open(&src_canon).ok()?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .ok()?;
+    if std::io::copy(&mut src_file, &mut dst_file).is_err() {
+        let _ = std::fs::remove_file(&dst);
+        return None;
     }
-    std::fs::copy(&src, &dst).ok()?;
     Some(safe_found)
 }
 
@@ -3527,5 +3587,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_missing_extends_refuses_symlink_dir_and_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let outside = unique_tmp("tsconfig_escape_outside");
+        let workdir = unique_tmp("tsconfig_escape_workdir");
+        let temp_root = unique_tmp("tsconfig_escape_temp");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(workdir.join("cfg")).unwrap();
+        std::fs::create_dir_all(workdir.join(".generated")).unwrap();
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join(".generated")).unwrap();
+
+        // Source configs exist legitimately in workdir.
+        std::fs::write(
+            workdir.join("cfg/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workdir.join(".generated/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+
+        // Case 1: temp_root/cfg is a symlink pointing outside temp_root.
+        symlink(&outside, temp_root.join("cfg")).unwrap();
+        // Case 2: temp_root/.generated/base.json is a dangling symlink pointing outside temp_root.
+        symlink(outside.join("dangling.json"), temp_root.join(".generated/base.json")).unwrap();
+
+        std::fs::write(
+            temp_root.join("tsconfig.json"),
+            r#"{"extends":["./cfg/base.json","./.generated/base.json"]}"#,
+        )
+        .unwrap();
+        std::fs::write(temp_root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        let copied = TsJsResolver::copy_missing_extends_from_workdir(
+            &temp_root,
+            &workdir,
+            &["src/index.ts".to_string()],
+        );
+        assert!(
+            copied.is_empty(),
+            "must refuse copying through symlinked dir or dangling symlink, got: {copied:?}"
+        );
+        assert!(
+            !outside.join("base.json").exists(),
+            "must never write through symlinked config directory outside temp_root"
+        );
+        assert!(
+            !outside.join("dangling.json").exists(),
+            "must never write through dangling symlink outside temp_root"
+        );
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&workdir);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

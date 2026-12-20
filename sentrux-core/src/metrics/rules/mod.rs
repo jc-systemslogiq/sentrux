@@ -956,6 +956,8 @@ fn push_repo_finding(
                 message: v.message,
                 target_file: None,
                 reason: None,
+                from_pattern: None,
+                to_pattern: None,
             }),
         });
     }
@@ -1061,6 +1063,8 @@ fn push_scoped_func_rule_findings(
                 message: format!("{}:{} ({}={}; max={})", f.file, f.func, metric_label, f.value, limit),
                 target_file: None,
                 reason: None,
+                from_pattern: None,
+                to_pattern: None,
             }),
         });
     }
@@ -1097,6 +1101,8 @@ fn push_file_lines_rule_findings(
                 message: format!("{} ({} lines; max={})", f.path, f.value, limit),
                 target_file: None,
                 reason: None,
+                from_pattern: None,
+                to_pattern: None,
             }),
         });
     }
@@ -1130,6 +1136,8 @@ fn push_god_file_rule_findings(
                 message: format!("{} (fan-out={})", f.path, f.value),
                 target_file: None,
                 reason: None,
+                from_pattern: None,
+                to_pattern: None,
             }),
         });
     }
@@ -1186,6 +1194,8 @@ fn push_layer_rule_findings(
                     ),
                     target_file: Some(edge.to_file.clone()),
                     reason: Some(reason),
+                    from_pattern: None,
+                    to_pattern: None,
                 }),
             });
         }
@@ -1228,6 +1238,8 @@ fn push_boundary_rule_findings(
                     message: format!("Boundary violation: {} imports {}{}", edge.from_file, edge.to_file, suffix),
                     target_file: Some(edge.to_file.clone()),
                     reason: (!boundary.reason.is_empty()).then_some(boundary.reason.clone()),
+                    from_pattern: Some(boundary.from.clone()),
+                    to_pattern: Some(boundary.to.clone()),
                 }),
             });
         }

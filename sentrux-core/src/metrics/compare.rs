@@ -260,7 +260,8 @@ pub fn compare_reports(
 
     let mut findings = Vec::new();
 
-    // 1. Cycles (new cycle or new edge inside an existing cycle group fails)
+    // 1. Cycles (new cycle group or existing group gaining a file fails;
+    //    new edges between files already in the same cycle group are reported without failing)
     compare_cycles(
         &filter_findings(&base.findings, FindingKind::Cycle),
         &filter_findings(&head.findings, FindingKind::Cycle),
@@ -268,15 +269,18 @@ pub fn compare_reports(
         &mut findings,
     );
 
-    // 2. File findings (new god file fails; hotspots and large files are advisory)
-    for (kind, fail_on_introduced) in [
-        (FindingKind::GodFile, true),
-        (FindingKind::Hotspot, false),
-        (FindingKind::LargeFile, false),
-    ] {
+    // 2. File findings (new god file fails unless covered by a departing god file with
+    //    same/higher fan-out; hotspots and large files are advisory)
+    compare_god_files(
+        &filter_findings(&base.findings, FindingKind::GodFile),
+        &filter_findings(&head.findings, FindingKind::GodFile),
+        renames,
+        &mut findings,
+    );
+    for kind in [FindingKind::Hotspot, FindingKind::LargeFile] {
         compare_file_findings(
             kind,
-            fail_on_introduced,
+            false,
             &filter_findings(&base.findings, kind),
             &filter_findings(&head.findings, kind),
             renames,
@@ -496,6 +500,84 @@ fn classify_file_pair(
     }
 }
 
+fn sort_file_findings(items: &mut [&Finding]) {
+    items.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.file.cmp(&b.file)));
+}
+
+/// Pair arriving god files against departing god files with the same or higher fan-out.
+/// Uses smallest-covering-donor matching (maximum cardinality on `base.value >= head.value`).
+fn pair_god_file_moves(
+    mut left: Vec<&Finding>,
+    mut arrived: Vec<&Finding>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    sort_file_findings(&mut left);
+    sort_file_findings(&mut arrived);
+
+    for h in arrived {
+        if let Some(idx) = left.iter().rposition(|b| b.value >= h.value) {
+            let b = left.remove(idx);
+            out.push(ComparedFinding {
+                kind: FindingKind::GodFile,
+                status: FindingStatus::Moved,
+                failing: false,
+                file: h.file.clone(),
+                base_file: Some(b.file.clone()),
+                qualified_symbol: None,
+                base_symbol: None,
+                start_line: None,
+                end_line: None,
+                base_value: Some(b.value),
+                head_value: Some(h.value),
+                threshold: h.threshold,
+                cycle: None,
+                new_cycle_edges: Vec::new(),
+                rule_violation: None,
+                reason: None,
+            });
+        } else if let Some(item) = classify_file_pair(FindingKind::GodFile, true, None, Some(h)) {
+            out.push(item);
+        }
+    }
+
+    for b in left {
+        if let Some(item) = classify_file_pair(FindingKind::GodFile, false, Some(b), None) {
+            out.push(item);
+        }
+    }
+}
+
+fn compare_god_files(
+    base: &[&Finding],
+    head: &[&Finding],
+    renames: &BTreeMap<String, String>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    let base_by_canon = index_file_findings_by_path(base, Some(renames));
+    let head_by_file = index_file_findings_by_path(head, None);
+    let all_keys: BTreeSet<String> = base_by_canon
+        .keys()
+        .chain(head_by_file.keys())
+        .cloned()
+        .collect();
+
+    let mut left = Vec::new();
+    let mut arrived = Vec::new();
+    for key in all_keys {
+        match (base_by_canon.get(&key).copied(), head_by_file.get(&key).copied()) {
+            (Some(b), Some(h)) => {
+                if let Some(item) = classify_file_pair(FindingKind::GodFile, false, Some(b), Some(h)) {
+                    out.push(item);
+                }
+            }
+            (Some(b), None) => left.push(b),
+            (None, Some(h)) => arrived.push(h),
+            (None, None) => {}
+        }
+    }
+    pair_god_file_moves(left, arrived, out);
+}
+
 fn compare_file_findings(
     kind: FindingKind,
     fail_on_introduced: bool,
@@ -523,7 +605,7 @@ fn compare_file_findings(
     }
 }
 
-// ── Function findings (3-step matching: same-file identity, cross-file move, surplus) ──
+// ── Function findings (3-step matching: same file+qualified, same file+bare, other file+bare) ──
 
 #[derive(Clone)]
 struct FuncItem<'a> {
@@ -591,7 +673,7 @@ fn group_func_items<'a>(
     groups
 }
 
-/// Step 1: per `(file, symbol)`, cancel equal values (multiset intersection).
+/// Cancel equal values within one key group (multiset intersection), returning unmatched remainders.
 fn cancel_unchanged_in_place<'a>(
     kind: FindingKind,
     mut b_items: Vec<FuncItem<'a>>,
@@ -629,7 +711,7 @@ fn cancel_unchanged_in_place<'a>(
     (b_rem, h_rem)
 }
 
-/// Step 2: per `(file, symbol)`, pair remaining items descending by value; surplus goes to Step 3.
+/// Pair remaining items within one key group descending by value; return unmatched surplus.
 fn pair_changed_in_place<'a>(
     kind: FindingKind,
     mut b_rem: Vec<FuncItem<'a>>,
@@ -637,9 +719,7 @@ fn pair_changed_in_place<'a>(
     is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
     failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
     out: &mut Vec<ComparedFinding>,
-    left_by_bare: &mut BTreeMap<String, Vec<FuncItem<'a>>>,
-    arrived_by_bare: &mut BTreeMap<String, Vec<FuncItem<'a>>>,
-) {
+) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
     sort_func_items(&mut b_rem);
     sort_func_items(&mut h_rem);
     let paired = b_rem.len().min(h_rem.len());
@@ -654,17 +734,13 @@ fn pair_changed_in_place<'a>(
         let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
         out.push(make_func_compared(kind, status, failing, Some(b_item.finding), Some(h_item.finding), reason));
     }
-    for item in b_rem.into_iter().skip(paired) {
-        let bare = bare_symbol(&item.symbol).to_string();
-        left_by_bare.entry(bare).or_default().push(item);
-    }
-    for item in h_rem.into_iter().skip(paired) {
-        let bare = bare_symbol(&item.symbol).to_string();
-        arrived_by_bare.entry(bare).or_default().push(item);
-    }
+    (
+        b_rem.into_iter().skip(paired).collect(),
+        h_rem.into_iter().skip(paired).collect(),
+    )
 }
 
-/// Step 3: per bare symbol across all files, pair surplus left and arrived descending.
+/// Step 3: per bare symbol across other files, pair surplus left and arrived descending.
 fn pair_moved_across_files<'a>(
     kind: FindingKind,
     mut left: Vec<FuncItem<'a>>,
@@ -701,6 +777,40 @@ fn pair_moved_across_files<'a>(
     }
 }
 
+/// Run in-place cancel + descending value pairing across grouped keys, returning surplus grouped by `next_key`.
+fn run_in_place_pass<'a, K: Ord + Clone>(
+    kind: FindingKind,
+    mut base_groups: BTreeMap<(String, String), Vec<FuncItem<'a>>>,
+    mut head_groups: BTreeMap<(String, String), Vec<FuncItem<'a>>>,
+    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
+    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    next_key: impl Fn(&str, &FuncItem<'a>) -> K,
+    out: &mut Vec<ComparedFinding>,
+) -> (BTreeMap<K, Vec<FuncItem<'a>>>, BTreeMap<K, Vec<FuncItem<'a>>>) {
+    let all_keys: BTreeSet<(String, String)> = base_groups
+        .keys()
+        .chain(head_groups.keys())
+        .cloned()
+        .collect();
+    let mut base_next: BTreeMap<K, Vec<FuncItem<'a>>> = BTreeMap::new();
+    let mut head_next: BTreeMap<K, Vec<FuncItem<'a>>> = BTreeMap::new();
+
+    for key in all_keys {
+        let canon_file = key.0.clone();
+        let b_items = base_groups.remove(&key).unwrap_or_default();
+        let h_items = head_groups.remove(&key).unwrap_or_default();
+        let (b_rem, h_rem) = cancel_unchanged_in_place(kind, b_items, h_items, is_failing, failure_reason, out);
+        let (b_surplus, h_surplus) = pair_changed_in_place(kind, b_rem, h_rem, is_failing, failure_reason, out);
+        for item in b_surplus {
+            base_next.entry(next_key(&canon_file, &item)).or_default().push(item);
+        }
+        for item in h_surplus {
+            head_next.entry(next_key(&canon_file, &item)).or_default().push(item);
+        }
+    }
+    (base_next, head_next)
+}
+
 fn compare_function_group(
     kind: FindingKind,
     base: &[&Finding],
@@ -710,24 +820,31 @@ fn compare_function_group(
     failure_reason: impl Fn(Option<&Finding>, &Finding) -> Option<String>,
     out: &mut Vec<ComparedFinding>,
 ) {
-    let mut base_groups = group_func_items(base, Some(renames));
-    let mut head_groups = group_func_items(head, None);
-    let all_keys: BTreeSet<(String, String)> = base_groups
-        .keys()
-        .chain(head_groups.keys())
-        .cloned()
-        .collect();
+    // Step 1: same canonical file and same qualified name.
+    let base_by_qual = group_func_items(base, Some(renames));
+    let head_by_qual = group_func_items(head, None);
+    let (base_by_file_bare, head_by_file_bare) = run_in_place_pass(
+        kind,
+        base_by_qual,
+        head_by_qual,
+        &is_failing,
+        &failure_reason,
+        |canon_file, item| (canon_file.to_string(), bare_symbol(&item.symbol).to_string()),
+        out,
+    );
 
-    let mut left_by_bare: BTreeMap<String, Vec<FuncItem<'_>>> = BTreeMap::new();
-    let mut arrived_by_bare: BTreeMap<String, Vec<FuncItem<'_>>> = BTreeMap::new();
+    // Step 2: for what is left, same canonical file and same bare name (e.g. enclosing class rename).
+    let (mut left_by_bare, mut arrived_by_bare) = run_in_place_pass(
+        kind,
+        base_by_file_bare,
+        head_by_file_bare,
+        &is_failing,
+        &failure_reason,
+        |_canon_file, item| bare_symbol(&item.symbol).to_string(),
+        out,
+    );
 
-    for key in all_keys {
-        let b_items = base_groups.remove(&key).unwrap_or_default();
-        let h_items = head_groups.remove(&key).unwrap_or_default();
-        let (b_rem, h_rem) = cancel_unchanged_in_place(kind, b_items, h_items, &is_failing, &failure_reason, out);
-        pair_changed_in_place(kind, b_rem, h_rem, &is_failing, &failure_reason, out, &mut left_by_bare, &mut arrived_by_bare);
-    }
-
+    // Step 3: only then, functions that left another file with the same bare name.
     let all_bare: BTreeSet<String> = left_by_bare
         .keys()
         .chain(arrived_by_bare.keys())
@@ -906,6 +1023,25 @@ fn make_cycle_compared(
     }
 }
 
+fn added_cycle_members(
+    hc: &CanonCycle<'_>,
+    base_cycles: &[CanonCycle<'_>],
+    overlapping: &[usize],
+) -> Vec<String> {
+    let best_bi = overlapping
+        .iter()
+        .copied()
+        .max_by_key(|&bi| {
+            let shared = hc.members.intersection(&base_cycles[bi].members).count();
+            (shared, base_cycles[bi].members.len())
+        })
+        .unwrap_or(overlapping[0]);
+    hc.members
+        .difference(&base_cycles[best_bi].members)
+        .cloned()
+        .collect()
+}
+
 fn evaluate_head_cycle(
     hc: &CanonCycle<'_>,
     base_cycles: &[CanonCycle<'_>],
@@ -937,7 +1073,6 @@ fn evaluate_head_cycle(
         base_member_count += base_cycles[bi].members.len();
         base_union_edges.extend(base_cycles[bi].edges.iter());
     }
-
     let new_edges: Vec<CycleEdge> = hc
         .edges
         .iter()
@@ -945,11 +1080,11 @@ fn evaluate_head_cycle(
         .cloned()
         .collect();
 
-    if !new_edges.is_empty() {
-        let edge_desc: Vec<String> = new_edges
-            .iter()
-            .map(|e| format!("{} -> {}", e.from, e.to))
-            .collect();
+    // Fails if an existing cycle group gained at least one file (including merging two SCCs).
+    let contained_in_single_base =
+        overlapping.len() == 1 && hc.members.is_subset(&base_cycles[overlapping[0]].members);
+    if !contained_in_single_base {
+        let added = added_cycle_members(hc, base_cycles, overlapping);
         return make_cycle_compared(
             FindingStatus::Worse,
             true,
@@ -958,20 +1093,33 @@ fn evaluate_head_cycle(
             Some(base_member_count),
             Some(hc.members.len()),
             new_edges,
-            Some(format!("new edge(s) inside existing cycle group: {}", edge_desc.join(", "))),
+            Some(format!("existing cycle group gained file(s): {}", added.join(", "))),
         );
     }
 
-    if overlapping.len() == 1
-        && base_cycles[overlapping[0]].members == hc.members
-        && base_cycles[overlapping[0]].edges == hc.edges
-    {
-        let bc = &base_cycles[overlapping[0]];
+    let bc = &base_cycles[overlapping[0]];
+    let base_file = (bc.finding.file != hc.finding.file).then(|| bc.finding.file.clone());
+
+    // A new edge between files already in the same cycle group is reported without failing.
+    if !new_edges.is_empty() {
+        return make_cycle_compared(
+            FindingStatus::Worse,
+            false,
+            hc.finding,
+            base_file,
+            Some(bc.members.len()),
+            Some(hc.members.len()),
+            new_edges,
+            None,
+        );
+    }
+
+    if bc.members == hc.members && bc.edges == hc.edges {
         return make_cycle_compared(
             FindingStatus::Unchanged,
             false,
             hc.finding,
-            (bc.finding.file != hc.finding.file).then(|| bc.finding.file.clone()),
+            base_file,
             Some(bc.members.len()),
             Some(hc.members.len()),
             Vec::new(),
@@ -983,8 +1131,8 @@ fn evaluate_head_cycle(
         FindingStatus::Better,
         false,
         hc.finding,
-        None,
-        Some(base_member_count),
+        base_file,
+        Some(bc.members.len()),
         Some(hc.members.len()),
         Vec::new(),
         None,
@@ -1075,8 +1223,13 @@ fn rule_severity(f: &Finding) -> Severity {
 struct PartitionedRules<'a> {
     edges: Vec<&'a Finding>,
     funcs: BTreeMap<String, Vec<&'a Finding>>,
+    god_files: BTreeMap<String, Vec<&'a Finding>>,
     files: Vec<&'a Finding>,
     repo: Vec<&'a Finding>,
+}
+
+fn is_god_file_rule(rule: &str) -> bool {
+    rule == "no_god_files" || rule.ends_with(".no_god_files")
 }
 
 fn partition_rule_violations<'a>(items: &[&'a Finding]) -> PartitionedRules<'a> {
@@ -1085,11 +1238,24 @@ fn partition_rule_violations<'a>(items: &[&'a Finding]) -> PartitionedRules<'a> 
         match rule_shape(f) {
             RuleShape::Edge => part.edges.push(f),
             RuleShape::Function => part.funcs.entry(rule_name(f).to_string()).or_default().push(f),
+            RuleShape::File if is_god_file_rule(rule_name(f)) => {
+                part.god_files.entry(rule_name(f).to_string()).or_default().push(f);
+            }
             RuleShape::File => part.files.push(f),
             RuleShape::Repo => part.repo.push(f),
         }
     }
     part
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RuleKey {
+    rule: String,
+    file: String,
+    target: String,
+    from_pattern: String,
+    to_pattern: String,
+    reason: String,
 }
 
 fn edge_rule_key(f: &Finding, renames: &BTreeMap<String, String>) -> RuleKey {
@@ -1098,13 +1264,118 @@ fn edge_rule_key(f: &Finding, renames: &BTreeMap<String, String>) -> RuleKey {
         .and_then(|d| d.target_file.as_deref())
         .map(|t| canon_path(t, renames).to_string())
         .unwrap_or_default();
-    let reason = rv.and_then(|d| d.reason.clone()).unwrap_or_default();
-    (
-        rule_name(f).to_string(),
-        canon_path(&f.file, renames).to_string(),
+    RuleKey {
+        rule: rule_name(f).to_string(),
+        file: canon_path(&f.file, renames).to_string(),
         target,
-        reason,
-    )
+        from_pattern: rv.and_then(|d| d.from_pattern.clone()).unwrap_or_default(),
+        to_pattern: rv.and_then(|d| d.to_pattern.clone()).unwrap_or_default(),
+        reason: rv.and_then(|d| d.reason.clone()).unwrap_or_default(),
+    }
+}
+
+fn file_rule_key(f: &Finding, renames: &BTreeMap<String, String>) -> RuleKey {
+    RuleKey {
+        rule: rule_name(f).to_string(),
+        file: canon_path(&f.file, renames).to_string(),
+        target: String::new(),
+        from_pattern: String::new(),
+        to_pattern: String::new(),
+        reason: String::new(),
+    }
+}
+
+fn repo_rule_key(f: &Finding, _renames: &BTreeMap<String, String>) -> RuleKey {
+    RuleKey {
+        rule: rule_name(f).to_string(),
+        file: String::new(),
+        target: String::new(),
+        from_pattern: String::new(),
+        to_pattern: String::new(),
+        reason: String::new(),
+    }
+}
+
+fn compare_god_file_rule_violations(
+    base_map: &mut BTreeMap<String, Vec<&Finding>>,
+    head_map: &mut BTreeMap<String, Vec<&Finding>>,
+    renames: &BTreeMap<String, String>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    let rules: BTreeSet<String> = base_map.keys().chain(head_map.keys()).cloned().collect();
+    for rule in rules {
+        let bf = base_map.remove(&rule).unwrap_or_default();
+        let hf = head_map.remove(&rule).unwrap_or_default();
+        let base_by_canon = index_file_findings_by_path(&bf, Some(renames));
+        let head_by_file = index_file_findings_by_path(&hf, None);
+        let all_paths: BTreeSet<String> = base_by_canon
+            .keys()
+            .chain(head_by_file.keys())
+            .cloned()
+            .collect();
+
+        let mut left = Vec::new();
+        let mut arrived = Vec::new();
+        for path in all_paths {
+            match (base_by_canon.get(&path).copied(), head_by_file.get(&path).copied()) {
+                (Some(b), Some(h)) => {
+                    let (status, failing) = classify_existing_rule_pair(b, h, true);
+                    let reason = failing
+                        .then(|| h.rule_violation.as_ref().map(|rv| format!("rules.toml violation upgraded to error [{}]: {}", rv.rule, rv.message)))
+                        .flatten();
+                    out.push(make_rule_compared(
+                        status,
+                        failing,
+                        h,
+                        (b.file != h.file).then(|| b.file.clone()),
+                        Some(b.value),
+                        Some(h.value),
+                        reason,
+                    ));
+                }
+                (Some(b), None) => left.push(b),
+                (None, Some(h)) => arrived.push(h),
+                (None, None) => {}
+            }
+        }
+        pair_god_file_rule_moves(left, arrived, out);
+    }
+}
+
+fn pair_god_file_rule_moves(
+    mut left: Vec<&Finding>,
+    mut arrived: Vec<&Finding>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    sort_file_findings(&mut left);
+    sort_file_findings(&mut arrived);
+    for h in arrived {
+        if let Some(idx) = left.iter().rposition(|b| b.value >= h.value) {
+            let b = left.remove(idx);
+            let sev_upgraded =
+                rule_severity(b) == Severity::Warning && rule_severity(h) == Severity::Error;
+            let reason = sev_upgraded
+                .then(|| h.rule_violation.as_ref().map(|rv| format!("rules.toml violation upgraded to error [{}]: {}", rv.rule, rv.message)))
+                .flatten();
+            out.push(make_rule_compared(
+                FindingStatus::Moved,
+                sev_upgraded,
+                h,
+                Some(b.file.clone()),
+                Some(b.value),
+                Some(h.value),
+                reason,
+            ));
+        } else {
+            let failing = rule_severity(h) == Severity::Error;
+            let tag = if failing { "violation" } else { "warning" };
+            let reason = h.rule_violation.as_ref().map(|rv| format!("new rules.toml {tag} [{}]: {}", rv.rule, rv.message));
+            out.push(make_rule_compared(FindingStatus::Introduced, failing, h, None, None, Some(h.value), reason));
+        }
+    }
+    for b in left {
+        out.push(make_rule_compared(FindingStatus::Resolved, false, b, None, Some(b.value), None, None));
+    }
 }
 
 fn compare_func_rule_violations(
@@ -1150,25 +1421,29 @@ fn compare_rule_violations(
 
     compare_keyed_rule_violations(&b.edges, &h.edges, edge_rule_key, renames, false, out);
     compare_func_rule_violations(&mut b.funcs, &mut h.funcs, renames, out);
-    compare_keyed_rule_violations(
-        &b.files,
-        &h.files,
-        |f, r| (rule_name(f).to_string(), canon_path(&f.file, r).to_string(), String::new(), String::new()),
-        renames,
-        true,
-        out,
-    );
-    compare_keyed_rule_violations(
-        &b.repo,
-        &h.repo,
-        |f, _| (rule_name(f).to_string(), String::new(), String::new(), String::new()),
-        renames,
-        true,
-        out,
-    );
+    compare_god_file_rule_violations(&mut b.god_files, &mut h.god_files, renames, out);
+    compare_keyed_rule_violations(&b.files, &h.files, file_rule_key, renames, true, out);
+    compare_keyed_rule_violations(&b.repo, &h.repo, repo_rule_key, renames, true, out);
 }
 
-type RuleKey = (String, String, String, String);
+fn index_rule_map<'a>(
+    items: &[&'a Finding],
+    key_fn: &impl Fn(&Finding, &BTreeMap<String, String>) -> RuleKey,
+    renames: &BTreeMap<String, String>,
+) -> BTreeMap<RuleKey, &'a Finding> {
+    let mut map: BTreeMap<RuleKey, &'a Finding> = BTreeMap::new();
+    for &f in items {
+        let key = key_fn(f, renames);
+        map.entry(key)
+            .and_modify(|existing| {
+                if rule_severity(f) == Severity::Error && rule_severity(existing) != Severity::Error {
+                    *existing = f;
+                }
+            })
+            .or_insert(f);
+    }
+    map
+}
 
 fn classify_existing_rule_pair(b: &Finding, h: &Finding, compare_values: bool) -> (FindingStatus, bool) {
     let sev_upgraded = rule_severity(b) == Severity::Warning && rule_severity(h) == Severity::Error;
@@ -1225,8 +1500,8 @@ fn compare_keyed_rule_violations(
     out: &mut Vec<ComparedFinding>,
 ) {
     let empty = BTreeMap::new();
-    let base_map: BTreeMap<RuleKey, &Finding> = base.iter().map(|&f| (key_fn(f, renames), f)).collect();
-    let head_map: BTreeMap<RuleKey, &Finding> = head.iter().map(|&f| (key_fn(f, &empty), f)).collect();
+    let base_map = index_rule_map(base, &key_fn, renames);
+    let head_map = index_rule_map(head, &key_fn, &empty);
     let all_keys: BTreeSet<RuleKey> = base_map.keys().chain(head_map.keys()).cloned().collect();
 
     for key in all_keys {
@@ -1307,6 +1582,11 @@ fn fmt_float_delta(before: f64, after: f64) -> String {
 }
 
 fn format_cycle_line(item: &ComparedFinding) -> String {
+    if item.failing {
+        if let Some(ref reason) = item.reason {
+            return format!("cycle ({}): {reason}", item.status.as_str());
+        }
+    }
     if !item.new_cycle_edges.is_empty() && item.status == FindingStatus::Worse {
         let edges: Vec<String> = item
             .new_cycle_edges
@@ -1333,6 +1613,11 @@ fn format_file_line(item: &ComparedFinding) -> String {
         FindingKind::Hotspot => "hotspot",
         _ => "large_file",
     };
+    if item.status == FindingStatus::Moved {
+        if let (Some(bf), Some(bv), Some(hv)) = (&item.base_file, item.base_value, item.head_value) {
+            return format!("{label} (moved): {bf} ({bv}) -> {} ({hv})", item.file);
+        }
+    }
     match (item.base_value, item.head_value) {
         (None, Some(hv)) => format!("{label} ({}): {} ({hv})", item.status.as_str(), item.file),
         (Some(bv), None) => format!("{label} ({}): {} (was {bv})", item.status.as_str(), item.file),
@@ -1357,7 +1642,10 @@ fn format_func_line(item: &ComparedFinding) -> String {
         }
         (_, None, Some(hv)) => format!("{kind_label} ({}): {}::{sym} ({metric}={hv}, threshold={})", item.status.as_str(), item.file, item.threshold),
         (_, Some(bv), None) => format!("{kind_label} ({}): {}::{sym} (was {metric}={bv})", item.status.as_str(), item.file),
-        (_, Some(bv), Some(hv)) => format!("{kind_label} ({}): {}::{sym} ({metric}={bv} -> {hv})", item.status.as_str(), item.file),
+        (_, Some(bv), Some(hv)) => match item.base_symbol.as_deref() {
+            Some(bs) if bs != sym => format!("{kind_label} ({}): {}::{bs} -> {sym} ({metric}={bv} -> {hv})", item.status.as_str(), item.file),
+            _ => format!("{kind_label} ({}): {}::{sym} ({metric}={bv} -> {hv})", item.status.as_str(), item.file),
+        },
         (_, None, None) => format!("{kind_label} ({}): {}::{sym}", item.status.as_str(), item.file),
     }
 }
@@ -1545,6 +1833,17 @@ mod tests {
     }
 
     fn boundary_violation(from: &str, to: &str, severity: Severity) -> Finding {
+        boundary_violation_with_patterns(from, to, "src/ui/**", "src/db/**", Some("no cross-layer import"), severity)
+    }
+
+    fn boundary_violation_with_patterns(
+        from: &str,
+        to: &str,
+        from_pattern: &str,
+        to_pattern: &str,
+        reason: Option<&str>,
+        severity: Severity,
+    ) -> Finding {
         Finding {
             kind: FindingKind::RuleViolation,
             file: from.into(),
@@ -1559,7 +1858,9 @@ mod tests {
                 severity,
                 message: format!("Boundary violation: {from} imports {to}"),
                 target_file: Some(to.into()),
-                reason: Some("no cross-layer import".into()),
+                reason: reason.map(String::from),
+                from_pattern: Some(from_pattern.into()),
+                to_pattern: Some(to_pattern.into()),
             }),
         }
     }
@@ -1655,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle_new_edge_inside_existing_scc_fails() {
+    fn cycle_new_edge_inside_existing_scc_reports_without_failing() {
         let base = report(vec![cycle_finding(
             &["src/a.ts", "src/b.ts", "src/c.ts"],
             &[
@@ -1664,7 +1965,7 @@ mod tests {
                 ("src/c.ts", "src/a.ts"),
             ],
         )]);
-        // Same 3-file SCC, but new internal edge a -> c added!
+        // Same 3-file SCC, new internal edge a -> c added between files already in the group.
         let head = report(vec![cycle_finding(
             &["src/a.ts", "src/b.ts", "src/c.ts"],
             &[
@@ -1676,17 +1977,177 @@ mod tests {
         )]);
 
         let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
-        assert!(!comp.passed);
-        assert_eq!(comp.failures.len(), 1);
-        assert_eq!(comp.failures[0].kind, FindingKind::Cycle);
-        assert_eq!(comp.failures[0].status, FindingStatus::Worse);
+        assert!(comp.passed, "new edge inside same cycle group must not fail: {:?}", comp.failures);
+        assert!(comp.failures.is_empty());
+        assert_eq!(comp.findings.len(), 1);
+        assert_eq!(comp.findings[0].kind, FindingKind::Cycle);
+        assert_eq!(comp.findings[0].status, FindingStatus::Worse);
+        assert!(!comp.findings[0].failing);
         assert_eq!(
-            comp.failures[0].new_cycle_edges,
+            comp.findings[0].new_cycle_edges,
             vec![CycleEdge {
                 from: "src/a.ts".into(),
                 to: "src/c.ts".into(),
             }]
         );
+    }
+
+    #[test]
+    fn cycle_existing_group_gaining_file_fails() {
+        // Existing 2-file SCC {a, b} gains file c -> fails.
+        let base = report(vec![cycle_finding(
+            &["src/a.ts", "src/b.ts"],
+            &[("src/a.ts", "src/b.ts"), ("src/b.ts", "src/a.ts")],
+        )]);
+        let head = report(vec![cycle_finding(
+            &["src/a.ts", "src/b.ts", "src/c.ts"],
+            &[
+                ("src/a.ts", "src/b.ts"),
+                ("src/b.ts", "src/c.ts"),
+                ("src/c.ts", "src/a.ts"),
+            ],
+        )]);
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp.passed);
+        assert_eq!(comp.failures.len(), 1);
+        assert_eq!(comp.failures[0].kind, FindingKind::Cycle);
+        assert_eq!(comp.failures[0].status, FindingStatus::Worse);
+        assert!(comp.failures[0].reason.as_deref().unwrap().contains("src/c.ts"));
+    }
+
+    #[test]
+    fn class_rename_with_rising_cc_fails_even_if_another_file_drops_higher_cc() {
+        // OldSvc::handle (18) in svc.ts is renamed to NewSvc::handle (20) in svc.ts,
+        // while Other::handle (25) leaves other.ts. Step 2 pairs same-file bare name
+        // before Step 3 cross-file cover, so svc.ts MUST fail as worse (18 -> 20).
+        let base = report(vec![
+            complex_fn("src/svc.ts", "OldSvc::handle", 18),
+            complex_fn("src/other.ts", "Other::handle", 25),
+        ]);
+        let head = report(vec![complex_fn("src/svc.ts", "NewSvc::handle", 20)]);
+
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp.passed, "class rename with rising CC must fail");
+        assert_eq!(comp.failures.len(), 1);
+        assert_eq!(comp.failures[0].status, FindingStatus::Worse);
+        assert_eq!(comp.failures[0].file, "src/svc.ts");
+        assert_eq!(comp.failures[0].base_symbol.as_deref(), Some("OldSvc::handle"));
+        assert_eq!(comp.failures[0].qualified_symbol.as_deref(), Some("NewSvc::handle"));
+        assert_eq!(comp.failures[0].base_value, Some(18));
+        assert_eq!(comp.failures[0].head_value, Some(20));
+    }
+
+    #[test]
+    fn same_named_methods_swapping_values_in_same_file_are_told_apart() {
+        let base = report(vec![
+            complex_fn("src/svc.ts", "Alpha::run", 22),
+            complex_fn("src/svc.ts", "Beta::run", 18),
+        ]);
+        let head = report(vec![
+            complex_fn("src/svc.ts", "Alpha::run", 18),
+            complex_fn("src/svc.ts", "Beta::run", 22),
+        ]);
+
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp.passed, "swapped methods must still catch Beta::run worsening 18 -> 22");
+        assert_eq!(comp.failures.len(), 1);
+        assert_eq!(comp.failures[0].qualified_symbol.as_deref(), Some("Beta::run"));
+        assert_eq!(comp.failures[0].status, FindingStatus::Worse);
+        assert_eq!(comp.counts.better, 1);
+    }
+
+    #[test]
+    fn boundary_rule_key_includes_from_to_patterns_so_error_not_hidden_by_warning() {
+        // Existing warning rule `src/ui/** -> src/db/**` on edge admin.ts -> secret.ts;
+        // head adds a stricter error rule `src/ui/admin/** -> src/db/secret.ts` on the
+        // exact same edge with the same (empty) reason. Error MUST NOT be hidden!
+        let warn_base = boundary_violation_with_patterns(
+            "src/ui/admin.ts",
+            "src/db/secret.ts",
+            "src/ui/**",
+            "src/db/**",
+            None,
+            Severity::Warning,
+        );
+        let warn_head = warn_base.clone();
+        let err_head = boundary_violation_with_patterns(
+            "src/ui/admin.ts",
+            "src/db/secret.ts",
+            "src/ui/admin*",
+            "src/db/secret.ts",
+            None,
+            Severity::Error,
+        );
+
+        let base = report(vec![warn_base]);
+        // Put error BEFORE warning to ensure order never lets warning overwrite error.
+        let head = report(vec![err_head, warn_head]);
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp.passed, "new error boundary rule on same edge as warning must fail");
+        assert_eq!(comp.failures.len(), 1);
+        assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+        assert_eq!(
+            comp.failures[0].rule_violation.as_ref().unwrap().from_pattern.as_deref(),
+            Some("src/ui/admin*")
+        );
+    }
+
+    #[test]
+    fn god_file_covered_by_departing_equal_or_higher_fanout_moves_and_higher_fails() {
+        // 1. Departing god file (fan-out=20) covers arriving god file (fan-out=18) -> moved, PASS.
+        let base = report(vec![god_file("src/old_hub.ts", 20)]);
+        let head = report(vec![god_file("src/new_hub.ts", 18)]);
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(comp.passed, "covered god file move must pass: {:?}", comp.failures);
+        assert_eq!(comp.counts.moved, 1);
+        assert_eq!(comp.findings[0].status, FindingStatus::Moved);
+        assert_eq!(comp.findings[0].base_file.as_deref(), Some("src/old_hub.ts"));
+        assert_eq!(comp.findings[0].file, "src/new_hub.ts");
+        assert_eq!(comp.findings[0].base_value, Some(20));
+        assert_eq!(comp.findings[0].head_value, Some(18));
+
+        // 2. Departing god file (fan-out=18) cannot cover arriving god file (fan-out=20) -> FAIL.
+        let base2 = report(vec![god_file("src/old_hub.ts", 18)]);
+        let head2 = report(vec![god_file("src/new_hub.ts", 20)]);
+        let comp2 = compare_reports(&base2, &head2, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!comp2.passed, "arriving god file with higher fan-out than departing must fail");
+        assert_eq!(comp2.failures.len(), 1);
+        assert_eq!(comp2.failures[0].status, FindingStatus::Introduced);
+        assert_eq!(comp2.failures[0].file, "src/new_hub.ts");
+        assert_eq!(comp2.counts.resolved, 1);
+    }
+
+    #[test]
+    fn only_new_rules_toml_errors_fail_not_inherited_errors() {
+        let fn_rule = |file: &str, sym: &str, lines: usize| Finding {
+            kind: FindingKind::RuleViolation,
+            file: file.into(),
+            qualified_symbol: Some(sym.into()),
+            start_line: Some(1),
+            end_line: Some(lines as u32),
+            value: lines,
+            threshold: 100,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule: "max_fn_lines".into(),
+                severity: Severity::Error,
+                message: format!("{file}:{sym} (lines={lines}; max=100)"),
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        };
+        let base = report(vec![
+            boundary_violation("src/ui/a.ts", "src/db/b.ts", Severity::Error),
+            fn_rule("src/big.ts", "work", 110),
+        ]);
+        let head = report(vec![
+            boundary_violation("src/ui/a.ts", "src/db/b.ts", Severity::Error),
+            fn_rule("src/big.ts", "work", 120),
+        ]);
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(comp.passed, "inherited rules.toml errors must not fail: {:?}", comp.failures);
     }
 
     #[test]

@@ -84,7 +84,7 @@ sentrux diagnostics . --format json  # machine-readable agent diagnostics
 sentrux file-detail . src/main.rs --format json  # focused file metrics
 ```
 
-For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md). In JSON output (`sentrux debt --format json` and `sentrux diagnostics --format json`), the `findings` list includes every un-merged finding across `cycle`, `god_file`, `hotspot`, `large_file`, `complex_function`, `long_function`, `cog_complex_function`, `high_param_function`, and `rule_violation`; dead functions and duplicate groups are intentionally omitted from `findings`. `compare` and `compare-reports` exit `0` on pass, `1` on regression (new/worse complex function, new cycle, new edge inside an existing cycle group, new god file, or new `rules.toml` error violation), and `2` when comparison cannot run.
+For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md). In JSON output (`sentrux debt --format json` and `sentrux diagnostics --format json`), the `findings` list includes every un-merged finding across `cycle`, `god_file`, `hotspot`, `large_file`, `complex_function`, `long_function`, `cog_complex_function`, `high_param_function`, and `rule_violation`; dead functions and duplicate groups are intentionally omitted from `findings`. `compare` and `compare-reports` exit `0` on pass, `1` on regression (new/worse complex function, new cycle group or existing cycle group gaining a file, new god file not covered by a departing god file of equal or higher fan-out, or new `rules.toml` error violation), and `2` when comparison cannot run.
 
 **Connect to your AI agent (optional)**
 

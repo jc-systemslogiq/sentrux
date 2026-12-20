@@ -323,12 +323,12 @@ pub fn run() -> eframe::Result<()> {
 
     // Sync embedded plugin configs locally without any network access.
     // Grammar binaries are never downloaded automatically at startup or during a scan.
-    // Skip implicit sync for `plugin remove` and explicit `plugin sync`.
+    // Skip implicit sync for `plugin remove`, explicit `plugin sync`, and pure `compare-reports`.
     let skip_implicit_sync = matches!(
         cli.command,
         Some(Command::Plugin {
             action: PluginAction::Remove { .. } | PluginAction::Sync
-        })
+        }) | Some(Command::CompareReports { .. })
     );
     if !skip_implicit_sync {
         sentrux_core::analysis::plugin::sync_embedded_plugins();

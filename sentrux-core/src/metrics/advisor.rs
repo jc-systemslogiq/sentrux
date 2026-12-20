@@ -59,6 +59,12 @@ pub struct RuleViolationDetail {
     /// Optional rule reason or sub-identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Source glob pattern for `boundary` rules (part of the rule identity key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_pattern: Option<String>,
+    /// Target glob pattern for `boundary` rules (part of the rule identity key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_pattern: Option<String>,
 }
 
 /// A single un-merged, un-truncated structural finding for machine comparison across runs.
