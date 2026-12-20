@@ -10,6 +10,9 @@
 //! When a materialized commit copy is missing a generated `tsconfig.json` that a
 //! config extends, it is copied from the working tree when present there and
 //! reported in the output.
+//!
+//! A change that restores an earlier state passes even when it makes findings
+//! worse, so a rollback is never blocked: see `find_restored_commit`.
 
 use crate::analysis::resolver::tsconfig::TsJsResolver;
 use crate::analysis::scanner::common::{
@@ -21,13 +24,16 @@ use crate::metrics::compare::{
     compare_reports, ComparableReport, CompareReport, CopiedTsConfig,
 };
 use crate::metrics::rules::{RulesConfig, RulesLoadError};
-use git2::{DiffFindOptions, DiffOptions, ObjectType, Repository, Tree, TreeWalkMode, TreeWalkResult};
+use git2::{Commit, DiffFindOptions, DiffOptions, ObjectType, Repository, Tree, TreeWalkMode, TreeWalkResult};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How far back from base a restored state may lie.
+const RESTORE_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -91,6 +97,7 @@ struct ResolvedGitTargets<'repo> {
     worktree_scan_root: Option<PathBuf>,
     base_full_tree: Tree<'repo>,
     base_subtree: Tree<'repo>,
+    base_commit: Option<Commit<'repo>>,
     base_label: String,
     head_full_tree: Option<Tree<'repo>>,
     head_subtree: Option<Tree<'repo>>,
@@ -135,6 +142,7 @@ fn resolve_git_targets<'repo>(
         worktree_scan_root,
         base_full_tree,
         base_subtree,
+        base_commit: base_obj.peel_to_commit().ok(),
         base_label,
         head_full_tree,
         head_subtree,
@@ -263,7 +271,81 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     .map_err(|e| e.to_string())?;
     result.working_tree_tsconfigs = working_tree_tsconfigs;
     result.notices = notices;
+    if !result.passed {
+        result.restores = find_restored_commit(&repo, &targets, &mut result.notices)?;
+        result.passed = result.restores.is_some();
+    }
     Ok(result)
+}
+
+/// The earlier commit that head restores: every file that differs between base
+/// and head is in head exactly as it was in that one commit. Only the first-parent
+/// history of base within `RESTORE_WINDOW_SECS` counts.
+fn find_restored_commit(
+    repo: &Repository,
+    targets: &ResolvedGitTargets,
+    notices: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    let Some(base) = &targets.base_commit else {
+        return Ok(None);
+    };
+    let Some(head_tree) = &targets.head_subtree else {
+        notices.push("commit the change first to have an exact restore recognised".to_string());
+        return Ok(None);
+    };
+    let changed = changed_entries(repo, &targets.base_subtree, head_tree)?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let oldest = base.time().seconds() - RESTORE_WINDOW_SECS;
+    let mut commit = base.clone();
+    while let Ok(parent) = commit.parent(0) {
+        commit = parent;
+        if commit.time().seconds() < oldest {
+            return Ok(None);
+        }
+        let full = commit
+            .tree()
+            .map_err(|e| format!("failed to read the tree of {}: {e}", commit.id()))?;
+        let Ok(tree) = subtree_at_prefix(repo, &full, &targets.subprefix, "history") else {
+            continue;
+        };
+        if changed.iter().all(|(path, entry)| tree_entry(&tree, path) == *entry) {
+            return Ok(Some(short_id(commit.as_object())));
+        }
+    }
+    if repo.is_shallow() {
+        notices.push(format!(
+            "the git history ends at {}: an exact restore of an older commit is not recognised",
+            short_id(commit.as_object())
+        ));
+    }
+    Ok(None)
+}
+
+type EntryId = Option<(git2::Oid, i32)>;
+
+fn tree_entry(tree: &Tree<'_>, path: &Path) -> EntryId {
+    tree.get_path(path).ok().map(|e| (e.id(), e.filemode()))
+}
+
+/// Each path that differs between the two trees, with its entry in `head`.
+fn changed_entries(
+    repo: &Repository,
+    base: &Tree<'_>,
+    head: &Tree<'_>,
+) -> Result<Vec<(PathBuf, EntryId)>, String> {
+    let diff = repo
+        .diff_tree_to_tree(Some(base), Some(head), None)
+        .map_err(|e| format!("git diff failed: {e}"))?;
+    Ok(diff
+        .deltas()
+        .filter_map(|d| d.new_file().path().or_else(|| d.old_file().path()).map(Path::to_path_buf))
+        .map(|path| {
+            let entry = tree_entry(head, &path);
+            (path, entry)
+        })
+        .collect())
 }
 
 /// The exclude list for both sides: base's, or head's when base has no `.sentrux/`.
@@ -369,15 +451,15 @@ fn subtree_at_prefix<'repo>(
         .map_err(|e| format!("failed to read subtree '{subprefix}' in '{ref_name}': {e}"))
 }
 
-fn format_ref_label(repo: &Repository, obj: &git2::Object<'_>, raw_ref: &str) -> String {
-    let short = obj
-        .short_id()
+fn short_id(obj: &git2::Object<'_>) -> String {
+    obj.short_id()
         .ok()
         .and_then(|buf| buf.as_str().map(String::from))
-        .unwrap_or_else(|| {
-            let full = obj.id().to_string();
-            full.chars().take(7).collect()
-        });
+        .unwrap_or_else(|| obj.id().to_string().chars().take(7).collect())
+}
+
+fn format_ref_label(repo: &Repository, obj: &git2::Object<'_>, raw_ref: &str) -> String {
+    let short = short_id(obj);
     let _ = repo;
     if raw_ref == short || raw_ref.starts_with(&short) {
         short

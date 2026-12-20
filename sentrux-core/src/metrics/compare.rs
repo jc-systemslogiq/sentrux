@@ -190,6 +190,10 @@ pub struct CompareReport {
     pub analyzer_commit: String,
     pub excludes: Vec<String>,
     pub passed: bool,
+    /// The earlier commit that head restores exactly. Such a change passes
+    /// although `failures` is not empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restores: Option<String>,
     pub base_label: String,
     pub head_label: String,
     pub base_summary: AdviceSummary,
@@ -359,6 +363,7 @@ pub fn compare_reports(
         analyzer_commit: head.analyzer_commit.clone(),
         excludes,
         passed: failures.is_empty(),
+        restores: None,
         base_label: base_label.to_string(),
         head_label: head_label.to_string(),
         base_summary: base.summary.clone(),
@@ -1799,7 +1804,13 @@ pub fn format_compare_text(report: &CompareReport) -> String {
 
     if !report.failures.is_empty() {
         lines.push(String::new());
-        lines.push(format!("Failures ({}):", report.failures.len()));
+        lines.push(match &report.restores {
+            Some(commit) => format!(
+                "Passes because it restores {commit} exactly. Worse again ({}):",
+                report.failures.len()
+            ),
+            None => format!("Failures ({}):", report.failures.len()),
+        });
         for item in &report.failures {
             lines.push(format!("  - {}", format_finding_line(item)));
         }
