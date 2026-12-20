@@ -34,7 +34,8 @@ pub(crate) fn do_scan(root: &Path) -> Result<(Snapshot, metrics::HealthReport, a
         None, // MCP scans are not cancellable
     ).map_err(|e| format!("Scan failed: {e}"))?;
     let arch_report = arch::compute_arch(&result.snapshot);
-    let health = metrics::compute_health(&result.snapshot);
+    let rules_cfg = metrics::rules::RulesConfig::try_load(root);
+    let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     Ok((result.snapshot, health, arch_report))
 }
 

@@ -4,7 +4,7 @@
 //! dependency graphs plus entry-point detection and execution depth.
 //! Import resolution uses oxc_resolver for JS/TS and suffix-index for others.
 
-use super::entry_points::{compute_exec_depth, detect_entry_points};
+use super::entry_points::{compute_exec_depth, detect_entry_points_with_root};
 use super::resolver::suffix::resolve_path_imports_detailed;
 use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImport};
 use crate::core::types::{CallEdge, EntryPoint, FileNode, ImportEdge, ImportSite, InheritEdge};
@@ -76,7 +76,7 @@ pub fn build_graphs_with_sites(
     let runtime_import_targets = build_import_target_index(&import_edges, true);
     let call_edges = compute_call_edges(files, &lang_map, &func_map, &class_map, &runtime_import_targets, max_call_targets);
     let inherit_edges = compute_inherit_edges(files, &lang_map, &class_map, &all_import_targets);
-    let entry_points = collect_entry_points(files);
+    let entry_points = collect_entry_points(files, scan_root);
     let runtime_edges: Vec<ImportEdge> = import_edges
         .iter()
         .filter(|e| !e.kind.is_type_only())
@@ -180,11 +180,11 @@ fn dedup_import_edges(import_edges: &mut Vec<ImportEdge>) {
 }
 
 /// Detect entry points across all non-directory files.
-fn collect_entry_points(files: &[&FileNode]) -> Vec<EntryPoint> {
+fn collect_entry_points(files: &[&FileNode], scan_root: Option<&Path>) -> Vec<EntryPoint> {
     let mut entry_points = Vec::new();
     for &file in files {
         if !file.is_dir {
-            entry_points.extend(detect_entry_points(file));
+            entry_points.extend(detect_entry_points_with_root(file, scan_root));
         }
     }
     entry_points

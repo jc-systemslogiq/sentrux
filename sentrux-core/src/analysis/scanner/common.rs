@@ -457,11 +457,15 @@ impl ScanCoverage {
 }
 
 /// Optional scan behavior flags.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     /// When true, only scan git-tracked files (`git ls-files -z`).
     /// When false (default), include untracked files not ignored by git.
     pub tracked_only: bool,
+    /// Optional override for project exclude patterns (instead of reading `<root>/.sentrux/{exclude,ignore}`).
+    pub exclude_overrides: Option<Vec<String>>,
+    /// Optional explicit list of repo-relative file paths to scan (for materialized git trees).
+    pub explicit_files: Option<Vec<String>>,
 }
 
 /// Normalize a path to forward slashes. Called at every entry point where
@@ -495,6 +499,8 @@ pub struct ScanResult {
     pub coverage: ScanCoverage,
     /// Internal imports (relative, alias, workspace) that resolved to nothing
     pub unresolved_internal: Vec<UnresolvedImport>,
+    /// Canonicalized project exclude patterns applied during this scan
+    pub excludes: Vec<String>,
 }
 
 /// Resource limits for scanning — always passed together across scan functions.
@@ -636,6 +642,23 @@ pub(crate) fn should_ignore_file(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Normalize, sort, and deduplicate a list of exclude patterns into canonical form.
+pub fn canonicalize_excludes(patterns: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = patterns
+        .into_iter()
+        .map(|p| normalize_exclude_pattern(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Load and canonicalize project-local scan exclusions from `.sentrux/exclude` and `.sentrux/ignore`.
+pub fn load_project_excludes_canonical(root: &Path) -> Vec<String> {
+    canonicalize_excludes(load_project_excludes(root))
 }
 
 /// Load project-local scan exclusions.

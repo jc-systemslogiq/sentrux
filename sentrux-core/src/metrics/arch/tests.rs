@@ -199,6 +199,7 @@ fn baseline_detects_degradation() {
         dead_functions: vec![],
         long_files: vec![],
         all_function_ccs: vec![],
+        all_function_cogs: vec![],
         all_function_lines: vec![],
         all_file_lines: vec![],
         god_file_ratio: 0.05,

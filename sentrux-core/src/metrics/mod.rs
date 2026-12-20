@@ -14,6 +14,7 @@ pub mod evo;      // evo/mod.rs + git_walker.rs
 pub mod rules;    // rules/mod.rs + checks.rs
 
 // ── Flat modules (remain at metrics root) ──
+pub mod compare;
 pub mod cross_validation; // FREE: compression-based quality cross-check
 pub mod cycles;
 pub mod dsm;
@@ -94,15 +95,41 @@ fn fan_in_threshold_for_path(path: &str) -> usize {
     crate::analysis::lang_registry::profile(&lang).thresholds.fan_in
 }
 
-/// Detect god files: files with fan-out exceeding per-language FAN_OUT threshold.
-/// Entry-point files are excluded (they legitimately import many modules).
+/// Minimum file line count for a high-fan-out file to qualify as a god file (`lines > 300`).
+pub const GOD_FILE_MIN_LINES: u32 = 300;
+/// Minimum function cyclomatic complexity for a high-fan-out file to qualify as a god file (`cc > 15`).
+pub const GOD_FILE_MIN_FUNC_CC: u32 = 15;
+
+fn is_large_or_complex_for_god_file(file: &FileNode) -> bool {
+    if file.lines > GOD_FILE_MIN_LINES {
+        return true;
+    }
+    file.sa
+        .as_ref()
+        .and_then(|sa| sa.functions.as_ref())
+        .is_some_and(|fns| {
+            fns.iter()
+                .any(|f| f.cc.is_some_and(|cc| cc > GOD_FILE_MIN_FUNC_CC))
+        })
+}
+
+/// Detect god files: files with fan-out exceeding per-language FAN_OUT threshold
+/// that are also large (`lines > 300`) or complex (any function with `cc > 15`).
+/// Entry-point files, package index files, and configured `[roles] composition_roots`
+/// are excluded.
 fn detect_god_files(
+    files: &[&FileNode],
     fan_out: &HashMap<String, usize>,
     entry_points: &[EntryPoint],
+    roles: Option<&rules::RolesConfig>,
 ) -> Vec<FileMetric> {
     let entry_file_set: HashSet<&str> = entry_points
         .iter()
         .map(|ep| ep.file.as_str())
+        .collect();
+    let file_map: HashMap<&str, &FileNode> = files
+        .iter()
+        .map(|f| (f.path.as_str(), *f))
         .collect();
     let mut v: Vec<FileMetric> = fan_out
         .iter()
@@ -111,6 +138,10 @@ fn detect_god_files(
             if count > threshold
                 && !entry_file_set.contains(path.as_str())
                 && !is_package_index_for_path(path)
+                && !roles.is_some_and(|r| r.is_composition_root(path))
+                && file_map
+                    .get(path.as_str())
+                    .is_some_and(|f| is_large_or_complex_for_god_file(f))
             {
                 Some(FileMetric { path: path.clone(), value: count, threshold })
             } else {
@@ -274,6 +305,11 @@ fn collect_per_function_metrics(
 /// Collect ALL function cyclomatic complexities (unfiltered, for rules engine).
 fn collect_all_function_ccs(files: &[&FileNode]) -> Vec<FuncMetric> {
     collect_functions_exceeding(files, |_file, f| f.cc.map(|cc| (cc, 0)))
+}
+
+/// Collect ALL function cognitive complexities (unfiltered, for rules engine).
+fn collect_all_function_cogs(files: &[&FileNode]) -> Vec<FuncMetric> {
+    collect_functions_exceeding(files, |_file, f| f.cog.map(|cog| (cog, 0)))
 }
 
 /// Collect ALL function line counts (unfiltered, for rules engine).
@@ -568,9 +604,10 @@ fn compute_file_metrics(
     import_edges: &[ImportEdge],
     call_edges: &[crate::core::types::CallEdge],
     entry_points: &[EntryPoint],
+    roles: Option<&rules::RolesConfig>,
 ) -> FileMetrics {
     let (fan_out, fan_in) = compute_fan_maps(import_edges, call_edges);
-    let god_files = detect_god_files(&fan_out, entry_points);
+    let god_files = detect_god_files(files, &fan_out, entry_points, roles);
     let hotspot_files = detect_hotspot_files(&fan_in, &fan_out);
     let most_unstable = compute_instability(import_edges, &fan_out, &fan_in);
     let (complex_functions, long_functions) = collect_per_function_metrics(files);
@@ -641,6 +678,15 @@ fn compute_module_metrics(
 /// Quality signal is derived from root causes (modularity, cycles, depth,
 /// complexity equality, redundancy).
 pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
+    compute_health_with_rules(snapshot, None)
+}
+
+/// Compute a comprehensive code health report, honoring optional `.sentrux/rules.toml`
+/// role exemptions (e.g. `[roles] composition_roots` for god-file detection).
+pub fn compute_health_with_rules(
+    snapshot: &Snapshot,
+    rules_config: Option<&rules::RulesConfig>,
+) -> HealthReport {
     let files = crate::core::snapshot::flatten_files_ref(&snapshot.root);
     // Filter mod-declaration edges once at the top. `pub mod foo;` is structural
     // containment, not a functional dependency — consistent across ALL metrics.
@@ -650,20 +696,18 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         .collect();
     // Runtime dependency edges exclude compile-time type-only imports.
     let runtime_edges: Vec<ImportEdge> = dep_edges.iter()
-        .filter(|e| !e.kind.is_type_only())
+        .filter(|e| cycles::is_cycle_edge(e))
         .cloned()
         .collect();
-    let type_only_edges: Vec<ImportEdge> = dep_edges.iter()
-        .filter(|e| e.kind.is_type_only())
-        .cloned()
-        .collect();
-    let type_cycles = cycles::detect_cycles_detailed(&type_only_edges);
+    let type_cycles = cycles::detect_type_cycles_detailed(&dep_edges);
 
-    let fm = compute_file_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points);
+    let roles = rules_config.map(|c| &c.roles);
+    let fm = compute_file_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points, roles);
     let mm = compute_module_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points);
 
     // Raw unfiltered data for rules engine (user thresholds may be stricter than hardcoded ones)
     let all_function_ccs = collect_all_function_ccs(&files);
+    let all_function_cogs = collect_all_function_cogs(&files);
     let all_function_lines = collect_all_function_lines(&files);
     let all_file_lines = collect_all_file_lines(&files);
 
@@ -708,6 +752,7 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         dead_functions: fm.dead_functions,
         long_files: fm.long_files,
         all_function_ccs,
+        all_function_cogs,
         all_function_lines,
         all_file_lines,
         god_file_ratio: fm.god_ratio,

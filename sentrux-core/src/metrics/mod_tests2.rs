@@ -159,7 +159,9 @@ mod tests {
     fn god_file_ratio_scales_with_project_size() {
         let make_project = |extra_files: usize| -> HealthReport {
             let mut edges = Vec::new();
-            let mut files_vec = vec![file("src/god.rs")];
+            let mut god = file("src/god.rs");
+            god.lines = 350;
+            let mut files_vec = vec![god];
             for i in 0..20 {
                 let target = format!("src/dep{}.rs", i);
                 edges.push(edge("src/god.rs", &target));

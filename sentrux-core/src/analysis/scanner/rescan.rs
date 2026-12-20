@@ -393,6 +393,7 @@ fn build_snapshot_with_graphs(
         },
         coverage: super::common::ScanCoverage::default(),
         unresolved_internal: Vec::new(),
+        excludes: super::common::load_project_excludes_canonical(root),
     })
 }
 

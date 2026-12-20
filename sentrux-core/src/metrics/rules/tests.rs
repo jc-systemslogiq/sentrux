@@ -599,8 +599,8 @@ max_cc = 25
             path: "src/big.py".into(),
             name: "big.py".into(),
             is_dir: false,
-            lines: 250,
-            logic: 200,
+            lines: 350,
+            logic: 300,
             comments: 20,
             blanks: 30,
             funcs: 1,
@@ -633,7 +633,7 @@ max_cc = 25
             children: None,
         };
         let mut rs_file = file("src/god.rs");
-        rs_file.lines = 250;
+        rs_file.lines = 350;
 
         // Make both src/big.py and src/god.rs god files (> 15 fan-out).
         let mut edges = Vec::new();
@@ -929,12 +929,12 @@ reason = "soft boundary"
 
         let mut edges = Vec::new();
         let mut files = vec![
-            make_heavy("src/App.tsx", 12, 45, 220),
-            make_heavy("src/Legacy.jsx", 14, 55, 260),
+            make_heavy("src/View.tsx", 12, 45, 320),
+            make_heavy("src/Legacy.jsx", 14, 55, 360),
         ];
         for i in 0..17 {
             let dep = format!("src/dep{i}.ts");
-            edges.push(edge("src/App.tsx", &dep));
+            edges.push(edge("src/View.tsx", &dep));
             edges.push(edge("src/Legacy.jsx", &dep));
             let mut dep_file = file(&dep);
             dep_file.lang = "typescript".into();
@@ -957,13 +957,13 @@ no_god_files = true
 
 [language.typescript.constraints]
 max_cc = 10
-max_file_lines = 200
+max_file_lines = 300
 max_fn_lines = 40
 severity = "warning"
 
 [language.javascript.constraints]
 max_cc = 12
-max_file_lines = 250
+max_file_lines = 350
 max_fn_lines = 50
 no_god_files = false
 severity = "warning"
@@ -985,11 +985,11 @@ severity = "warning"
                 .violations
                 .iter()
                 .find(|v| v.rule == rule)
-                .unwrap_or_else(|| panic!("expected {rule} for App.tsx: {:?}", res1.violations));
+                .unwrap_or_else(|| panic!("expected {rule} for View.tsx: {:?}", res1.violations));
             assert_eq!(v.severity, Severity::Warning);
             assert!(
-                v.files.iter().all(|f| f.contains("App.tsx")),
-                "{rule} should match only App.tsx: {:?}",
+                v.files.iter().all(|f| f.contains("View.tsx")),
+                "{rule} should match only View.tsx: {:?}",
                 v.files
             );
         }
@@ -1047,7 +1047,7 @@ severity = "error"
             .unwrap_or_else(|| panic!("expected language.tsx.max_cc: {:?}", res2.violations));
         assert_eq!(tsx_cc.severity, Severity::Error);
         assert_eq!(tsx_cc.files.len(), 1);
-        assert!(tsx_cc.files[0].contains("Legacy.jsx"), "App.tsx (cc=12 <= 13) must pass under tsx override: {:?}", tsx_cc.files);
+        assert!(tsx_cc.files[0].contains("Legacy.jsx"), "View.tsx (cc=12 <= 13) must pass under tsx override: {:?}", tsx_cc.files);
         assert!(
             !res2.violations.iter().any(|v| v.rule == "language.typescript.max_cc" || v.rule == "language.javascript.max_cc"),
             "explicit tsx max_cc must supersede both typescript and javascript max_cc: {:?}",
@@ -1068,11 +1068,11 @@ severity = "error"
         assert_eq!(
             tsx_fn_violations.len(),
             2,
-            "App.tsx (limit 40 from typescript) and Legacy.jsx (limit 50 from javascript) must both fail with explicit tsx severity=error: {:?}",
+            "View.tsx (limit 40 from typescript) and Legacy.jsx (limit 50 from javascript) must both fail with explicit tsx severity=error: {:?}",
             res2.violations
         );
         assert!(tsx_fn_violations.iter().all(|v| v.severity == Severity::Error));
-        assert!(tsx_fn_violations.iter().any(|v| v.files.iter().any(|f| f.contains("App.tsx"))));
+        assert!(tsx_fn_violations.iter().any(|v| v.files.iter().any(|f| f.contains("View.tsx"))));
         assert!(tsx_fn_violations.iter().any(|v| v.files.iter().any(|f| f.contains("Legacy.jsx"))));
     }
 
@@ -1138,10 +1138,10 @@ severity = "error"
         // Case A: [language.tsx] explicitly sets severity = "error" (matching global default),
         // while [language.typescript] and [language.javascript] set limits + severity = "warning".
         // Limit must still come from typescript/javascript, and explicit tsx severity = "error" must win.
-        let (edges_a, mut files_a) = make_god_edges(&["src/Plain.ts", "src/App.tsx", "src/Legacy.jsx"]);
-        files_a.push(make_file("src/Plain.ts", "typescript", 12, 45, 220));
-        files_a.push(make_file("src/App.tsx", "tsx", 12, 45, 220));
-        files_a.push(make_file("src/Legacy.jsx", "tsx", 14, 55, 260));
+        let (edges_a, mut files_a) = make_god_edges(&["src/Plain.ts", "src/View.tsx", "src/Legacy.jsx"]);
+        files_a.push(make_file("src/Plain.ts", "typescript", 12, 45, 320));
+        files_a.push(make_file("src/View.tsx", "tsx", 12, 45, 320));
+        files_a.push(make_file("src/Legacy.jsx", "tsx", 14, 55, 360));
         let snap_a = make_snapshot(edges_a.clone(), files_a);
         let health_a = metrics::compute_health(&snap_a);
         let arch_a = arch::compute_arch(&snap_a);
@@ -1156,13 +1156,13 @@ severity = "error"
 
 [language.typescript.constraints]
 max_cc = 10
-max_file_lines = 200
+max_file_lines = 300
 max_fn_lines = 40
 severity = "warning"
 
 [language.javascript.constraints]
 max_cc = 12
-max_file_lines = 250
+max_file_lines = 350
 max_fn_lines = 50
 no_god_files = false
 severity = "warning"
@@ -1181,7 +1181,7 @@ severity = "error"
         }
         for suffix in ["max_cc", "max_file_lines", "max_fn_lines", "no_god_files"] {
             assert_eq!(find_for(&res_a, suffix, "Plain.ts").severity, Severity::Warning, "Plain.ts {suffix}");
-            assert_eq!(find_for(&res_a, suffix, "App.tsx").severity, Severity::Error, "App.tsx {suffix}");
+            assert_eq!(find_for(&res_a, suffix, "View.tsx").severity, Severity::Error, "View.tsx {suffix}");
         }
         for suffix in ["max_cc", "max_file_lines", "max_fn_lines"] {
             assert_eq!(find_for(&res_a, suffix, "Legacy.jsx").severity, Severity::Error, "Legacy.jsx {suffix}");
@@ -1195,11 +1195,11 @@ severity = "error"
         // Case B: [language.tsx] explicitly sets max_cc = 20 and no_god_files = true (both equal
         // to global values!) with NO severity. Limits must beat typescript/javascript, while
         // severity must still inherit independently from typescript (warning) vs global (error).
-        let (edges_b, mut files_b) = make_god_edges(&["src/Plain.ts", "src/App.tsx", "src/Legacy.jsx"]);
-        files_b.push(make_file("src/Plain.ts", "typescript", 15, 10, 50));
-        files_b.push(make_file("src/App.tsx", "tsx", 15, 10, 50));
+        let (edges_b, mut files_b) = make_god_edges(&["src/Plain.ts", "src/View.tsx", "src/Legacy.jsx"]);
+        files_b.push(make_file("src/Plain.ts", "typescript", 15, 10, 320));
+        files_b.push(make_file("src/View.tsx", "tsx", 15, 10, 320));
         files_b.push(make_file("src/Heavy.tsx", "tsx", 22, 10, 50));
-        files_b.push(make_file("src/Legacy.jsx", "tsx", 22, 10, 50));
+        files_b.push(make_file("src/Legacy.jsx", "tsx", 22, 10, 320));
         let snap_b = make_snapshot(edges_b.clone(), files_b);
         let health_b = metrics::compute_health(&snap_b);
         let arch_b = arch::compute_arch(&snap_b);
@@ -1227,12 +1227,12 @@ no_god_files = true
         let res_b = check_rules(&cfg_b, &health_b, &arch_b, &edges_b);
         assert!(!res_b.passed, "Legacy.jsx must fail with global error severity: {:?}", res_b.violations);
         assert!(
-            !res_b.violations.iter().any(|v| v.rule.ends_with("max_cc") && v.files.iter().any(|f| f.contains("App.tsx"))),
-            "App.tsx (cc=15) must pass explicit tsx max_cc=20 even though 20==global: {:?}",
+            !res_b.violations.iter().any(|v| v.rule.ends_with("max_cc") && v.files.iter().any(|f| f.contains("View.tsx"))),
+            "View.tsx (cc=15) must pass explicit tsx max_cc=20 even though 20==global: {:?}",
             res_b.violations
         );
         assert_eq!(find_for(&res_b, "max_cc", "Heavy.tsx").severity, Severity::Warning);
-        assert_eq!(find_for(&res_b, "no_god_files", "App.tsx").severity, Severity::Warning);
+        assert_eq!(find_for(&res_b, "no_god_files", "View.tsx").severity, Severity::Warning);
         assert_eq!(find_for(&res_b, "max_cc", "Legacy.jsx").severity, Severity::Error);
         assert_eq!(find_for(&res_b, "no_god_files", "Legacy.jsx").severity, Severity::Error);
         assert_eq!(find_for(&res_b, "max_cc", "Plain.ts").severity, Severity::Warning);
@@ -1276,5 +1276,208 @@ severity = "warning"
             res_c.violations
         );
         assert_eq!(find_for(&res_c, "max_cc", "LegacyOver.jsx").severity, Severity::Warning);
+    }
+
+    #[test]
+    fn max_cog_global_and_per_language_overrides() {
+        let make_fn_file = |path: &str, lang: &str, name: &str, cog: u32| -> FileNode {
+            FileNode {
+                path: path.into(),
+                name: path.rsplit('/').next().unwrap().into(),
+                is_dir: false,
+                lines: 40,
+                logic: 30,
+                comments: 5,
+                blanks: 5,
+                funcs: 1,
+                mtime: 0.0,
+                gs: String::new(),
+                lang: lang.into(),
+                sa: Some(crate::core::types::StructuralAnalysis {
+                    functions: Some(vec![crate::core::types::FuncInfo {
+                        n: name.into(),
+                        qn: None,
+                        sl: 1,
+                        el: 40,
+                        ln: 40,
+                        cc: Some(5),
+                        cog: Some(cog),
+                        pc: None,
+                        bh: None,
+                        d: None,
+                        co: None,
+                        is_public: false,
+                        is_method: false,
+                        is_anonymous: false,
+                    }]),
+                    cls: None,
+                    imp: None,
+                    co: None,
+                    tags: None,
+                    comment_lines: None,
+                    imp_sites: Vec::new(),
+                }),
+                children: None,
+            }
+        };
+
+        // Both functions have cog = 10 (below default cog_high = 15, testing unfiltered all_function_cogs).
+        let files = vec![
+            make_fn_file("src/a.py", "python", "py_fn", 10),
+            make_fn_file("src/b.rs", "rust", "rs_fn", 10),
+            make_fn_file("src/c.ts", "typescript", "ts_fn", 10),
+        ];
+        let snap = make_snapshot(vec![], files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        // Global max_cog = 8, rust relaxed to 12, python stricter at 6 (warning).
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_cog = 8
+
+[language.rust.constraints]
+max_cog = 12
+
+[language.python.constraints]
+max_cog = 6
+severity = "warning"
+"#).unwrap();
+
+        let result = check_rules(&config, &health, &arch_report, &[]);
+        assert!(!result.passed, "typescript function exceeding global max_cog = 8 should fail");
+
+        let global_v = result.violations.iter().find(|v| v.rule == "max_cog").unwrap();
+        assert_eq!(global_v.severity, Severity::Error);
+        assert_eq!(global_v.files, vec!["src/c.ts:ts_fn (cog=10)"]);
+
+        let py_v = result.violations.iter().find(|v| v.rule == "language.python.max_cog").unwrap();
+        assert_eq!(py_v.severity, Severity::Warning);
+        assert_eq!(py_v.files, vec!["src/a.py:py_fn (cog=10)"]);
+
+        assert!(
+            !result.violations.iter().any(|v| v.rule == "language.rust.max_cog"),
+            "rust function with cog=10 must pass language.rust.max_cog=12"
+        );
+    }
+
+    #[test]
+    fn composition_roots_exempt_from_god_file_only_not_boundaries() {
+        let mut root_wire = file("src/bootstrap/wire.ts");
+        root_wire.lang = "typescript".into();
+        root_wire.lines = 400;
+
+        let mut other_god = file("src/feature/hub.ts");
+        other_god.lang = "typescript".into();
+        other_god.lines = 400;
+
+        let mut edges = Vec::new();
+        let mut files = vec![root_wire, other_god];
+        for i in 0..17 {
+            let dep = format!("src/internal/dep{i}.ts");
+            edges.push(edge("src/bootstrap/wire.ts", &dep));
+            edges.push(edge("src/feature/hub.ts", &dep));
+            let mut dep_file = file(&dep);
+            dep_file.lang = "typescript".into();
+            files.push(dep_file);
+        }
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+no_god_files = true
+
+[roles]
+composition_roots = ["src/bootstrap/**"]
+
+[[boundaries]]
+from = "src/bootstrap/**"
+to = "src/internal/dep0.ts"
+reason = "bootstrap must not reach dep0"
+"#).unwrap();
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health_with_rules(&snap, Some(&config));
+        assert_eq!(health.god_files.len(), 1);
+        assert_eq!(health.god_files[0].path, "src/feature/hub.ts");
+
+        let arch_report = arch::compute_arch(&snap);
+        let result = check_rules(&config, &health, &arch_report, &edges);
+        assert!(!result.passed);
+
+        let god_v = result.violations.iter().find(|v| v.rule == "no_god_files").unwrap();
+        assert_eq!(god_v.files.len(), 1);
+        assert!(god_v.files[0].starts_with("src/feature/hub.ts"));
+
+        // Boundary on the composition root MUST still fire!
+        let boundary_v = result.violations.iter().find(|v| v.rule == "boundary").unwrap();
+        assert_eq!(boundary_v.files, vec!["src/bootstrap/wire.ts", "src/internal/dep0.ts"]);
+
+        // Also check when health was computed without rules: check_rules still honors roles.
+        let raw_health = metrics::compute_health(&snap);
+        assert_eq!(raw_health.god_files.len(), 2);
+        let raw_result = check_rules(&config, &raw_health, &arch_report, &edges);
+        let raw_god_v = raw_result.violations.iter().find(|v| v.rule == "no_god_files").unwrap();
+        assert_eq!(raw_god_v.files.len(), 1);
+        assert!(raw_god_v.files[0].starts_with("src/feature/hub.ts"));
+    }
+
+    #[test]
+    fn roles_rejects_unknown_field() {
+        let err = RulesConfig::parse("[roles]\ncomposition_root = [\"src/a.ts\"]\n").unwrap_err();
+        assert!(err.contains("composition_root"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rule_violation_findings_match_check_rules_pass_fail() {
+        let edges = vec![
+            edge("src/a/one.ts", "src/b/two.ts"),
+            edge("src/b/two.ts", "src/a/one.ts"),
+        ];
+        let snap = make_snapshot(
+            edges.clone(),
+            vec![file("src/a/one.ts"), file("src/b/two.ts")],
+        );
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_cycles = 0
+
+[[boundaries]]
+from = "src/a/**"
+to = "src/b/**"
+reason = "a must not import b"
+
+[[boundaries]]
+from = "src/b/**"
+to = "src/a/**"
+severity = "warning"
+reason = "soft b->a"
+"#).unwrap();
+
+        let check = check_rules(&config, &health, &arch_report, &edges);
+        let findings = build_rule_violation_findings(&config, &health, &arch_report, &edges);
+
+        let error_findings = findings
+            .iter()
+            .filter(|f| {
+                f.rule_violation
+                    .as_ref()
+                    .is_some_and(|rv| rv.severity == Severity::Error)
+            })
+            .count();
+        let warning_findings = findings
+            .iter()
+            .filter(|f| {
+                f.rule_violation
+                    .as_ref()
+                    .is_some_and(|rv| rv.severity == Severity::Warning)
+            })
+            .count();
+
+        assert_eq!(!check.passed, error_findings > 0);
+        assert_eq!(error_findings, 2); // max_cycles + error boundary
+        assert_eq!(warning_findings, 1); // warning boundary
     }
 }

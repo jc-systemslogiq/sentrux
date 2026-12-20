@@ -61,6 +61,10 @@ pub struct RulesConfig {
     /// Explicit deny rules between file patterns.
     #[serde(default)]
     pub boundaries: Vec<BoundaryRule>,
+
+    /// File role exemptions (e.g. composition roots exempted from god-file detection only).
+    #[serde(default)]
+    pub roles: RolesConfig,
 }
 
 /// Internal deserialization mirror that captures source spans for `[language.<name>]` keys.
@@ -75,6 +79,32 @@ struct RawRulesConfig {
     layers: Vec<LayerDef>,
     #[serde(default)]
     boundaries: Vec<BoundaryRule>,
+    #[serde(default)]
+    roles: RolesConfig,
+}
+
+/// File role declarations in `.sentrux/rules.toml`.
+///
+/// ```toml
+/// [roles]
+/// composition_roots = ["src/wire.ts", "packages/*/src/bootstrap.ts"]
+/// ```
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RolesConfig {
+    /// Glob patterns for composition root files exempted from the god-file rule only.
+    /// Boundaries, layers, cycles, and other rules still apply to these files.
+    #[serde(default)]
+    pub composition_roots: Vec<String>,
+}
+
+impl RolesConfig {
+    /// Return true when `path` matches any configured `composition_roots` glob.
+    pub fn is_composition_root(&self, path: &str) -> bool {
+        self.composition_roots
+            .iter()
+            .any(|pattern| glob_match(pattern, path))
+    }
 }
 
 /// Per-language section in rules.toml.
@@ -274,6 +304,7 @@ impl RulesConfig {
             language,
             layers: raw.layers,
             boundaries: raw.boundaries,
+            roles: raw.roles,
         })
     }
 
@@ -587,6 +618,9 @@ fn check_scoped_constraints(
         }
     }
 
+    // max_cog
+    check_scoped_max_cog(config, health, rules_checked, violations);
+
     // max_file_lines
     *rules_checked += count_u32_scoped_rules(config, |o| o.max_file_lines, c.max_file_lines);
     let mut file_line_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
@@ -643,9 +677,23 @@ fn check_scoped_constraints(
     }
 
     // no_god_files
-    *rules_checked += count_no_god_files_scoped_rules(config, c.no_god_files);
+    check_scoped_no_god_files(config, health, rules_checked, violations);
+}
+
+/// Check global and per-language `no_god_files` constraints (respecting `[roles] composition_roots`).
+fn check_scoped_no_god_files(
+    config: &RulesConfig,
+    health: &HealthReport,
+    rules_checked: &mut usize,
+    violations: &mut Vec<RuleViolation>,
+) {
+    use self::checks::*;
+    *rules_checked += count_no_god_files_scoped_rules(config, config.constraints.no_god_files);
     let mut god_groups: BTreeMap<(Option<&str>, bool), Vec<usize>> = BTreeMap::new();
     for (idx, f) in health.god_files.iter().enumerate() {
+        if config.roles.is_composition_root(&f.path) {
+            continue;
+        }
         if let Some((sev, owner)) = resolve_scoped_no_god_files(config, &f.path) {
             god_groups
                 .entry((owner, sev == Severity::Warning))
@@ -658,6 +706,42 @@ fn check_scoped_constraints(
         let rule = scoped_rule_name(owner, "no_god_files");
         let subset: Vec<_> = indices.iter().map(|&i| health.god_files[i].clone()).collect();
         if let Some(v) = check_no_god_files_filtered(&rule, owner, sev, &subset, |_| true) {
+            violations.push(v);
+        }
+    }
+}
+
+/// Check global and per-language `max_cog` constraints.
+fn check_scoped_max_cog(
+    config: &RulesConfig,
+    health: &HealthReport,
+    rules_checked: &mut usize,
+    violations: &mut Vec<RuleViolation>,
+) {
+    use self::checks::*;
+    let c = &config.constraints;
+    *rules_checked += count_u32_scoped_rules(config, |o| o.max_cog, c.max_cog);
+    let mut cog_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.all_function_cogs.iter().enumerate() {
+        if let Some((limit, sev, owner)) =
+            resolve_scoped_u32(config, &f.file, |o| o.max_cog, c.max_cog)
+        {
+            if f.value > limit {
+                cog_groups
+                    .entry((owner, limit, sev == Severity::Warning))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+    for ((owner, limit, is_warn), indices) in cog_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "max_cog");
+        let subset: Vec<_> = indices
+            .iter()
+            .map(|&i| health.all_function_cogs[i].clone())
+            .collect();
+        if let Some(v) = check_max_cog_filtered(&rule, owner, limit, sev, &subset, |_| true) {
             violations.push(v);
         }
     }
@@ -793,4 +877,371 @@ fn check_boundary(rule: &BoundaryRule, edges: &[ImportEdge]) -> Vec<RuleViolatio
     violations.dedup_by(|a, b| a.files == b.files && a.message == b.message);
 
     violations
+}
+
+// ── Atomic rule-violation findings (for complete JSON findings & compare-reports) ──
+
+fn scaled_score(v: f64) -> usize {
+    (v.max(0.0) * 10000.0).round() as usize
+}
+
+/// Emit atomic `FindingKind::RuleViolation` findings for every active `.sentrux/rules.toml` rule.
+///
+/// Edge rules (`boundary`, `layer_direction`) emit one finding per violating edge;
+/// function constraints (`max_cc`, `max_cog`, `max_fn_lines`) emit one finding per function;
+/// file constraints (`max_file_lines`, `no_god_files`) emit one finding per file;
+/// repository-wide constraints emit one finding per violated constraint.
+pub fn build_rule_violation_findings(
+    config: &RulesConfig,
+    health: &HealthReport,
+    arch: &ArchReport,
+    edges: &[ImportEdge],
+) -> Vec<super::advisor::Finding> {
+    let mut out = Vec::new();
+    push_repo_rule_findings(config, health, arch, &mut out);
+    push_scoped_func_rule_findings(
+        config,
+        "max_cc",
+        "cc",
+        config.constraints.max_cc,
+        |o| o.max_cc,
+        &health.all_function_ccs,
+        &mut out,
+    );
+    push_scoped_func_rule_findings(
+        config,
+        "max_cog",
+        "cog",
+        config.constraints.max_cog,
+        |o| o.max_cog,
+        &health.all_function_cogs,
+        &mut out,
+    );
+    push_scoped_func_rule_findings(
+        config,
+        "max_fn_lines",
+        "lines",
+        config.constraints.max_fn_lines,
+        |o| o.max_fn_lines,
+        &health.all_function_lines,
+        &mut out,
+    );
+    push_file_lines_rule_findings(config, health, &mut out);
+    push_god_file_rule_findings(config, health, &mut out);
+    push_layer_rule_findings(config, edges, &mut out);
+    push_boundary_rule_findings(config, edges, &mut out);
+    out
+}
+
+fn push_repo_finding(
+    out: &mut Vec<super::advisor::Finding>,
+    violation: Option<RuleViolation>,
+    value: usize,
+    threshold: usize,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    if let Some(v) = violation {
+        out.push(Finding {
+            kind: FindingKind::RuleViolation,
+            file: String::new(),
+            qualified_symbol: None,
+            start_line: None,
+            end_line: None,
+            value,
+            threshold,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule: v.rule,
+                severity: v.severity,
+                message: v.message,
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        });
+    }
+}
+
+fn push_repo_rule_findings(
+    config: &RulesConfig,
+    health: &HealthReport,
+    arch: &ArchReport,
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use self::checks::*;
+    let c = &config.constraints;
+    let items: [(Option<RuleViolation>, usize, usize); 9] = [
+        (
+            check_min_quality(c, health),
+            scaled_score(health.quality_signal),
+            c.min_quality.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_min_modularity(c, health),
+            scaled_score(health.root_cause_scores.modularity),
+            c.min_modularity.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_min_acyclicity(c, health),
+            scaled_score(health.root_cause_scores.acyclicity),
+            c.min_acyclicity.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_min_depth(c, health),
+            scaled_score(health.root_cause_scores.depth),
+            c.min_depth.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_min_equality(c, health),
+            scaled_score(health.root_cause_scores.equality),
+            c.min_equality.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_min_redundancy(c, health),
+            scaled_score(health.root_cause_scores.redundancy),
+            c.min_redundancy.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_max_coupling(c, health),
+            scaled_score(health.coupling_score),
+            c.max_coupling_score.map(scaled_score).unwrap_or(0),
+        ),
+        (
+            check_max_cycles(c, health),
+            health.circular_dep_count,
+            c.max_cycles.unwrap_or(0),
+        ),
+        (
+            check_max_upward(c, arch),
+            arch.upward_violations.len(),
+            c.max_upward_violations.unwrap_or(0),
+        ),
+    ];
+    for (violation, value, threshold) in items {
+        push_repo_finding(out, violation, value, threshold);
+    }
+}
+
+fn push_scoped_func_rule_findings(
+    config: &RulesConfig,
+    rule_key: &str,
+    metric_label: &str,
+    global_limit: Option<u32>,
+    lang_limit: impl Fn(&LanguageConstraintOverrides) -> Option<u32>,
+    funcs: &[super::types::FuncMetric],
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    for f in funcs {
+        let Some((limit, severity, owner)) =
+            resolve_scoped_u32(config, &f.file, &lang_limit, global_limit)
+        else {
+            continue;
+        };
+        if f.value <= limit {
+            continue;
+        }
+        let rule = scoped_rule_name(owner, rule_key);
+        let sym = if f.qualified_func.is_empty() {
+            f.func.clone()
+        } else {
+            f.qualified_func.clone()
+        };
+        out.push(Finding {
+            kind: FindingKind::RuleViolation,
+            file: f.file.clone(),
+            qualified_symbol: Some(sym),
+            start_line: (f.start_line > 0).then_some(f.start_line),
+            end_line: (f.end_line > 0).then_some(f.end_line),
+            value: f.value as usize,
+            threshold: limit as usize,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule,
+                severity,
+                message: format!("{}:{} ({}={}; max={})", f.file, f.func, metric_label, f.value, limit),
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        });
+    }
+}
+
+fn push_file_lines_rule_findings(
+    config: &RulesConfig,
+    health: &HealthReport,
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    let global_limit = config.constraints.max_file_lines;
+    for f in &health.all_file_lines {
+        let Some((limit, severity, owner)) =
+            resolve_scoped_u32(config, &f.path, |o| o.max_file_lines, global_limit)
+        else {
+            continue;
+        };
+        if f.value <= limit as usize {
+            continue;
+        }
+        out.push(Finding {
+            kind: FindingKind::RuleViolation,
+            file: f.path.clone(),
+            qualified_symbol: None,
+            start_line: None,
+            end_line: None,
+            value: f.value,
+            threshold: limit as usize,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule: scoped_rule_name(owner, "max_file_lines"),
+                severity,
+                message: format!("{} ({} lines; max={})", f.path, f.value, limit),
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        });
+    }
+}
+
+fn push_god_file_rule_findings(
+    config: &RulesConfig,
+    health: &HealthReport,
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    for f in &health.god_files {
+        if config.roles.is_composition_root(&f.path) {
+            continue;
+        }
+        let Some((severity, owner)) = resolve_scoped_no_god_files(config, &f.path) else {
+            continue;
+        };
+        out.push(Finding {
+            kind: FindingKind::RuleViolation,
+            file: f.path.clone(),
+            qualified_symbol: None,
+            start_line: None,
+            end_line: None,
+            value: f.value,
+            threshold: f.threshold,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule: scoped_rule_name(owner, "no_god_files"),
+                severity,
+                message: format!("{} (fan-out={})", f.path, f.value),
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        });
+    }
+}
+
+fn push_layer_rule_findings(
+    config: &RulesConfig,
+    edges: &[ImportEdge],
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    if config.layers.len() < 2 {
+        return;
+    }
+    let layer_order: Vec<(usize, &LayerDef)> = config
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.order.unwrap_or(i as u32) as usize, l))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for edge in edges {
+        let Some((from_ord, from_def)) = find_layer(&edge.from_file, &layer_order) else {
+            continue;
+        };
+        let Some((to_ord, to_def)) = find_layer(&edge.to_file, &layer_order) else {
+            continue;
+        };
+        if from_ord <= to_ord {
+            continue;
+        }
+        let severity = if from_def.severity == Severity::Warning || to_def.severity == Severity::Warning {
+            Severity::Warning
+        } else {
+            Severity::Error
+        };
+        let reason = format!("{} -> {}", from_def.name, to_def.name);
+        if seen.insert((edge.from_file.clone(), edge.to_file.clone(), reason.clone())) {
+            out.push(Finding {
+                kind: FindingKind::RuleViolation,
+                file: edge.from_file.clone(),
+                qualified_symbol: None,
+                start_line: None,
+                end_line: None,
+                value: 1,
+                threshold: 0,
+                cycle: None,
+                rule_violation: Some(RuleViolationDetail {
+                    rule: "layer_direction".into(),
+                    severity,
+                    message: format!(
+                        "Layer violation: {} ({}) imports {} ({}). {} must not depend on {}.",
+                        edge.from_file, from_def.name, edge.to_file, to_def.name, from_def.name, to_def.name
+                    ),
+                    target_file: Some(edge.to_file.clone()),
+                    reason: Some(reason),
+                    from_pattern: None,
+                    to_pattern: None,
+                }),
+            });
+        }
+    }
+}
+
+fn push_boundary_rule_findings(
+    config: &RulesConfig,
+    edges: &[ImportEdge],
+    out: &mut Vec<super::advisor::Finding>,
+) {
+    use super::advisor::{Finding, FindingKind, RuleViolationDetail};
+    for boundary in &config.boundaries {
+        let mut seen = std::collections::BTreeSet::new();
+        for edge in edges {
+            let matches_from = glob_match(&boundary.from, &edge.from_file)
+                && !boundary.except_from.iter().any(|ex| glob_match(ex, &edge.from_file));
+            let matches_to = glob_match(&boundary.to, &edge.to_file)
+                && !boundary.except_to.iter().any(|ex| glob_match(ex, &edge.to_file));
+            if !matches_from || !matches_to || !seen.insert((edge.from_file.clone(), edge.to_file.clone())) {
+                continue;
+            }
+            let suffix = if boundary.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", boundary.reason)
+            };
+            out.push(Finding {
+                kind: FindingKind::RuleViolation,
+                file: edge.from_file.clone(),
+                qualified_symbol: None,
+                start_line: None,
+                end_line: None,
+                value: 1,
+                threshold: 0,
+                cycle: None,
+                rule_violation: Some(RuleViolationDetail {
+                    rule: "boundary".into(),
+                    severity: boundary.severity,
+                    message: format!("Boundary violation: {} imports {}{}", edge.from_file, edge.to_file, suffix),
+                    target_file: Some(edge.to_file.clone()),
+                    reason: (!boundary.reason.is_empty()).then_some(boundary.reason.clone()),
+                    from_pattern: Some(boundary.from.clone()),
+                    to_pattern: Some(boundary.to.clone()),
+                }),
+            });
+        }
+    }
 }

@@ -277,6 +277,49 @@ impl TsJsResolver {
             .unwrap_or(&[])
     }
 
+    /// Copy any generated `tsconfig.json` / `jsconfig.json` `extends` targets that are
+    /// missing in `temp_root` (a materialized copy of a git commit) from `workdir` when
+    /// present there. Loops to support chained generated configs (up to 16 rounds).
+    /// Returns the sorted list of repo-relative paths copied from `workdir`.
+    pub(crate) fn copy_missing_extends_from_workdir(
+        temp_root: &Path,
+        workdir: &Path,
+        active_rel_paths: &[String],
+    ) -> Vec<String> {
+        let ts_js_dirs = collect_ts_js_dirs(active_rel_paths);
+        if ts_js_dirs.is_empty() {
+            return Vec::new();
+        }
+        let Ok(workdir_canon) = workdir.canonicalize() else {
+            return Vec::new();
+        };
+        let Ok(temp_root_canon) = temp_root.canonicalize() else {
+            return Vec::new();
+        };
+
+        let mut copied: BTreeSet<String> = BTreeSet::new();
+        for _round in 0..16 {
+            let missing_paths = collect_missing_extends_in_dir(temp_root, &ts_js_dirs);
+            let mut copied_this_round = 0usize;
+            for missing_path in missing_paths {
+                if let Some(found) = try_copy_missing_extends_file(
+                    temp_root,
+                    &temp_root_canon,
+                    workdir,
+                    &workdir_canon,
+                    &missing_path,
+                ) {
+                    copied.insert(found);
+                    copied_this_round += 1;
+                }
+            }
+            if copied_this_round == 0 {
+                break;
+            }
+        }
+        copied.into_iter().collect()
+    }
+
     /// Aggregate all missing local/workspace `extends` targets across loaded configs,
     /// attaching the count of bare imports that resolved to nothing under each target.
     pub(crate) fn build_missing_tsconfig_extends(
@@ -969,6 +1012,166 @@ fn load_tsconfig_recursive(
     };
     raw_cache.insert(config_rel.to_string(), Some(result.clone()));
     Some(result)
+}
+
+fn collect_ts_js_dirs(active_rel_paths: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = active_rel_paths
+        .iter()
+        .filter(|rel| {
+            let lang = crate::analysis::scanner::common::detect_lang(Path::new(rel));
+            is_ts_js_lang(&lang)
+        })
+        .map(|rel| {
+            Path::new(rel)
+                .parent()
+                .map(|p| normalize_slashes(&p.to_string_lossy()))
+                .unwrap_or_default()
+        })
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs
+}
+
+fn collect_missing_extends_in_dir(temp_root: &Path, ts_js_dirs: &[String]) -> BTreeSet<String> {
+    let workspace_packages = discover_workspace_packages(temp_root);
+    let mut dir_to_pkg_dir: HashMap<String, Option<String>> = HashMap::new();
+    let mut pkg_local_deps: HashMap<String, Vec<LocalPackage>> = HashMap::new();
+    let mut configs: HashMap<String, ResolvedTsConfig> = HashMap::new();
+    let mut raw_cache: HashMap<String, Option<RawTsConfig>> = HashMap::new();
+
+    for dir in ts_js_dirs {
+        let pkg_dir = find_nearest_package_dir(dir, temp_root, &mut dir_to_pkg_dir);
+        if let Some(ref pdir) = pkg_dir {
+            pkg_local_deps
+                .entry(pdir.clone())
+                .or_insert_with(|| load_package_local_deps(pdir, temp_root, &workspace_packages));
+        }
+        if let Some(cfg_rel) = find_nearest_config_file(dir, temp_root) {
+            load_tsconfig_into_cache(
+                &cfg_rel,
+                temp_root,
+                &workspace_packages,
+                &mut dir_to_pkg_dir,
+                &mut pkg_local_deps,
+                &mut raw_cache,
+                &mut configs,
+            );
+        }
+    }
+
+    let ref_targets: Vec<(String, String)> = configs
+        .values()
+        .flat_map(|cfg| {
+            cfg.references
+                .iter()
+                .map(move |r| (cfg.config_dir.clone(), r.clone()))
+        })
+        .collect();
+    for (cfg_dir, ref_path) in ref_targets {
+        if let Some(target_rel) = resolve_tsconfig_reference(&cfg_dir, &ref_path, temp_root) {
+            load_tsconfig_into_cache(
+                &target_rel,
+                temp_root,
+                &workspace_packages,
+                &mut dir_to_pkg_dir,
+                &mut pkg_local_deps,
+                &mut raw_cache,
+                &mut configs,
+            );
+        }
+    }
+
+    configs
+        .values()
+        .flat_map(|cfg| cfg.missing_paths.iter().cloned())
+        .collect()
+}
+
+/// Create missing parent directories under `temp_root`, allowing a symlinked
+/// config directory only when its canonical real path stays inside
+/// `temp_root_canon`, and verify the destination file does not already exist
+/// (including as a dangling symlink).
+fn ensure_safe_temp_destination(
+    _temp_root: &Path,
+    temp_root_canon: &Path,
+    safe_rel: &str,
+) -> Option<PathBuf> {
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in Path::new(safe_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg),
+            _ => return None,
+        }
+    }
+    let (&file_name, parent_dirs) = parts.split_last()?;
+
+    let mut cur = temp_root_canon.to_path_buf();
+    for dir_seg in parent_dirs {
+        cur.push(dir_seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let resolved = cur.canonicalize().ok()?;
+                if !resolved.starts_with(temp_root_canon) || !resolved.is_dir() {
+                    return None;
+                }
+                cur = resolved;
+            }
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).ok()?;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let parent_canon = cur.canonicalize().ok()?;
+    if !parent_canon.starts_with(temp_root_canon) {
+        return None;
+    }
+
+    let dst = parent_canon.join(file_name);
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        return None;
+    }
+    Some(dst)
+}
+
+fn try_copy_missing_extends_file(
+    temp_root: &Path,
+    temp_root_canon: &Path,
+    workdir: &Path,
+    workdir_canon: &Path,
+    missing_path: &str,
+) -> Option<String> {
+    let safe_missing = normalize_repo_relative(Path::new(missing_path))?;
+    let found_rel = probe_tsconfig_file(Path::new(&safe_missing), workdir)?;
+    let safe_found = normalize_repo_relative(Path::new(&found_rel))?;
+    let src = workdir.join(&safe_found);
+    if !src.is_file() {
+        return None;
+    }
+    let src_canon = src.canonicalize().ok()?;
+    if !src_canon.starts_with(workdir_canon) || !src_canon.is_file() {
+        return None;
+    }
+
+    let dst = ensure_safe_temp_destination(temp_root, temp_root_canon, &safe_found)?;
+    let mut src_file = std::fs::File::open(&src_canon).ok()?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .ok()?;
+    if std::io::copy(&mut src_file, &mut dst_file).is_err() {
+        let _ = std::fs::remove_file(&dst);
+        return None;
+    }
+    Some(safe_found)
 }
 
 fn parse_extends_list(json: &serde_json::Value) -> Vec<String> {
@@ -3392,5 +3595,105 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_missing_extends_refuses_symlink_dir_and_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let outside = unique_tmp("tsconfig_escape_outside");
+        let workdir = unique_tmp("tsconfig_escape_workdir");
+        let temp_root = unique_tmp("tsconfig_escape_temp");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(workdir.join("cfg")).unwrap();
+        std::fs::create_dir_all(workdir.join(".generated")).unwrap();
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join(".generated")).unwrap();
+
+        // Source configs exist legitimately in workdir.
+        std::fs::write(
+            workdir.join("cfg/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workdir.join(".generated/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+
+        // Case 1: temp_root/cfg is a symlink pointing outside temp_root.
+        symlink(&outside, temp_root.join("cfg")).unwrap();
+        // Case 2: temp_root/.generated/base.json is a dangling symlink pointing outside temp_root.
+        symlink(outside.join("dangling.json"), temp_root.join(".generated/base.json")).unwrap();
+
+        std::fs::write(
+            temp_root.join("tsconfig.json"),
+            r#"{"extends":["./cfg/base.json","./.generated/base.json"]}"#,
+        )
+        .unwrap();
+        std::fs::write(temp_root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        let copied = TsJsResolver::copy_missing_extends_from_workdir(
+            &temp_root,
+            &workdir,
+            &["src/index.ts".to_string()],
+        );
+        assert!(
+            copied.is_empty(),
+            "must refuse copying through symlinked dir or dangling symlink, got: {copied:?}"
+        );
+        assert!(
+            !outside.join("base.json").exists(),
+            "must never write through symlinked config directory outside temp_root"
+        );
+        assert!(
+            !outside.join("dangling.json").exists(),
+            "must never write through dangling symlink outside temp_root"
+        );
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&workdir);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_missing_extends_allows_symlink_dir_staying_inside_temp_root() {
+        use std::os::unix::fs::symlink;
+
+        let workdir = unique_tmp("tsconfig_inside_link_workdir");
+        let temp_root = unique_tmp("tsconfig_inside_link_temp");
+        std::fs::create_dir_all(workdir.join("cfg")).unwrap();
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::create_dir_all(temp_root.join("internal_cfg")).unwrap();
+        std::fs::create_dir_all(temp_root.join("src")).unwrap();
+
+        std::fs::write(
+            workdir.join("cfg/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".."}}"#,
+        )
+        .unwrap();
+        // Relative symlink staying strictly inside temp_root.
+        symlink("internal_cfg", temp_root.join("cfg")).unwrap();
+        std::fs::write(
+            temp_root.join("tsconfig.json"),
+            r#"{"extends":"./cfg/base.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(temp_root.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        let copied = TsJsResolver::copy_missing_extends_from_workdir(
+            &temp_root,
+            &workdir,
+            &["src/index.ts".to_string()],
+        );
+        assert_eq!(copied, vec!["cfg/base.json".to_string()]);
+        assert!(temp_root.join("internal_cfg/base.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&workdir);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

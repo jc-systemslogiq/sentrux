@@ -243,11 +243,13 @@ mod tests {
         assert_eq!(report.circular_dep_files[0].len(), 3);
     }
 
-    // ── Fan-out god file detection ──
+    // ── Fan-out god file detection (requires fan-out > limit AND lines > 300 or func cc > 15) ──
     #[test]
     fn detects_god_file() {
         let mut edges = Vec::new();
-        let mut files_vec = vec![file("src/god.rs")];
+        let mut god = file("src/god.rs");
+        god.lines = 350;
+        let mut files_vec = vec![god];
         for i in 0..20 {
             let target = format!("src/dep{}.rs", i);
             edges.push(edge("src/god.rs", &target));
@@ -258,6 +260,85 @@ mod tests {
         assert_eq!(report.god_files.len(), 1);
         assert_eq!(report.god_files[0].path, "src/god.rs");
         assert_eq!(report.god_files[0].value, 20);
+    }
+
+    #[test]
+    fn composite_god_file_requires_size_or_complexity() {
+        let make_edges_and_files = |mut f: FileNode| -> HealthReport {
+            let path = f.path.clone();
+            let mut edges = Vec::new();
+            let mut files_vec = vec![];
+            for i in 0..18 {
+                let target = format!("src/dep{i}.ts");
+                edges.push(edge(&path, &target));
+                let mut dep = file(&target);
+                dep.lang = "typescript".into();
+                files_vec.push(dep);
+            }
+            f.lang = "typescript".into();
+            files_vec.push(f);
+            compute_health(&snap_with_edges(edges, files_vec))
+        };
+
+        // 300 lines and max cc = 15 (not strictly over either threshold) -> NOT a god file.
+        let mut boundary = file("src/wire.ts");
+        boundary.lines = 300;
+        boundary.sa = Some(StructuralAnalysis {
+            functions: Some(vec![FuncInfo {
+                n: "wire".into(),
+                qn: None,
+                sl: 1,
+                el: 40,
+                ln: 40,
+                cc: Some(15),
+                cog: None,
+                pc: None,
+                bh: None,
+                d: None,
+                co: None,
+                is_public: true,
+                is_method: false,
+                is_anonymous: false,
+            }]),
+            cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
+        });
+        assert!(
+            make_edges_and_files(boundary).god_files.is_empty(),
+            "fan-out > 15 with lines == 300 and max cc == 15 must not be a god file"
+        );
+
+        // 301 lines and simple functions -> IS a god file.
+        let mut large = file("src/large.ts");
+        large.lines = 301;
+        let large_report = make_edges_and_files(large);
+        assert_eq!(large_report.god_files.len(), 1);
+        assert_eq!(large_report.god_files[0].path, "src/large.ts");
+
+        // 120 lines but a function with cc == 16 -> IS a god file.
+        let mut complex = file("src/complex.ts");
+        complex.lines = 120;
+        complex.sa = Some(StructuralAnalysis {
+            functions: Some(vec![FuncInfo {
+                n: "dispatch".into(),
+                qn: None,
+                sl: 1,
+                el: 50,
+                ln: 50,
+                cc: Some(16),
+                cog: None,
+                pc: None,
+                bh: None,
+                d: None,
+                co: None,
+                is_public: true,
+                is_method: false,
+                is_anonymous: false,
+            }]),
+            cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
+        });
+        let complex_report = make_edges_and_files(complex);
+        assert_eq!(complex_report.god_files.len(), 1);
+        assert_eq!(complex_report.god_files[0].path, "src/complex.ts");
     }
 
     // ── Complex function detection ──
@@ -339,6 +420,11 @@ mod tests {
 
         // 2. God-file fan-out: `type_heavy.ts` has 18 type_only imports (NOT a god file);
         //    `runtime_heavy.ts` has 16 runtime/dynamic/re_export imports (IS a god file).
+        //    Both exceed 300 lines so composite god-file sizing is satisfied and only import kinds differ.
+        let mut type_heavy = file("src/type_heavy.ts");
+        type_heavy.lines = 350;
+        let mut runtime_heavy = file("src/runtime_heavy.ts");
+        runtime_heavy.lines = 350;
         let mut files = vec![
             file("src/r1.ts"),
             file("src/r2.ts"),
@@ -346,8 +432,8 @@ mod tests {
             file("src/t2.ts"),
             file("src/m1.ts"),
             file("src/m2.ts"),
-            file("src/type_heavy.ts"),
-            file("src/runtime_heavy.ts"),
+            type_heavy,
+            runtime_heavy,
             file("src/stable_hub.ts"),
             file("src/domain/a.ts"),
             file("src/ui/b.ts"),

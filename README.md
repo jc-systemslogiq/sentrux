@@ -74,6 +74,9 @@ Pure Rust. Single binary. No runtime dependencies. **52 languages** via tree-sit
 sentrux                    # open the GUI — live treemap of your project
 sentrux /path/to/project   # open GUI scanning a specific directory
 sentrux check .            # check rules (CI-friendly, exits 0 or 1)
+sentrux compare --base main # compare working tree (incl. untracked files) against main
+sentrux compare main..HEAD # compare two git refs without modifying checkout or index
+sentrux compare-reports base.json head.json  # pure diff over two JSON reports
 sentrux gate --save .      # save baseline before agent session
 sentrux gate .             # compare after — catches degradation
 sentrux debt .             # print advisory refactoring targets
@@ -81,7 +84,7 @@ sentrux diagnostics . --format json  # machine-readable agent diagnostics
 sentrux file-detail . src/main.rs --format json  # focused file metrics
 ```
 
-For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md). In JSON output (`sentrux debt --format json` and `sentrux diagnostics --format json`), the `findings` list includes every un-merged finding across `cycle`, `god_file`, `hotspot`, `large_file`, `complex_function`, `long_function`, `cog_complex_function`, and `high_param_function`; dead functions and duplicate groups are intentionally omitted from `findings`.
+For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md). In JSON output (`sentrux debt --format json` and `sentrux diagnostics --format json`), the `findings` list includes every un-merged finding across `cycle`, `god_file`, `hotspot`, `large_file`, `complex_function`, `long_function`, `cog_complex_function`, `high_param_function`, and `rule_violation`; dead functions and duplicate groups are intentionally omitted from `findings`. `compare` and `compare-reports` exit `0` on pass, `1` on regression (new/worse complex function, new cycle group or existing cycle group gaining a file, new god file not covered by a departing god file of equal or higher fan-out, or new `rules.toml` error violation), and `2` when comparison cannot run.
 
 **Connect to your AI agent (optional)**
 
@@ -217,7 +220,11 @@ Define architectural constraints. Enforce them in CI. Let the agent know the bou
 max_cycles = 0
 max_coupling_score = 0.35
 max_cc = 25
+max_cog = 20
 no_god_files = true
+
+[roles]
+composition_roots = ["src/bootstrap/**"]  # exempt from god-file rule only; boundaries still apply
 
 # Lower order = outer/top layer; layers may only import equal or higher order.
 [[layers]]

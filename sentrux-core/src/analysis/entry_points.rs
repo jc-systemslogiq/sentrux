@@ -7,6 +7,7 @@
 use super::lang_registry;
 use crate::core::types::{EntryPoint, FileNode, ImportEdge};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::Path;
 
 /// BFS from entry points over the import graph to compute execution depth.
 /// Uses BTreeSet for deterministic BFS order.
@@ -52,11 +53,20 @@ pub(crate) fn compute_exec_depth(
 /// Non-executable languages (html, css, scss, markdown, etc.) return false.
 /// Unknown languages are conservatively allowed (may have entry points).
 fn can_have_entry_points(lang: &str) -> bool {
-    lang_registry::profile(lang).semantics.is_executable
+    lang == "tsx" || lang_registry::profile(lang).semantics.is_executable
 }
 
 /// Detect if a file is an entry point
 pub(crate) fn detect_entry_points(file: &FileNode) -> Vec<EntryPoint> {
+    detect_entry_points_with_root(file, None)
+}
+
+/// Detect if a file is an entry point, using `scan_root` when available to check
+/// whether `<pkg>/src/index.ts` belongs to a package directory (has `package.json`).
+pub(crate) fn detect_entry_points_with_root(
+    file: &FileNode,
+    scan_root: Option<&Path>,
+) -> Vec<EntryPoint> {
     if is_non_production_path(&file.path) {
         return Vec::new();
     }
@@ -68,7 +78,7 @@ pub(crate) fn detect_entry_points(file: &FileNode) -> Vec<EntryPoint> {
 
     let mut entries = Vec::new();
 
-    if is_main_entry_by_name(file) {
+    if is_main_entry_by_name(file, scan_root) {
         entries.push(make_entry(file, "main"));
     }
 
@@ -96,17 +106,42 @@ fn is_non_production_path(path: &str) -> bool {
         || INFIXES.iter().any(|inf| p.contains(inf))
 }
 
+/// Return true if `path` is a package's `src/index.ts` entry point:
+/// either root `src/index.ts` or `<pkg>/src/index.ts` where `<pkg>/package.json` exists
+/// (when `scan_root` is provided; otherwise any `<pkg>/src/index.ts` not already nested under `src/`).
+fn is_package_src_index_ts(path: &str, scan_root: Option<&Path>) -> bool {
+    if path == "src/index.ts" {
+        return true;
+    }
+    let Some(pkg_dir) = path.strip_suffix("/src/index.ts") else {
+        return false;
+    };
+    if pkg_dir.is_empty() {
+        return true;
+    }
+    match scan_root {
+        Some(root) => root.join(pkg_dir).join("package.json").is_file(),
+        None => !pkg_dir.contains("/src/") && !pkg_dir.ends_with("/src") && pkg_dir != "src",
+    }
+}
+
 /// Check if the file name matches a known main/app/server entry point pattern.
 /// Uses `lang_registry::detect_lang_from_ext` for `main.*` files so that newly
 /// registered languages (e.g., zig, elixir, haskell, scala) are automatically
 /// recognized without maintaining a hardcoded extension list here.
-fn is_main_entry_by_name(file: &FileNode) -> bool {
+fn is_main_entry_by_name(file: &FileNode, scan_root: Option<&Path>) -> bool {
     let name_lower = file.name.to_lowercase();
     let path_depth = file.path.matches('/').count();
     // Check if this is a package index file (index.ts, index.js, __init__.py, etc.)
     // near the project root — these are entry points at depth <= 1.
     let profile = lang_registry::profile(&file.lang);
     if profile.is_package_index_file(&file.path) && path_depth <= 1 {
+        return true;
+    }
+    if is_package_src_index_ts(&file.path, scan_root) {
+        return true;
+    }
+    if name_lower == "app.tsx" || name_lower == "main.tsx" {
         return true;
     }
     if name_lower.starts_with("main.") {
@@ -168,5 +203,59 @@ fn make_entry(file: &FileNode, func: &str) -> EntryPoint {
         func: func.to_string(),
         lang: file.lang.clone(),
         confidence: "high".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts_file(path: &str) -> FileNode {
+        FileNode {
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            is_dir: false,
+            lines: 50,
+            logic: 40,
+            comments: 5,
+            blanks: 5,
+            funcs: 1,
+            mtime: 0.0,
+            gs: String::new(),
+            lang: "typescript".to_string(),
+            sa: None,
+            children: None,
+        }
+    }
+
+    #[test]
+    fn app_tsx_main_tsx_and_package_src_index_ts_are_entry_points() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sentrux-ep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("packages/ui/src")).unwrap();
+        std::fs::write(tmp.join("packages/ui/package.json"), r#"{"name":"ui"}"#).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src/nested/src")).unwrap();
+
+        assert!(!detect_entry_points_with_root(&ts_file("web/src/App.tsx"), Some(&tmp)).is_empty());
+        assert!(!detect_entry_points_with_root(&ts_file("apps/mobile/App.tsx"), Some(&tmp)).is_empty());
+        assert!(!detect_entry_points_with_root(&ts_file("apps/web/src/main.tsx"), Some(&tmp)).is_empty());
+        assert!(!detect_entry_points_with_root(&ts_file("src/index.ts"), Some(&tmp)).is_empty());
+        assert!(
+            !detect_entry_points_with_root(&ts_file("packages/ui/src/index.ts"), Some(&tmp)).is_empty(),
+            "package src/index.ts with sibling package.json must be an entry point"
+        );
+        assert!(
+            detect_entry_points_with_root(&ts_file("apps/web/src/nested/src/index.ts"), Some(&tmp)).is_empty(),
+            "non-package nested src/index.ts without package.json must not be an entry point"
+        );
+        assert!(
+            detect_entry_points_with_root(&ts_file("tests/App.tsx"), Some(&tmp)).is_empty(),
+            "test paths must still be excluded"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
