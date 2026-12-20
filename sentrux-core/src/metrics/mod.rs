@@ -355,6 +355,7 @@ fn collect_file_body_hashes(file: &FileNode, hash_map: &mut HashMap<u64, Vec<(St
         None => return,
     };
     for f in funcs {
+        if f.is_anonymous { continue; }
         if let Some(bh) = f.bh {
             if bh != 0 {
                 hash_map.entry(bh).or_default().push((file.path.clone(), f.n.clone(), f.ln));
@@ -518,7 +519,8 @@ fn collect_dead_functions(files: &[&FileNode]) -> Vec<FuncMetric> {
         for f in funcs {
             // Public/exported functions are NOT dead code — they're API surface.
             // Methods (self/this) are called via object dispatch — can't trace statically.
-            if f.is_public || f.is_method { continue; }
+            // Anonymous callbacks are invoked at their call site, never by symbol name.
+            if f.is_public || f.is_method || f.is_anonymous { continue; }
             if is_excluded_function(&f.n, &implicit, &file.lang) { continue; }
             if !is_called(&f.n, &all_calls) {
                 result.push(FuncMetric {

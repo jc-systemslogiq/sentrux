@@ -114,7 +114,9 @@ fn index_file_symbols<'a>(
     };
     if let Some(fns) = &sa.functions {
         for f in fns {
-            func_map.entry(f.n.as_str()).or_default().push(&file.path);
+            if !f.is_anonymous {
+                func_map.entry(f.n.as_str()).or_default().push(&file.path);
+            }
         }
     }
     if let Some(classes) = &sa.cls {

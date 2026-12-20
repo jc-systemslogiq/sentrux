@@ -41,7 +41,7 @@ mod tests {
                         n: "main".to_string(),
                         qn: None,
                         sl: 1, el: 5, ln: 5, cc: None, cog: None, pc: None, bh: None, d: None,
-                        co: Some(vec!["helper".to_string()]), is_public: false, is_method: false,
+                        co: Some(vec!["helper".to_string()]), is_public: false, is_method: false, is_anonymous: false,
                     }]),
                     cls: None,
                     imp: Some(vec![".utils".to_string()]),
@@ -57,7 +57,7 @@ mod tests {
                     functions: Some(vec![crate::core::types::FuncInfo {
                         n: "helper".to_string(),
                         qn: None,
-                        sl: 1, el: 3, ln: 3, cc: None, cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false,
+                        sl: 1, el: 3, ln: 3, cc: None, cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false, is_anonymous: false,
                     }]),
                     cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
                 }),
@@ -92,7 +92,7 @@ mod tests {
                     functions: Some(vec![crate::core::types::FuncInfo {
                         n: "sqrt".to_string(),
                         qn: None,
-                        sl: 1, el: 3, ln: 3, cc: None, cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false,
+                        sl: 1, el: 3, ln: 3, cc: None, cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false, is_anonymous: false,
                     }]),
                     cls: None, imp: None, co: None, tags: None, comment_lines: None, imp_sites: Vec::new(),
                 }),

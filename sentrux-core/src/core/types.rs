@@ -156,6 +156,10 @@ pub struct FuncInfo {
     /// Methods are called via object dispatch — static analysis can't trace all callers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_method: bool,
+    /// Whether this function is an anonymous function/callback (e.g. `Main > useEffect#2`).
+    /// Anonymous functions never count as dead code or duplicates and are not call targets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_anonymous: bool,
 }
 
 /// Information about a class, interface, or type definition.

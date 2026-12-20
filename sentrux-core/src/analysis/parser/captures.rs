@@ -875,6 +875,7 @@ pub(super) struct PendingFunc<'a> {
     pub node: tree_sitter::Node<'a>,
     pub raw_node: tree_sitter::Node<'a>,
     pub is_method_capture: bool,
+    pub is_anonymous: bool,
 }
 
 pub(super) fn collect_func_def<'a>(
@@ -902,27 +903,201 @@ pub(super) fn collect_func_def<'a>(
         node,
         raw_node,
         is_method_capture,
+        is_anonymous: false,
     });
 }
 
+/// Walk the AST of a TS/JS/TSX file in deterministic pre-order and collect all
+/// remaining anonymous functions/callbacks (`arrow_function`, `function_expression`,
+/// `generator_function`) that were not already captured as named or exported functions.
+pub(super) fn collect_anonymous_js_ts_functions<'a>(
+    root: tree_sitter::Node<'a>,
+    lang: &str,
+    pending: &mut Vec<PendingFunc<'a>>,
+    func_nodes: &mut HashMap<usize, usize>,
+) {
+    if !matches!(lang, "typescript" | "javascript" | "tsx") {
+        return;
+    }
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if is_anonymous_js_func_kind(node.kind()) && !func_nodes.contains_key(&node.id()) {
+            let idx = pending.len();
+            func_nodes.insert(node.id(), idx);
+            pending.push(PendingFunc {
+                name: String::new(),
+                node,
+                raw_node: node,
+                is_method_capture: false,
+                is_anonymous: true,
+            });
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+/// Extract the stable label for an anonymous callback from its immediate syntactic
+/// site: callee identifier/property when passed to a call or `new`, JSX attribute name
+/// when passed as a JSX callback prop, or `<anonymous>` otherwise.
+fn anonymous_callback_label(node: tree_sitter::Node<'_>, content: &[u8]) -> String {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression" => {
+                cur = parent;
+            }
+            "arguments" => {
+                if let Some(gp) = parent.parent() {
+                    let target = match gp.kind() {
+                        "call_expression" => gp.child_by_field_name("function"),
+                        "new_expression" => gp.child_by_field_name("constructor"),
+                        _ => None,
+                    };
+                    if let Some(callee) = target {
+                        let callee = unwrap_transparent_expr(callee);
+                        match callee.kind() {
+                            "identifier" | "super" => {
+                                if let Some(ident) = node_clean_ident(callee, content) {
+                                    return ident;
+                                }
+                            }
+                            "member_expression" => {
+                                if let Some(prop) = callee
+                                    .child_by_field_name("property")
+                                    .and_then(|p| node_clean_ident(p, content))
+                                {
+                                    return prop;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                break;
+            }
+            "jsx_expression" => {
+                if let Some(gp) = parent.parent() {
+                    if gp.kind() == "jsx_attribute" {
+                        if let Some(attr) = gp.named_child(0).and_then(|n| node_clean_ident(n, content)) {
+                            return attr;
+                        }
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    "<anonymous>".to_string()
+}
+
 pub(super) fn finalize_functions(
-    pending: Vec<PendingFunc<'_>>,
+    mut pending: Vec<PendingFunc<'_>>,
     pctx: &ParseContext<'_>,
     exported_names: &HashSet<String>,
 ) -> Vec<FuncInfo> {
+    // Deterministic AST pre-order (outer functions before nested inner functions).
+    pending.sort_by(|a, b| {
+        a.node
+            .start_byte()
+            .cmp(&b.node.start_byte())
+            .then_with(|| b.node.end_byte().cmp(&a.node.end_byte()))
+    });
+
+    // Exclude ALL nested functions (including anonymous callbacks) from CC and COG.
     let all_func_ids: HashSet<usize> = pending.iter().map(|pf| pf.node.id()).collect();
     let profile = crate::analysis::lang_registry::profile(pctx.lang);
-    let mut functions = Vec::with_capacity(pending.len());
+
+    // Precompute complexity & filter trivial 1-line no-branch anonymous callbacks.
+    let mut precomputed: Vec<(PendingFunc<'_>, u32, u32, u32, u32)> =
+        Vec::with_capacity(pending.len());
+    let mut kept_func_ids: HashSet<usize> = HashSet::with_capacity(pending.len());
 
     for pf in pending {
         let sl = pf.node.start_position().row as u32 + 1;
         let el = pf.node.end_position().row as u32 + 1;
-        let ln = count_own_lines(pf.node, &all_func_ids);
-        let body = pf.node.utf8_text(pctx.content).unwrap_or("");
         let (cc, cog) = compute_complexity(pf.node, pctx.content, profile, &all_func_ids);
+        let is_trivial_anonymous = pf.is_anonymous && sl == el && cc <= 1;
+        if is_trivial_anonymous {
+            continue;
+        }
+        kept_func_ids.insert(pf.node.id());
+        precomputed.push((pf, sl, el, cc, cog));
+    }
+
+    let mut functions = Vec::with_capacity(precomputed.len());
+    let mut final_names_by_node_id: HashMap<usize, String> = HashMap::with_capacity(precomputed.len());
+    let mut anon_name_counts: HashMap<String, usize> = HashMap::new();
+
+    for (pf, sl, el, cc, cog) in precomputed {
+        let ln = count_own_lines(pf.node, &kept_func_ids);
+        let body = pf.node.utf8_text(pctx.content).unwrap_or("");
         let pc = count_parameters(pf.node, pctx.content, pctx.lang);
+
+        if pf.is_anonymous {
+            let mut enclosing: Option<&str> = None;
+            let mut anc = pf.node.parent();
+            while let Some(a) = anc {
+                if let Some(scope_name) = final_names_by_node_id.get(&a.id()) {
+                    enclosing = Some(scope_name.as_str());
+                    break;
+                }
+                anc = a.parent();
+            }
+            let scope = enclosing.unwrap_or("<module>");
+            let label = anonymous_callback_label(pf.node, pctx.content);
+            let base = format!("{scope} > {label}");
+            let count = anon_name_counts
+                .entry(base.clone())
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+            let final_name = if *count == 1 {
+                base
+            } else {
+                format!("{base}#{count}")
+            };
+            final_names_by_node_id.insert(pf.node.id(), final_name.clone());
+            functions.push(FuncInfo {
+                n: final_name.clone(),
+                qn: Some(final_name),
+                sl,
+                el,
+                ln,
+                cc: Some(cc),
+                cog: Some(cog),
+                pc: Some(pc),
+                bh: None,
+                d: None,
+                co: None,
+                is_public: false,
+                is_method: false,
+                is_anonymous: true,
+            });
+            continue;
+        }
+
         let bh = hash_body(body, pctx.lang);
         let qn = extract_qualified_name(pf.node, &pf.name, pctx.content);
+        let scope_name = qn.clone().unwrap_or_else(|| pf.name.clone());
+        final_names_by_node_id.insert(pf.node.id(), scope_name);
         let is_method = detect_is_method(pf.node, pf.is_method_capture, profile);
         let is_top_level = qn.is_none() && !is_method;
         let is_public = detect_visibility(
@@ -950,6 +1125,7 @@ pub(super) fn finalize_functions(
             co: None,
             is_public: is_public || is_test,
             is_method,
+            is_anonymous: false,
         });
     }
 

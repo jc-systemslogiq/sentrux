@@ -709,6 +709,7 @@ mod tests {
                 co: None,
                 is_public: false,
                 is_method: false,
+                is_anonymous: false,
             }]),
             cls: None,
             imp: None,

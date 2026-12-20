@@ -1351,4 +1351,197 @@ function trulyUnused() {
         assert!(dead_names.contains(&"trulyUnused"));
     }
 
+    #[test]
+    fn anonymous_callbacks_measured_independently_with_stable_names_and_exclusions() {
+        let base_tsx = r#"import { useEffect, useState } from 'react';
+
+export function Main(items: number[], flag: boolean) {
+  const [count, setCount] = useState(0);
+  const doubled = items.map(x => x * 2);
+  const filtered = items.filter(x => x > 0 && flag);
+
+  useEffect(() => {
+    if (flag) {
+      setCount(count + 1);
+    }
+  }, [flag]);
+
+  useEffect(() => {
+    if (flag) {
+      setCount(count + 1);
+    }
+  }, [flag]);
+
+  return <div>{doubled.length + filtered.length}</div>;
+}
+"#;
+        // Shifted version with extra blank lines & comments — names must stay identical.
+        let shifted_tsx = format!("\n\n// leading comment\n\n{base_tsx}");
+
+        let sa = parse_bytes(base_tsx.as_bytes(), "tsx").expect("tsx parse failed");
+        let sa_shifted = parse_bytes(shifted_tsx.as_bytes(), "tsx").expect("shifted tsx parse failed");
+        let fns = sa.functions.as_ref().expect("expected functions");
+        let fns_shifted = sa_shifted.functions.as_ref().expect("expected shifted functions");
+
+        let names: Vec<&str> = fns.iter().map(|f| f.n.as_str()).collect();
+        let names_shifted: Vec<&str> = fns_shifted.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(names, names_shifted, "anonymous callback names must stay stable when lines move");
+
+        // Trivial 1-line no-branch callback (`items.map(x => x * 2)`) must NOT be listed.
+        assert!(
+            !names.iter().any(|n| n.contains("map")),
+            "trivial 1-line no-branch callback should not be listed: {names:?}"
+        );
+        // Hook call with no callback (`useState`) must still NOT be a definition.
+        assert!(
+            !names.iter().any(|n| n == &"useState" || n == &"useEffect"),
+            "hook call itself must not be a definition: {names:?}"
+        );
+
+        // Branched 1-line callback (`items.filter(x => x > 0 && flag)`) MUST be listed.
+        let filter_cb = fns
+            .iter()
+            .find(|f| f.n == "Main > filter")
+            .unwrap_or_else(|| panic!("expected `Main > filter`, got {names:?}"));
+        assert_eq!(filter_cb.cc, Some(2));
+        assert_eq!(filter_cb.ln, 1);
+
+        // Two multi-line `useEffect` callbacks get stable disambiguated names (`#2` on the second).
+        let eff1 = fns
+            .iter()
+            .find(|f| f.n == "Main > useEffect")
+            .unwrap_or_else(|| panic!("expected `Main > useEffect`, got {names:?}"));
+        let eff2 = fns
+            .iter()
+            .find(|f| f.n == "Main > useEffect#2")
+            .unwrap_or_else(|| panic!("expected `Main > useEffect#2`, got {names:?}"));
+        assert_eq!(eff1.cc, Some(2));
+        assert_eq!(eff2.cc, Some(2));
+        assert_eq!(eff1.ln, 5);
+        assert_eq!(eff2.ln, 5);
+
+        // Enclosing `Main` must exclude all nested callback branches and lines.
+        let main_fn = fns.iter().find(|f| f.n == "Main").expect("missing Main");
+        assert_eq!(main_fn.cc, Some(1), "Main own CC must exclude callbacks: {main_fn:?}");
+        assert_eq!(main_fn.cog, Some(0), "Main own COG must exclude callbacks: {main_fn:?}");
+        // Main spans lines 3..=21 (19 lines); excluded listed callbacks: filter (1) + eff1 (5) + eff2 (5) = 11 -> own = 8.
+        assert_eq!(main_fn.ln, 8, "Main own lines must exclude listed callbacks while keeping trivial line: {main_fn:?}");
+
+        // Identical anonymous callbacks must NEVER count as dead code or duplicates.
+        let mut node = crate::metrics::test_helpers::file("src/Main.tsx");
+        node.lang = "tsx".into();
+        node.sa = Some(sa);
+        let snap = crate::metrics::test_helpers::snap_with_edges(vec![], vec![node]);
+        let health = crate::metrics::compute_health(&snap);
+        assert!(
+            health.dead_functions.is_empty(),
+            "anonymous callbacks must never count as dead code: {:?}",
+            health.dead_functions
+        );
+        assert!(
+            health.duplicate_groups.is_empty(),
+            "identical anonymous callbacks must never count as duplicates: {:?}",
+            health.duplicate_groups
+        );
+
+        // Works identically across TS, JS, and Vue scripts.
+        let js_ts_code = br#"export function run(list) {
+  const trivial = list.map(x => x + 1);
+  list.forEach((item) => {
+    if (item > 0) {
+      console.log(item);
+    }
+  });
+  return trivial;
+}
+"#;
+        for lang in ["typescript", "javascript"] {
+            let lsa = parse_bytes(js_ts_code, lang).unwrap_or_else(|| panic!("{lang} parse failed"));
+            let lfns = lsa.functions.as_ref().expect("expected functions");
+            let run_fn = lfns.iter().find(|f| f.n == "run").expect("missing run");
+            let cb = lfns
+                .iter()
+                .find(|f| f.n == "run > forEach")
+                .unwrap_or_else(|| panic!("{lang}: missing `run > forEach`, got {:?}", lfns));
+            assert_eq!(run_fn.cc, Some(1));
+            assert_eq!(cb.cc, Some(2));
+            assert!(!lfns.iter().any(|f| f.n.contains("map")));
+        }
+
+        let vue_code = br#"<template><div /></template>
+<script setup lang="ts">
+import { watch } from 'vue';
+function setup(src: any) {
+  watch(src, () => {
+    if (src.value) {
+      console.log(src.value);
+    }
+  });
+}
+</script>
+"#;
+        let vsa = parse_bytes(vue_code, "vue").expect("vue parse failed");
+        let vfns = vsa.functions.as_ref().expect("expected vue functions");
+        let setup = vfns.iter().find(|f| f.n == "setup").expect("missing setup");
+        let watch_cb = vfns
+            .iter()
+            .find(|f| f.n == "setup > watch")
+            .unwrap_or_else(|| panic!("vue: missing `setup > watch`, got {:?}", vfns));
+        assert_eq!(setup.cc, Some(1));
+        assert_eq!(watch_cb.cc, Some(2));
+
+        // A call never resolves to an anonymous function by name, even when the file is imported
+        // and the caller explicitly references that exact symbol string.
+        let callee_code = br#"watch(() => {
+  if (true) {
+    return 1;
+  }
+  return 0;
+});
+"#;
+        let caller_code = br#"import './callee';
+export function trigger() {
+  watch();
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("sentrux_anon_call_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/callee.ts"), callee_code).unwrap();
+        std::fs::write(tmp.join("src/caller.ts"), caller_code).unwrap();
+
+        let callee_sa = parse_bytes(callee_code, "typescript").unwrap();
+        let anon_name = callee_sa
+            .functions
+            .as_ref()
+            .and_then(|fs| fs.first())
+            .expect("expected anonymous watch callback in callee")
+            .n
+            .clone();
+        assert_eq!(anon_name, "<module> > watch");
+
+        let mut callee = crate::metrics::test_helpers::file("src/callee.ts");
+        callee.lang = "typescript".into();
+        callee.sa = Some(callee_sa);
+
+        let mut caller_sa = parse_bytes(caller_code, "typescript").unwrap();
+        caller_sa
+            .co
+            .get_or_insert_with(Vec::new)
+            .push(anon_name.clone());
+        let mut caller = crate::metrics::test_helpers::file("src/caller.ts");
+        caller.lang = "typescript".into();
+        caller.sa = Some(caller_sa);
+
+        let files = vec![&callee, &caller];
+        let g = crate::analysis::graph::build_graphs(&files, Some(&tmp), 10);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(g.import_edges.len(), 1, "caller must resolve runtime import to callee");
+        assert!(
+            g.call_edges.is_empty(),
+            "call must never resolve to an anonymous callback by name: {:?}",
+            g.call_edges
+        );
+    }
+
 }

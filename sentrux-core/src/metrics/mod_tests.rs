@@ -287,7 +287,7 @@ mod tests {
                     pc: None,
                     bh: None,
                     d: None,
-                    co: None, is_public: false, is_method: false,
+                    co: None, is_public: false, is_method: false, is_anonymous: false,
                 }]),
                 cls: None,
                 imp: None,

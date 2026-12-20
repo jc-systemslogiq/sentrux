@@ -19,9 +19,9 @@ mod ast_import_test;
 
 
 use self::captures::{
-    classify_captures, collect_exported_js_ts_functions, collect_exported_names, collect_func_def,
-    finalize_functions, process_class_def, process_import, ImportContext, ImportSink, MatchKind,
-    ParseContext, PendingFunc,
+    classify_captures, collect_anonymous_js_ts_functions, collect_exported_js_ts_functions,
+    collect_exported_names, collect_func_def, finalize_functions, process_class_def,
+    process_import, ImportContext, ImportSink, MatchKind, ParseContext, PendingFunc,
 };
 use crate::core::types::{FuncInfo, ImportKind, ImportSite, StructuralAnalysis};
 use std::cell::RefCell;
@@ -220,6 +220,7 @@ fn extract_vue_sfc_detailed(tree: &Tree, content: &[u8]) -> ParseOutcome {
     mark_comment_lines(root, 0, &mut is_comment);
 
     let mut functions: Vec<FuncInfo> = Vec::new();
+    let mut vue_anon_counts: HashMap<String, usize> = HashMap::new();
     let mut classes: Vec<crate::core::types::ClassInfo> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
     let mut import_set: HashSet<String> = HashSet::new();
@@ -274,6 +275,18 @@ fn extract_vue_sfc_detailed(tree: &Tree, content: &[u8]) -> ParseOutcome {
             for mut f in sub_fns {
                 f.sl += line_offset;
                 f.el += line_offset;
+                if f.is_anonymous {
+                    let base = f.n.clone();
+                    let count = vue_anon_counts
+                        .entry(base.clone())
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    if *count > 1 {
+                        let deduped = format!("{base}#{count}");
+                        f.n = deduped.clone();
+                        f.qn = Some(deduped);
+                    }
+                }
                 functions.push(f);
             }
         }
@@ -544,6 +557,12 @@ pub(crate) fn extract_with_queries_detailed(
         content,
         lang,
         &exported_names,
+        &mut state.pending_funcs,
+        &mut state.func_nodes,
+    );
+    collect_anonymous_js_ts_functions(
+        tree.root_node(),
+        lang,
         &mut state.pending_funcs,
         &mut state.func_nodes,
     );

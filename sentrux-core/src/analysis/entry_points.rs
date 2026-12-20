@@ -156,7 +156,7 @@ fn collect_sa_entry_points(file: &FileNode, entries: &mut Vec<EntryPoint>) {
     }
 
     if let Some(fns) = &sa.functions {
-        if fns.iter().any(|f| f.n == "main") {
+        if fns.iter().any(|f| !f.is_anonymous && f.n == "main") {
             add_entry_if_new(file, "main", entries);
         }
     }
