@@ -65,6 +65,7 @@ jobs:
           if [ "$DOWNLOADED" = false ]; then
             echo "Grammar download failed from all recent tags"
           fi
+          ./scripts/install-tsx-grammar.sh
 
       - name: Sync embedded plugin configs
         run: cargo run -- plugin sync

@@ -1165,3 +1165,102 @@ div { display: block; }
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn install_tsx_grammar_script_is_wired_in_ci_and_noop_when_pinned() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script_path = workspace_root.join("scripts/install-tsx-grammar.sh");
+    assert!(script_path.is_file(), "missing {}", script_path.display());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&script_path).unwrap().permissions().mode();
+        assert!(mode & 0o111 != 0, "install-tsx-grammar.sh must be executable");
+    }
+
+    let script_src = fs::read_to_string(&script_path).unwrap();
+    let pin = script_src
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PIN_COMMIT=\""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("PIN_COMMIT must be set in scripts/install-tsx-grammar.sh");
+    assert_eq!(pin.len(), 40, "PIN_COMMIT should be a full 40-char git SHA: {pin}");
+
+    // Verify ci.yml invokes the script inside "Install language grammars".
+    let ci_yml = fs::read_to_string(workspace_root.join(".github/workflows/ci.yml")).unwrap();
+    let install_idx = ci_yml
+        .find("Install language grammars")
+        .expect("ci.yml missing Install language grammars step");
+    let after_install = &ci_yml[install_idx..];
+    let next_step = after_install[1..]
+        .find("\n      - name:")
+        .map(|i| i + 1)
+        .unwrap_or(after_install.len());
+    let install_step = &after_install[..next_step];
+    assert!(
+        install_step.contains("scripts/install-tsx-grammar.sh"),
+        "Install language grammars step must call scripts/install-tsx-grammar.sh:\n{install_step}"
+    );
+
+    // Prepare a fake PATH where git and cc fail immediately if invoked.
+    let fake_bin = unique_dir("tsx_script_fake_bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["git", "cc"] {
+            let p = fake_bin.join(tool);
+            fs::write(&p, "#!/bin/sh\necho unexpected call to tool >&2\nexit 99\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let poisoned_path = format!("{}:{}", fake_bin.display(), orig_path);
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+
+    // 1. Honours SENTRUX_PLUGINS_DIR and does nothing when grammar + pin match.
+    let custom_plugins = unique_dir("tsx_script_plugins");
+    let grammars_dir = custom_plugins.join("tsx/grammars");
+    fs::create_dir_all(&grammars_dir).unwrap();
+    let sentinel = b"pinned-sentinel-payload";
+    fs::write(grammars_dir.join(grammar_file), sentinel).unwrap();
+    fs::write(grammars_dir.join(format!("{grammar_file}.pin")), format!("{pin}\n")).unwrap();
+
+    let out = Command::new(&script_path)
+        .env("SENTRUX_PLUGINS_DIR", &custom_plugins)
+        .env("PATH", &poisoned_path)
+        .output()
+        .expect("failed to execute install-tsx-grammar.sh");
+    assert!(
+        out.status.success(),
+        "expected no-op success with SENTRUX_PLUGINS_DIR: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(grammars_dir.join(grammar_file)).unwrap(), sentinel);
+
+    // 2. Falls back to $HOME/.sentrux/plugins when SENTRUX_PLUGINS_DIR is unset.
+    let fake_home = unique_dir("tsx_script_home");
+    let home_grammars = fake_home.join(".sentrux/plugins/tsx/grammars");
+    fs::create_dir_all(&home_grammars).unwrap();
+    fs::write(home_grammars.join(grammar_file), sentinel).unwrap();
+    fs::write(home_grammars.join(format!("{grammar_file}.pin")), format!("{pin}\n")).unwrap();
+
+    let out_home = Command::new(&script_path)
+        .env_remove("SENTRUX_PLUGINS_DIR")
+        .env("HOME", &fake_home)
+        .env("PATH", &poisoned_path)
+        .output()
+        .expect("failed to execute install-tsx-grammar.sh with HOME");
+    assert!(
+        out_home.status.success(),
+        "expected no-op success with HOME fallback: stderr={}",
+        String::from_utf8_lossy(&out_home.stderr)
+    );
+    assert_eq!(fs::read(home_grammars.join(grammar_file)).unwrap(), sentinel);
+
+    let _ = fs::remove_dir_all(&fake_bin);
+    let _ = fs::remove_dir_all(&custom_plugins);
+    let _ = fs::remove_dir_all(&fake_home);
+}

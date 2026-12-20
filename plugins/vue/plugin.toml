@@ -30,7 +30,7 @@ test_dir_infixes = ["/__tests__/", "/test/", "/tests/"]
 
 [semantics.project]
 manifest_files = ["package.json"]
-ignored_dirs = ["node_modules", "dist", "build", ".next", "coverage"]
+ignored_dirs = ["node_modules", "dist"]
 source_dirs = ["src", "lib", "packages"]
 
 [semantics.resolver]
