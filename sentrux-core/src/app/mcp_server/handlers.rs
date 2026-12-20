@@ -134,37 +134,31 @@ fn handle_health(_args: &Value, tier: &Tier, state: &mut McpState) -> Result<Val
         "cross_module_edges": h.cross_module_edges
     });
 
-    // Pro: root-cause-organized diagnostics. Tells AI WHERE to focus for each root cause.
-    if crate::pro_registry::has(crate::pro_registry::ProFeature::McpDiagnostics) {
-        result["diagnostics"] = json!({
-            "modularity": {
-                "god_files": h.god_files.iter().map(|f| json!({"path": f.path, "fan_out": f.value})).collect::<Vec<_>>(),
-                "hotspot_files": h.hotspot_files.iter().map(|f| json!({"path": f.path, "fan_in": f.value})).collect::<Vec<_>>(),
-                "most_unstable": h.most_unstable.iter().take(10).map(|m| json!({"path": m.path, "instability": m.instability, "fan_in": m.fan_in, "fan_out": m.fan_out})).collect::<Vec<_>>(),
-            },
-            "acyclicity": {
-                "cycles": h.circular_dep_files.iter().collect::<Vec<_>>(),
-            },
-            "depth": {
-                "max_depth": h.max_depth,
-            },
-            "equality": {
-                "complex_functions": h.complex_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "cc": f.value})).collect::<Vec<_>>(),
-                "cog_complex_functions": h.cog_complex_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "cog": f.value})).collect::<Vec<_>>(),
-                "long_functions": h.long_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "lines": f.value})).collect::<Vec<_>>(),
-                "large_files": h.long_files.iter().take(10).map(|f| json!({"path": f.path, "lines": f.value})).collect::<Vec<_>>(),
-                "high_param_functions": h.high_param_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "params": f.value})).collect::<Vec<_>>(),
-            },
-            "redundancy": {
-                "dead_functions": h.dead_functions.iter().take(50).map(|f| json!({"file": f.file, "func": f.func, "lines": f.value})).collect::<Vec<_>>(),
-                "duplicate_groups": h.duplicate_groups.iter().take(20).map(|g| json!({"instances": g.instances.iter().map(|(file, func, lines)| json!({"file": file, "func": func, "lines": lines})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            },
-        });
-    } else {
-        result["upgrade"] = json!({
-            "message": "Upgrade to Pro for root-cause diagnostics: https://github.com/sentrux/sentrux"
-        });
-    }
+    // Return already-computed root-cause-organized diagnostics directly.
+    result["diagnostics"] = json!({
+        "modularity": {
+            "god_files": h.god_files.iter().map(|f| json!({"path": f.path, "fan_out": f.value})).collect::<Vec<_>>(),
+            "hotspot_files": h.hotspot_files.iter().map(|f| json!({"path": f.path, "fan_in": f.value})).collect::<Vec<_>>(),
+            "most_unstable": h.most_unstable.iter().take(10).map(|m| json!({"path": m.path, "instability": m.instability, "fan_in": m.fan_in, "fan_out": m.fan_out})).collect::<Vec<_>>(),
+        },
+        "acyclicity": {
+            "cycles": h.cycles,
+        },
+        "depth": {
+            "max_depth": h.max_depth,
+        },
+        "equality": {
+            "complex_functions": h.complex_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "qualified_symbol": f.qualified_func, "start_line": f.start_line, "end_line": f.end_line, "cc": f.value})).collect::<Vec<_>>(),
+            "cog_complex_functions": h.cog_complex_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "qualified_symbol": f.qualified_func, "start_line": f.start_line, "end_line": f.end_line, "cog": f.value})).collect::<Vec<_>>(),
+            "long_functions": h.long_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "qualified_symbol": f.qualified_func, "start_line": f.start_line, "end_line": f.end_line, "lines": f.value})).collect::<Vec<_>>(),
+            "large_files": h.long_files.iter().take(10).map(|f| json!({"path": f.path, "lines": f.value})).collect::<Vec<_>>(),
+            "high_param_functions": h.high_param_functions.iter().take(20).map(|f| json!({"file": f.file, "func": f.func, "qualified_symbol": f.qualified_func, "start_line": f.start_line, "end_line": f.end_line, "params": f.value})).collect::<Vec<_>>(),
+        },
+        "redundancy": {
+            "dead_functions": h.dead_functions.iter().take(50).map(|f| json!({"file": f.file, "func": f.func, "lines": f.value})).collect::<Vec<_>>(),
+            "duplicate_groups": h.duplicate_groups.iter().take(20).map(|g| json!({"instances": g.instances.iter().map(|(file, func, lines)| json!({"file": file, "func": func, "lines": lines})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        },
+    });
 
     Ok(result)
 }
@@ -295,11 +289,13 @@ fn handle_check_rules(_args: &Value, tier: &Tier, state: &mut McpState) -> Resul
     let a = state.cached_arch.as_ref().ok_or("No scan data. Call 'scan' first.")?;
     let snap = state.cached_snapshot.as_ref().ok_or("No scan data. Call 'scan' first.")?;
 
-    let config = crate::metrics::rules::RulesConfig::try_load(root)
-        .ok_or_else(|| format!(
+    let config = crate::metrics::rules::RulesConfig::load_from_root(root).map_err(|e| match e {
+        crate::metrics::rules::RulesLoadError::NotFound(_) => format!(
             "No rules file found at {}/.sentrux/rules.toml. Create one to define architectural constraints.",
             root.display()
-        ))?;
+        ),
+        other => other.to_string(),
+    })?;
 
     let result = crate::metrics::rules::check_rules(&config, h, a, &snap.import_graph);
 

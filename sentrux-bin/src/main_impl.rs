@@ -1840,6 +1840,18 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn parses_check_json_format() {
+        let cli = Cli::try_parse_from(["sentrux", "check", ".", "--format", "json"]).unwrap();
+        match cli.command {
+            Some(Command::Check { path, format }) => {
+                assert_eq!(path, ".");
+                assert_eq!(format, OutputFormat::Json);
+            }
+            _ => panic!("expected check command"),
+        }
+    }
+
+    #[test]
     fn parses_debt_json_format() {
         let cli = Cli::try_parse_from(["sentrux", "debt", ".", "--format", "json"]).unwrap();
         match cli.command {
