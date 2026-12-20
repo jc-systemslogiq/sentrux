@@ -421,7 +421,7 @@ struct ExtractionState<'a> {
     import_set: HashSet<String>,
     import_sites: Vec<ImportSite>,
     import_site_set: HashSet<(String, u32, ImportKind)>,
-    calls_raw: Vec<(String, u32)>,
+    calls_raw: Vec<(String, usize, usize)>,
     tags: Vec<String>,
     tag_set: HashSet<String>,
 }
@@ -483,7 +483,8 @@ impl<'a> ExtractionState<'a> {
             }
             Some(MatchKind::Call) => {
                 if let Some(name) = r.name_text {
-                    self.calls_raw.push((name, r.call_line));
+                    self.calls_raw
+                        .push((name, r.call_start_byte, r.call_end_byte));
                 }
             }
             None => {}
@@ -501,8 +502,10 @@ impl<'a> ExtractionState<'a> {
         pctx: &ParseContext<'_>,
         exported_names: &HashSet<String>,
     ) -> DetailedParseResult {
-        let mut functions = finalize_functions(self.pending_funcs, pctx, exported_names);
-        let module_calls = distribute_calls_to_functions(&self.calls_raw, &mut functions);
+        let (mut functions, func_spans) =
+            finalize_functions(self.pending_funcs, pctx, exported_names);
+        let module_calls =
+            distribute_calls_to_functions(&self.calls_raw, &func_spans, &mut functions);
         let analysis = StructuralAnalysis {
             functions: if functions.is_empty() { None } else { Some(functions) },
             cls: if self.classes.is_empty() { None } else { Some(self.classes) },
@@ -584,23 +587,26 @@ pub(crate) fn extract_with_queries(
 
 
 /// Distribute calls to their containing functions.
-/// Each call is assigned to the innermost function whose [sl, el] range
-/// contains the call's source line. Calls outside any function go to
-/// the file-level `co` (module-level code). Returns module-level calls.
-/// Find the index of the innermost function containing a given line.
-/// Uses binary search on a pre-sorted (by start line) slice for O(log F) lookup.
-fn find_containing_function(sorted_indices: &[(u32, u32, usize)], line: u32) -> Option<usize> {
-    // sorted_indices: Vec of (sl, el, original_index), sorted by sl ascending.
-    // Binary search for the rightmost function whose sl <= line.
-    let pos = sorted_indices.partition_point(|&(sl, _, _)| sl <= line);
+/// Each call is assigned to the innermost function whose source byte span
+/// `[start_byte, end_byte]` contains the call's byte span. Calls outside any
+/// function go to the file-level `co` (module-level code). Returns module-level calls.
+/// Find the index of the innermost function containing `[call_start, call_end]`.
+/// Uses binary search on a pre-sorted `(start_byte ASC, end_byte DESC)` slice for O(log F) lookup.
+fn find_containing_function(
+    sorted_spans: &[(usize, usize, usize)],
+    call_start: usize,
+    call_end: usize,
+) -> Option<usize> {
+    let pos = sorted_spans.partition_point(|&(start, _, _)| start <= call_start);
     if pos == 0 {
         return None;
     }
-    // Walk backwards from pos-1 to find the innermost (highest sl) function containing line.
-    // Since sorted by sl, the first match walking back from pos-1 is the innermost.
+    // Walk backwards from pos-1: because AST function nodes are strictly nested
+    // and sorted outer-before-inner on start_byte ties, the first span covering
+    // [call_start, call_end] is the innermost function.
     for i in (0..pos).rev() {
-        let (sl, el, orig_idx) = sorted_indices[i];
-        if line >= sl && line <= el {
+        let (start, end, orig_idx) = sorted_spans[i];
+        if call_start >= start && call_end <= end {
             return Some(orig_idx);
         }
     }
@@ -619,23 +625,24 @@ fn assign_deduped_calls(functions: &mut [FuncInfo], func_calls: &mut [Vec<String
 }
 
 fn distribute_calls_to_functions(
-    calls_raw: &[(String, u32)],
+    calls_raw: &[(String, usize, usize)],
+    func_spans: &[(usize, usize)],
     functions: &mut [FuncInfo],
 ) -> Vec<String> {
-    // Build sorted index for O(log F) lookup per call site.
-    let mut sorted_indices: Vec<(u32, u32, usize)> = functions
+    // Build sorted span index for O(log F) lookup per call site.
+    let mut sorted_spans: Vec<(usize, usize, usize)> = func_spans
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.sl, f.el, i))
+        .map(|(i, &(start, end))| (start, end, i))
         .collect();
-    sorted_indices.sort_unstable_by_key(|&(sl, _, _)| sl);
+    sorted_spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut func_calls: Vec<Vec<String>> = vec![Vec::new(); functions.len()];
     let mut module_calls: Vec<String> = Vec::new();
     let mut module_call_set: HashSet<String> = HashSet::new();
 
-    for (call_name, line) in calls_raw {
-        match find_containing_function(&sorted_indices, *line) {
+    for &(ref call_name, call_start, call_end) in calls_raw {
+        match find_containing_function(&sorted_spans, call_start, call_end) {
             Some(idx) => func_calls[idx].push(call_name.clone()),
             None => {
                 if module_call_set.insert(call_name.clone()) {

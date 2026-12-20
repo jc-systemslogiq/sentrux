@@ -33,7 +33,8 @@ pub(super) struct CaptureResult<'a> {
     pub(super) import_node: Option<tree_sitter::Node<'a>>,
     pub(super) import_kind: Option<ImportKind>,
     pub(super) import_line: u32,
-    pub(super) call_line: u32,
+    pub(super) call_start_byte: usize,
+    pub(super) call_end_byte: usize,
 }
 
 /// Mutable sink for extracted import specifiers, their 1-based source lines, and kinds.
@@ -115,7 +116,8 @@ fn handle_definition_capture<'a>(
         "reference.call" | "reference.class" | "reference.send" | "call" => {
             if r.match_type.is_none() {
                 r.match_type = Some(MatchKind::Call);
-                r.call_line = cap.node.start_position().row as u32 + 1;
+                r.call_start_byte = cap.node.start_byte();
+                r.call_end_byte = cap.node.end_byte();
             }
             true
         }
@@ -211,7 +213,8 @@ pub(super) fn classify_captures<'a>(
         import_node: None,
         import_kind: None,
         import_line: 0,
-        call_line: 0,
+        call_start_byte: 0,
+        call_end_byte: 0,
     };
 
     for cap in captures {
@@ -1045,7 +1048,7 @@ pub(super) fn finalize_functions(
     mut pending: Vec<PendingFunc<'_>>,
     pctx: &ParseContext<'_>,
     exported_names: &HashSet<String>,
-) -> Vec<FuncInfo> {
+) -> (Vec<FuncInfo>, Vec<(usize, usize)>) {
     // Deterministic AST pre-order (outer functions before nested inner functions).
     pending.sort_by(|a, b| {
         a.node
@@ -1076,11 +1079,13 @@ pub(super) fn finalize_functions(
     }
 
     let mut functions = Vec::with_capacity(precomputed.len());
+    let mut func_spans = Vec::with_capacity(precomputed.len());
     let mut final_names_by_node_id: HashMap<usize, String> = HashMap::with_capacity(precomputed.len());
     let mut anon_name_counts: HashMap<String, usize> = HashMap::new();
 
     for (pf, sl, el, cc, cog) in precomputed {
-        let ln = count_own_lines(pf.node, &kept_func_ids);
+        let ln = count_own_lines(pf.node, pctx.content, &kept_func_ids);
+        let span = (pf.node.start_byte(), pf.node.end_byte());
         let body = pf.node.utf8_text(pctx.content).unwrap_or("");
         let pc = count_parameters(pf.node, pctx.content, pctx.lang);
 
@@ -1107,6 +1112,7 @@ pub(super) fn finalize_functions(
                 format!("{base}#{count}")
             };
             final_names_by_node_id.insert(pf.node.id(), final_name.clone());
+            func_spans.push(span);
             functions.push(FuncInfo {
                 n: final_name.clone(),
                 qn: Some(final_name),
@@ -1143,6 +1149,7 @@ pub(super) fn finalize_functions(
             profile,
         );
         let is_test = detect_is_test(pf.raw_node, body, pctx.content, profile);
+        func_spans.push(span);
         functions.push(FuncInfo {
             n: pf.name,
             qn,
@@ -1161,7 +1168,7 @@ pub(super) fn finalize_functions(
         });
     }
 
-    functions
+    (functions, func_spans)
 }
 
 pub(super) fn process_class_def(

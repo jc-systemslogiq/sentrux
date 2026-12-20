@@ -1427,8 +1427,10 @@ export function Main(items: number[], flag: boolean) {
         let main_fn = fns.iter().find(|f| f.n == "Main").expect("missing Main");
         assert_eq!(main_fn.cc, Some(1), "Main own CC must exclude callbacks: {main_fn:?}");
         assert_eq!(main_fn.cog, Some(0), "Main own COG must exclude callbacks: {main_fn:?}");
-        // Main spans lines 3..=21 (19 lines); excluded listed callbacks: filter (1) + eff1 (5) + eff2 (5) = 11 -> own = 8.
-        assert_eq!(main_fn.ln, 8, "Main own lines must exclude listed callbacks while keeping trivial line: {main_fn:?}");
+        // Main spans lines 3..=21 (19 lines); only the 6 purely-nested interior lines of
+        // eff1 (9..=11) and eff2 (15..=17) are excluded — shared lines (`filter`, `useEffect`,
+        // `}, [flag]);`) also hold Main's code and stay in Main's line count: 19 - 6 = 13.
+        assert_eq!(main_fn.ln, 13, "Main own lines must keep shared lines and exclude purely nested lines: {main_fn:?}");
 
         // Identical anonymous callbacks must NEVER count as dead code or duplicates.
         let mut node = crate::metrics::test_helpers::file("src/Main.tsx");
@@ -1741,6 +1743,104 @@ export const registered = register(() => {
                 "named callback {private_cb} inside non-wrapper call must not be public: {f:?}"
             );
         }
+    }
+
+    #[test]
+    fn shared_lines_stay_in_enclosing_count_and_calls_follow_source_span() {
+        let code = br#"export function Main(items: number[], flag: boolean) {
+  const filtered = items.filter(x => x > 0 && flag);
+  useEffect(() => {
+    if (flag) {
+      innerEffectCall();
+    }
+  }, [flag]);
+  const x = 1; function inlineFn() {
+    return 2;
+  } return afterFn(x) + inlineFn() + filtered.length;
+}
+
+export function pureWrapper() {
+  useEffect(
+    () => {
+      if (true) {
+        pureInner();
+      }
+    }
+  );
+}
+
+export function oneLine(items: number[]) { function inner() { insideInner(); } const out = items.filter(x => x > 0 && insideFilter(x)); afterAll(); return out; }
+
+const helper = () => insideHelper(); moduleAfter();
+"#;
+        let sa = parse_bytes(code, "tsx").expect("tsx parse failed");
+        let fns = sa.functions.as_ref().expect("expected functions");
+        let by_name = |n: &str| {
+            fns.iter()
+                .find(|f| f.n == n)
+                .unwrap_or_else(|| panic!("missing {n} in {fns:?}"))
+        };
+
+        // Main spans lines 1..=11 (11 lines). Purely nested lines: 4, 5, 6 (useEffect body) + 9 (inlineFn body) = 4.
+        // Shared lines 2, 3, 7, 8, 10 all hold Main's own code and stay in Main's line count: 11 - 4 = 7.
+        let main_fn = by_name("Main");
+        let main_filter = by_name("Main > filter");
+        let main_effect = by_name("Main > useEffect");
+        let inline_fn = by_name("inlineFn");
+        assert_eq!(main_fn.ln, 7, "Main own lines must keep shared lines: {main_fn:?}");
+        assert_eq!(main_filter.ln, 1);
+        assert_eq!(main_effect.ln, 5);
+        assert_eq!(inline_fn.ln, 3);
+
+        // pureWrapper spans lines 13..=21 (9 lines); callback sits on its own lines 15..=19 (5 lines)
+        // with no enclosing code on boundary lines -> 9 - 5 = 4.
+        let pure_wrapper = by_name("pureWrapper");
+        assert_eq!(pure_wrapper.ln, 4, "pureWrapper own lines: {pure_wrapper:?}");
+
+        // Span-based call assignment in Main (not line-based):
+        fn calls_of(f: &crate::core::types::FuncInfo) -> Vec<&str> {
+            f.co.iter().flatten().map(String::as_str).collect()
+        }
+        let main_calls = calls_of(main_fn);
+        let filter_calls = calls_of(main_filter);
+        let effect_calls = calls_of(main_effect);
+        let inline_calls = calls_of(inline_fn);
+
+        assert!(main_calls.contains(&"filter"), "filter call must belong to Main: {main_calls:?}");
+        assert!(main_calls.contains(&"useEffect"), "useEffect call must belong to Main: {main_calls:?}");
+        assert!(main_calls.contains(&"afterFn"), "afterFn on inlineFn's closing line must belong to Main: {main_calls:?}");
+        assert!(main_calls.contains(&"inlineFn"), "inlineFn call on its own closing line must belong to Main: {main_calls:?}");
+        assert!(!main_calls.contains(&"innerEffectCall"), "innerEffectCall must not leak into Main: {main_calls:?}");
+
+        assert!(!filter_calls.contains(&"filter"), "filter call must not be assigned to its callback: {filter_calls:?}");
+        assert!(!effect_calls.contains(&"useEffect"), "useEffect call must not be assigned to its callback: {effect_calls:?}");
+        assert!(effect_calls.contains(&"innerEffectCall"), "innerEffectCall must belong to Main > useEffect: {effect_calls:?}");
+        assert!(!inline_calls.contains(&"afterFn"), "afterFn after inlineFn's closing brace must not belong to inlineFn: {inline_calls:?}");
+        assert!(!inline_calls.contains(&"inlineFn"), "inlineFn call after closing brace must not belong to inlineFn: {inline_calls:?}");
+
+        // Single-line nested function + callback + trailing call:
+        let one_line = by_name("oneLine");
+        let one_inner = by_name("inner");
+        let one_filter = by_name("oneLine > filter");
+        assert_eq!(one_line.ln, 1);
+        assert!(calls_of(one_inner).contains(&"insideInner"));
+        assert!(!calls_of(one_inner).contains(&"afterAll"));
+        assert!(!calls_of(one_inner).contains(&"filter"));
+        assert!(calls_of(one_filter).contains(&"insideFilter"));
+        assert!(!calls_of(one_filter).contains(&"filter"));
+        assert!(!calls_of(one_filter).contains(&"afterAll"));
+        assert!(calls_of(one_line).contains(&"filter"));
+        assert!(calls_of(one_line).contains(&"afterAll"));
+        assert!(!calls_of(one_line).contains(&"insideInner"));
+        assert!(!calls_of(one_line).contains(&"insideFilter"));
+
+        // Module call on the same line after a top-level arrow function belongs to module, not the function:
+        let helper = by_name("helper");
+        let helper_calls = calls_of(helper);
+        let mod_calls: Vec<&str> = sa.co.iter().flatten().map(String::as_str).collect();
+        assert!(helper_calls.contains(&"insideHelper"), "insideHelper must belong to helper: {helper_calls:?}");
+        assert!(!helper_calls.contains(&"moduleAfter"), "moduleAfter must not belong to helper: {helper_calls:?}");
+        assert!(mod_calls.contains(&"moduleAfter"), "moduleAfter must belong to module: {mod_calls:?}");
     }
 
 }
