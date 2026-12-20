@@ -1439,3 +1439,28 @@ fn compare_accepts_a_cycle_but_not_a_boundary_violation() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("matches no failure"), "{text}");
 }
+
+#[test]
+fn compare_notes_a_base_with_commits_that_head_lacks() {
+    let repo = TempRepo::new("behind");
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.init_git();
+    repo.git(&["checkout", "-q", "-b", "work"]);
+    repo.write("src/b.ts", "export const b = 1;\n");
+    repo.commit_all("work");
+    let run = || {
+        let out = run_sentrux(&["compare", "--base", "main"], Some(repo.path()), &[]);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let (code, text) = run();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("has commits that"), "{text}");
+
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.commit_all("simplify on main");
+    repo.git(&["checkout", "-q", "work"]);
+    let (code, text) = run();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("rebase first, or compare with the common commit"), "{text}");
+}
