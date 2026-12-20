@@ -21,7 +21,7 @@ use crate::analysis::scanner::common::{
 use crate::analysis::scanner::scan_directory_with_options;
 use crate::metrics;
 use crate::metrics::compare::{
-    compare_reports, ComparableReport, CompareReport, CopiedTsConfig,
+    compare_reports, parse_acceptances, Acceptance, ComparableReport, CompareReport, CopiedTsConfig,
 };
 use crate::metrics::rules::{RulesConfig, RulesLoadError};
 use git2::{Commit, DiffFindOptions, DiffOptions, ObjectType, Repository, Tree, TreeWalkMode, TreeWalkResult};
@@ -101,6 +101,7 @@ struct ResolvedGitTargets<'repo> {
     base_label: String,
     head_full_tree: Option<Tree<'repo>>,
     head_subtree: Option<Tree<'repo>>,
+    head_commit: Option<Commit<'repo>>,
     head_label: String,
     subprefix: String,
 }
@@ -123,7 +124,7 @@ fn resolve_git_targets<'repo>(
     let base_subtree = subtree_at_prefix(repo, &base_full_tree, &subprefix, &req.base_ref)?;
     let base_label = format_ref_label(repo, &base_obj, &req.base_ref);
 
-    let (head_full_tree, head_subtree, head_label) = match &req.head_ref {
+    let (head_full_tree, head_subtree, head_commit, head_label) = match &req.head_ref {
         Some(h_ref) => {
             let head_obj = repo
                 .revparse_single(h_ref)
@@ -133,9 +134,14 @@ fn resolve_git_targets<'repo>(
                 .map_err(|e| format!("head ref '{h_ref}' does not point to a git tree: {e}"))?;
             let sub = subtree_at_prefix(repo, &full, &subprefix, h_ref)?;
             let label = format_ref_label(repo, &head_obj, h_ref);
-            (Some(full), Some(sub), label)
+            (Some(full), Some(sub), head_obj.peel_to_commit().ok(), label)
         }
-        None => (None, None, "working-tree".to_string()),
+        None => (
+            None,
+            None,
+            repo.head().ok().and_then(|h| h.peel_to_commit().ok()),
+            "working-tree".to_string(),
+        ),
     };
 
     Ok(ResolvedGitTargets {
@@ -146,6 +152,7 @@ fn resolve_git_targets<'repo>(
         base_label,
         head_full_tree,
         head_subtree,
+        head_commit,
         head_label,
         subprefix,
     })
@@ -271,11 +278,43 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     .map_err(|e| e.to_string())?;
     result.working_tree_tsconfigs = working_tree_tsconfigs;
     result.notices = notices;
+    let acceptances = read_acceptances(&repo, &targets, &mut result.notices)?;
+    if !acceptances.is_empty() {
+        result.apply_acceptances(&acceptances);
+    }
     if !result.passed {
         result.restores = find_restored_commit(&repo, &targets, &mut result.notices)?;
         result.passed = result.restores.is_some();
     }
     Ok(result)
+}
+
+/// The `Sentrux-Accept` lines of the commits that head has and base has not. A
+/// working tree counts as the checked-out commit.
+fn read_acceptances(
+    repo: &Repository,
+    targets: &ResolvedGitTargets,
+    notices: &mut Vec<String>,
+) -> Result<Vec<Acceptance>, String> {
+    let (Some(base), Some(head)) = (&targets.base_commit, &targets.head_commit) else {
+        return Ok(Vec::new());
+    };
+    let walk_error = |e: git2::Error| format!("failed to read the compared commits: {e}");
+    let mut walk = repo.revwalk().map_err(walk_error)?;
+    walk.push(head.id()).map_err(walk_error)?;
+    walk.hide(base.id()).map_err(walk_error)?;
+    let mut found = Vec::new();
+    for oid in walk {
+        let commit = repo.find_commit(oid.map_err(walk_error)?).map_err(walk_error)?;
+        let message = String::from_utf8_lossy(commit.message_bytes());
+        for entry in parse_acceptances(&message, &short_id(commit.as_object())) {
+            match entry {
+                Ok(acceptance) => found.push(acceptance),
+                Err(notice) => notices.push(notice),
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The earlier commit that head restores: every file that differs between base
