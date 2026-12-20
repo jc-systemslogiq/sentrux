@@ -108,6 +108,11 @@ impl PluginManifest {
     /// Validate that required capabilities have matching captures in query source.
     /// Accepts multiple naming conventions (func.def, definition.function, func.name, etc.)
     pub fn validate_query_captures(&self, query_src: &str) -> Result<(), String> {
+        // Container SFC plugins (such as Vue) delegate script extraction to embedded
+        // language grammars rather than extracting functions/imports in their own tags.scm.
+        if self.plugin.name == "vue" {
+            return Ok(());
+        }
         for cap in &self.queries.capabilities {
             let patterns: &[&str] = match cap.as_str() {
                 "functions" => &["func.def", "func.name", "definition.function", "definition.method", "function_definition", "name"],

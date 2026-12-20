@@ -16,19 +16,28 @@ ref = "master"
 abi_version = 14
 
 [queries]
-capabilities = ["functions", "imports"]
+capabilities = ["functions", "classes", "imports"]
 
 [checksums]
 
 [semantics]
 is_executable = false
 import_extractor = ""
+public_keywords = ["export"]
+method_parent_kinds = ["class_body"]
+test_dir_prefixes = ["__tests__/", "test/", "tests/"]
+test_dir_infixes = ["/__tests__/", "/test/", "/tests/"]
 
 [semantics.project]
 manifest_files = ["package.json"]
-ignored_dirs = ["node_modules", "dist"]
+ignored_dirs = ["node_modules", "dist", "build", ".next", "coverage"]
+source_dirs = ["src", "lib", "packages"]
 
 [semantics.resolver]
 alias_file = "package.json"
 alias_field = "name"
+path_alias_file = "tsconfig.json"
+path_alias_field = "compilerOptions.paths"
+path_alias_base_url = "compilerOptions.baseUrl"
+resolve_extensions = [".vue", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".json"]
 source_root = "src"

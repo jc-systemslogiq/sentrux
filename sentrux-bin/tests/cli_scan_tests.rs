@@ -1052,3 +1052,116 @@ fn missing_tsx_grammar_reports_clear_error_even_with_ts_and_js_grammars_loaded()
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn vue_sfc_imports_complexity_and_boundaries_work_end_to_end() {
+    let repo = unique_dir("vue_sfc_e2e");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("src/pages")).unwrap();
+    fs::create_dir_all(repo.join("src/lib")).unwrap();
+    fs::create_dir_all(repo.join("src/forbidden")).unwrap();
+
+    fs::write(
+        repo.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".sentrux/rules.toml"),
+        r#"[constraints]
+max_cycles = 0
+
+[[boundaries]]
+from = "src/pages/**"
+to = "src/forbidden/**"
+reason = "pages must not import forbidden layer"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib/helper.ts"),
+        "export function format(v: number) { return String(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/forbidden/secret.ts"),
+        "export type Secret = { token: string };\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pages/Child.vue"),
+        "<template><span /></template>\n<script setup lang=\"ts\">\nfunction ping() { return 1; }\n</script>\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pages/Demo.vue"),
+        r#"<template>
+  <div><Child /></div>
+</template>
+
+<script setup lang="ts">
+import Child from './Child.vue';
+import { format } from '@/lib/helper';
+import type { Secret } from '@/forbidden/secret';
+
+function renderValue(v: number | null, s: Secret | null) {
+  const n = v ?? 0;
+  return s ? format(n) : format(0);
+}
+</script>
+
+<style scoped>
+div { display: block; }
+</style>
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let detail = run_sentrux(
+        &["file-detail", "--format", "json", &repo_str, "src/pages/Demo.vue"],
+        &[],
+    );
+    assert!(
+        detail.status.success(),
+        "file-detail on Demo.vue failed: stderr={}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&detail.stdout).unwrap();
+    assert_eq!(parsed["language"], "vue");
+    assert_eq!(parsed["functions"][0]["name"], "renderValue");
+    // 1 base + 1 (`??`) + 1 (`?:`) = 3
+    assert_eq!(parsed["functions"][0]["cyclomatic_complexity"], 3);
+    let imports: Vec<&str> = parsed["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(imports.contains(&"src/pages/Child.vue"), "imports: {imports:?}");
+    assert!(imports.contains(&"src/lib/helper.ts"), "imports: {imports:?}");
+    assert!(imports.contains(&"src/forbidden/secret.ts"), "imports: {imports:?}");
+
+    // Boundary check must catch the type-only import from Demo.vue -> forbidden/secret.ts
+    let check = run_sentrux(&["check", "--format", "json", &repo_str], &[]);
+    assert!(!check.status.success(), "boundary violation in Demo.vue must fail check");
+    let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check_json["passed"], false);
+    assert!(
+        check_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "boundary" && v["message"].as_str().unwrap().contains("Demo.vue")),
+        "expected boundary violation from Demo.vue: {check_json}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

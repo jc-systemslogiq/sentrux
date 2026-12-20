@@ -356,8 +356,8 @@ enum FileCoverageKind {
     SkippedNonSource,
     /// Analyzable source file skipped because it exceeded `max_parse_size_kb`.
     SkippedTooLarge,
-    /// Analyzable source file whose language has no loaded grammar.
-    MissingGrammar,
+    /// Analyzable source file whose language (or delegated script language) has no loaded grammar.
+    MissingGrammar(String),
     /// Analyzable source file successfully parsed into a tree-sitter tree.
     Parsed,
     /// Analyzable source file for which the parser returned no tree (or read failed).
@@ -440,8 +440,8 @@ fn scan_and_parse_file(
                     let cl = detailed.analysis.comment_lines.unwrap_or(0);
                     (Some(detailed.analysis), cl, detailed.import_sites, FileCoverageKind::Parsed)
                 }
-                ParseOutcome::MissingGrammar => {
-                    (None, 0, Vec::new(), FileCoverageKind::MissingGrammar)
+                ParseOutcome::MissingGrammar(missing_lang) => {
+                    (None, 0, Vec::new(), FileCoverageKind::MissingGrammar(missing_lang))
                 }
                 ParseOutcome::ParseFailed => {
                     (None, 0, Vec::new(), FileCoverageKind::ParseFailed)
@@ -456,7 +456,7 @@ fn scan_and_parse_file(
                 let cl = detailed.analysis.comment_lines.unwrap_or(0);
                 (Some(detailed.analysis), cl, Vec::new(), FileCoverageKind::SkippedNonSource)
             }
-            ParseOutcome::MissingGrammar | ParseOutcome::ParseFailed => {
+            ParseOutcome::MissingGrammar(_) | ParseOutcome::ParseFailed => {
                 (None, 0, Vec::new(), FileCoverageKind::SkippedNonSource)
             }
         }
@@ -502,13 +502,14 @@ fn build_scan_coverage(
 ) -> ScanCoverage {
     let mut coverage = ScanCoverage::default();
     let mut languages: BTreeMap<String, LanguageCoverage> = BTreeMap::new();
+    let mut delegated_missing_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut failed_files: Vec<FailedParseFile> = Vec::new();
     let mut skipped_large_files: Vec<String> = Vec::new();
 
     for item in scanned {
         coverage.files_found += 1;
         let lang = &item.node.lang;
-        match item.coverage_kind {
+        match &item.coverage_kind {
             FileCoverageKind::SkippedNonSource => {
                 coverage.files_skipped += 1;
             }
@@ -523,20 +524,30 @@ fn build_scan_coverage(
                 entry.found += 1;
                 entry.skipped += 1;
             }
-            FileCoverageKind::MissingGrammar => {
+            FileCoverageKind::MissingGrammar(missing_lang) => {
                 coverage.source_files_found += 1;
                 coverage.files_skipped += 1;
-                let expected = lang_registry::expected_grammar_path(lang)
-                    .to_string_lossy()
-                    .to_string();
-                let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
-                    grammar_loaded: false,
-                    expected_grammar_path: Some(expected),
-                    ..Default::default()
-                });
-                entry.found += 1;
-                entry.skipped += 1;
-                entry.grammar_loaded = false;
+                if missing_lang == lang {
+                    let expected = lang_registry::expected_grammar_path(lang)
+                        .to_string_lossy()
+                        .to_string();
+                    let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                        grammar_loaded: false,
+                        expected_grammar_path: Some(expected),
+                        ..Default::default()
+                    });
+                    entry.found += 1;
+                    entry.skipped += 1;
+                    entry.grammar_loaded = false;
+                } else {
+                    let entry = languages.entry(lang.clone()).or_insert_with(|| LanguageCoverage {
+                        grammar_loaded: lang_registry::is_grammar_loaded(lang),
+                        ..Default::default()
+                    });
+                    entry.found += 1;
+                    entry.skipped += 1;
+                    *delegated_missing_counts.entry(missing_lang.clone()).or_default() += 1;
+                }
             }
             FileCoverageKind::Parsed => {
                 coverage.source_files_found += 1;
@@ -601,20 +612,36 @@ fn build_scan_coverage(
     skipped_large_files.dedup();
 
     let mut missing_grammars = Vec::new();
+    let mut recorded_missing: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (lang, cov) in &languages {
         if !cov.grammar_loaded && cov.found > 0 {
+            let extra = delegated_missing_counts.get(lang).copied().unwrap_or(0);
             let expected_path = cov
                 .expected_grammar_path
                 .clone()
                 .unwrap_or_else(|| lang_registry::expected_grammar_path(lang).to_string_lossy().to_string());
             missing_grammars.push(MissingGrammar {
                 language: lang.clone(),
-                file_count: cov.found,
+                file_count: cov.found + extra,
                 expected_path,
                 load_error: lang_registry::plugin_load_error(lang).map(|s| s.to_string()),
             });
+            recorded_missing.insert(lang.clone());
         }
     }
+    for (missing_lang, count) in delegated_missing_counts {
+        if !recorded_missing.contains(&missing_lang) {
+            missing_grammars.push(MissingGrammar {
+                language: missing_lang.clone(),
+                file_count: count,
+                expected_path: lang_registry::expected_grammar_path(&missing_lang)
+                    .to_string_lossy()
+                    .to_string(),
+                load_error: lang_registry::plugin_load_error(&missing_lang).map(|s| s.to_string()),
+            });
+        }
+    }
+    missing_grammars.sort_by(|a, b| a.language.cmp(&b.language));
 
     coverage.languages = languages;
     coverage.missing_grammars = missing_grammars;

@@ -1090,4 +1090,128 @@ export function Card({ title }) {
         assert!(jsx_fns[0].is_public);
     }
 
+    #[test]
+    fn vue_sfc_parses_script_and_script_setup_with_exact_lines_and_ignores_template_style() {
+        use crate::core::types::ImportKind;
+
+        let ts_sfc = br#"<template>
+  <div class="box">
+    <button @click="handleClick">{{ templateOnly() }}</button>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref } from 'vue';
+import type { Item } from './types';
+import { compute } from './math';
+
+function handleClick(item: Item | null) {
+  const inner = (v: number) => {
+    return v > 0 ? v : 0;
+  };
+  const base = item?.score ?? 0;
+  if (base > 10) {
+    return compute(inner(base));
+  }
+  return inner(base);
+}
+</script>
+
+<style scoped>
+.box { color: red; }
+</style>
+"#;
+        let sa = parse_bytes(ts_sfc, "vue").expect("vue ts parse failed");
+        let fns = sa.functions.as_ref().expect("expected vue functions");
+        let handle = fns.iter().find(|f| f.n == "handleClick").expect("missing handleClick");
+        let inner = fns.iter().find(|f| f.n == "inner").expect("missing inner");
+
+        // Exact 1-based line numbers in the .vue file
+        assert_eq!(handle.sl, 12, "handleClick start line: {handle:?}");
+        assert_eq!(handle.el, 21, "handleClick end line: {handle:?}");
+        assert_eq!(inner.sl, 13, "inner start line: {inner:?}");
+        assert_eq!(inner.el, 15, "inner end line: {inner:?}");
+        // Own-body metrics: handleClick has 1 `??` + 1 `if` -> CC = 3; lines = 10 - 3 = 7
+        assert_eq!(handle.cc, Some(3), "handleClick own CC: {handle:?}");
+        assert_eq!(handle.ln, 7, "handleClick own lines: {handle:?}");
+        // inner has 1 ternary -> CC = 2; lines = 3
+        assert_eq!(inner.cc, Some(2), "inner CC: {inner:?}");
+        assert_eq!(inner.ln, 3, "inner lines: {inner:?}");
+
+        // Exact import line numbers and kinds
+        let site_for = |m: &str| {
+            sa.imp_sites
+                .iter()
+                .find(|s| s.module == m)
+                .unwrap_or_else(|| panic!("missing import {m}: {:?}", sa.imp_sites))
+        };
+        assert_eq!(site_for("vue").line, 8);
+        assert_eq!(site_for("vue").kind, ImportKind::Runtime);
+        assert_eq!(site_for("./types").line, 9);
+        assert_eq!(site_for("./types").kind, ImportKind::TypeOnly);
+        assert_eq!(site_for("./math").line, 10);
+        assert_eq!(site_for("./math").kind, ImportKind::Runtime);
+
+        // Template tags and expressions must stay out
+        let all_calls: Vec<&str> = fns
+            .iter()
+            .flat_map(|f| f.co.iter().flatten())
+            .chain(sa.co.iter().flatten())
+            .map(String::as_str)
+            .collect();
+        assert!(!all_calls.contains(&"div"), "template tags must stay out: {:?}", all_calls);
+        assert!(!all_calls.contains(&"button"), "template tags must stay out: {:?}", all_calls);
+        assert!(!all_calls.contains(&"templateOnly"), "template calls must stay out: {:?}", all_calls);
+
+        // Plain <script> (JS) Options API
+        let js_sfc = br#"<template><p>Hi</p></template>
+<script>
+import { send } from './net';
+export default {
+  methods: {
+    submit(flag) {
+      return flag ? send() : null;
+    }
+  }
+};
+</script>
+"#;
+        let js_sa = parse_bytes(js_sfc, "vue").expect("vue js parse failed");
+        let js_fns = js_sa.functions.as_ref().expect("expected js vue functions");
+        let submit = js_fns.iter().find(|f| f.n == "submit").expect("missing submit");
+        assert_eq!(submit.sl, 6);
+        assert_eq!(submit.el, 8);
+        assert_eq!(submit.cc, Some(2));
+        assert!(submit.is_method, "Options API method should be is_method=true");
+        assert_eq!(js_sa.imp_sites.len(), 1);
+        assert_eq!(js_sa.imp_sites[0].module, "./net");
+        assert_eq!(js_sa.imp_sites[0].line, 3);
+
+        // Dual-script SFC: both <script lang="ts"> and <script setup lang="ts">
+        let dual_sfc = br#"<script lang="ts">
+import type { Shared } from './shared';
+export function formatShared(s: Shared) {
+  return s;
+}
+</script>
+
+<script setup lang="ts">
+import { useState } from './state';
+function loadData() {
+  return useState();
+}
+</script>
+"#;
+        let dual_sa = parse_bytes(dual_sfc, "vue").expect("dual-script vue parse failed");
+        let dual_fns = dual_sa.functions.as_ref().expect("expected dual-script functions");
+        let fmt_fn = dual_fns.iter().find(|f| f.n == "formatShared").expect("missing formatShared");
+        let load_fn = dual_fns.iter().find(|f| f.n == "loadData").expect("missing loadData");
+        assert_eq!(fmt_fn.sl, 3);
+        assert!(fmt_fn.is_public);
+        assert_eq!(load_fn.sl, 10);
+        assert_eq!(dual_sa.imp_sites.len(), 2);
+        assert!(dual_sa.imp_sites.iter().any(|s| s.module == "./shared" && s.line == 2 && s.kind == ImportKind::TypeOnly));
+        assert!(dual_sa.imp_sites.iter().any(|s| s.module == "./state" && s.line == 9 && s.kind == ImportKind::Runtime));
+    }
+
 }
