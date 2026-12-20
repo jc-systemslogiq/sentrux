@@ -278,6 +278,7 @@ mod tests {
             sa: Some(StructuralAnalysis {
                 functions: Some(vec![FuncInfo {
                     n: "monster_func".to_string(),
+                    qn: None,
                     sl: 1,
                     el: 200,
                     ln: 200,

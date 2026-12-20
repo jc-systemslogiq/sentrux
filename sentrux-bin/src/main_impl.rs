@@ -893,7 +893,7 @@ fn print_debt_report(
 
     print_file_metric_section("God files by fan-out", &health.god_files, "fan-out", limit);
     print_file_metric_section("Hotspots by fan-in", &health.hotspot_files, "fan-in", limit);
-    print_cycles(&health.circular_dep_files, limit);
+    print_cycles(&health.cycles, limit);
     print_func_metric_section(
         "Complex functions by cyclomatic complexity",
         &health.complex_functions,
@@ -1235,7 +1235,7 @@ fn print_func_metric_section(
     print_more_count(metrics.len(), limit);
 }
 
-fn print_cycles(cycles: &[Vec<String>], limit: usize) {
+fn print_cycles(cycles: &[metrics::CycleDetail], limit: usize) {
     println!("\nCycles");
     if cycles.is_empty() {
         println!("  none");
@@ -1243,7 +1243,14 @@ fn print_cycles(cycles: &[Vec<String>], limit: usize) {
     }
 
     for (index, cycle) in cycles.iter().take(limit).enumerate() {
-        println!("  {}. {}", index + 1, cycle.join(" -> "));
+        println!("  {}. {}", index + 1, cycle.path.join(" -> "));
+        println!("     members ({}): {}", cycle.members.len(), cycle.members.join(", "));
+        let cut: Vec<String> = cycle
+            .cut_edges
+            .iter()
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect();
+        println!("     a cut ({}): {}", cut.len(), cut.join(", "));
     }
     print_more_count(cycles.len(), limit);
 }

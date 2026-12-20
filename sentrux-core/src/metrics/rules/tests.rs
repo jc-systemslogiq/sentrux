@@ -511,6 +511,7 @@ except_from = "web/mock/**"
             sa: Some(StructuralAnalysis {
                 functions: Some(vec![FuncInfo {
                     n: "work".into(),
+                    qn: None,
                     sl: 1,
                     el: fn_lines,
                     ln: fn_lines,
@@ -586,6 +587,7 @@ max_cc = 25
             sa: Some(StructuralAnalysis {
                 functions: Some(vec![FuncInfo {
                     n: "long_py".into(),
+                    qn: None,
                     sl: 1,
                     el: 60,
                     ln: 60,

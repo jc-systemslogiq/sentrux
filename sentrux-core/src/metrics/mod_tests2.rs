@@ -246,8 +246,8 @@ mod tests {
             mtime: 0.0, gs: String::new(), lang: "rust".to_string(),
             sa: Some(StructuralAnalysis {
                 functions: Some(vec![
-                    FuncInfo { n: "short".into(), sl: 1, el: 10, ln: 10, cc: Some(2), cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false },
-                    FuncInfo { n: "long".into(), sl: 11, el: 100, ln: 90, cc: Some(3), cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false },
+                    FuncInfo { n: "short".into(), qn: None, sl: 1, el: 10, ln: 10, cc: Some(2), cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false },
+                    FuncInfo { n: "long".into(), qn: None, sl: 11, el: 100, ln: 90, cc: Some(3), cog: None, pc: None, bh: None, d: None, co: None, is_public: false, is_method: false },
                 ]),
                 cls: None, imp: None, co: None, tags: None, comment_lines: None,
             }),

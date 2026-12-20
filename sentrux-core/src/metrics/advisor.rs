@@ -1,7 +1,7 @@
 //! Architecture advisor reports for CLI and agent consumption.
 
 use super::arch::ArchReport;
-use super::{FileMetric, FuncMetric, HealthReport};
+use super::{CycleDetail, FileMetric, FuncMetric, HealthReport, REPORT_SCHEMA_VERSION};
 use crate::core::snapshot::{flatten_files_ref, Snapshot};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -26,6 +26,33 @@ impl AdviceCategory {
             AdviceCategory::LongFunction => "long_function",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    Cycle,
+    GodFile,
+    Hotspot,
+    LargeFile,
+    ComplexFunction,
+    LongFunction,
+    CogComplexFunction,
+    HighParamFunction,
+}
+
+/// A single un-merged, un-truncated structural finding for machine comparison across runs.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Finding {
+    pub kind: FindingKind,
+    pub file: String,
+    pub qualified_symbol: Option<String>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub value: usize,
+    pub threshold: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CycleDetail>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,9 +80,11 @@ pub struct AdviceTarget {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdviceReport {
+    pub schema_version: u32,
     pub summary: AdviceSummary,
     pub targets: Vec<AdviceTarget>,
     pub cycles: Vec<Vec<String>>,
+    pub findings: Vec<Finding>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,7 +106,7 @@ pub struct FileDetailReport {
     pub blast_radius: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AdviceParts {
     pub quality_signal: f64,
     pub coupling_score: f64,
@@ -85,9 +114,13 @@ pub struct AdviceParts {
     pub max_depth: u32,
     pub god_files: Vec<FileMetric>,
     pub hotspot_files: Vec<FileMetric>,
+    pub long_files: Vec<FileMetric>,
     pub complex_functions: Vec<FuncMetric>,
     pub long_functions: Vec<FuncMetric>,
+    pub cog_complex_functions: Vec<FuncMetric>,
+    pub high_param_functions: Vec<FuncMetric>,
     pub cycles: Vec<Vec<String>>,
+    pub cycle_details: Vec<CycleDetail>,
     pub limit: usize,
 }
 
@@ -96,6 +129,12 @@ pub fn build_advice_report(
     arch: &ArchReport,
     limit: usize,
 ) -> AdviceReport {
+    let cycle_paths: Vec<Vec<String>> = if !health.cycles.is_empty() {
+        health.cycles.iter().map(|c| c.path.clone()).collect()
+    } else {
+        health.circular_dep_files.clone()
+    };
+
     build_advice_report_from_parts(AdviceParts {
         quality_signal: health.quality_signal,
         coupling_score: health.coupling_score,
@@ -103,9 +142,13 @@ pub fn build_advice_report(
         max_depth: health.max_depth,
         god_files: health.god_files.clone(),
         hotspot_files: health.hotspot_files.clone(),
+        long_files: health.long_files.clone(),
         complex_functions: health.complex_functions.clone(),
         long_functions: health.long_functions.clone(),
-        cycles: health.circular_dep_files.clone(),
+        cog_complex_functions: health.cog_complex_functions.clone(),
+        high_param_functions: health.high_param_functions.clone(),
+        cycles: cycle_paths,
+        cycle_details: health.cycles.clone(),
         limit,
     })
     .with_main_sequence_distance(if arch.distance_metrics.is_empty() {
@@ -199,11 +242,20 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
             .partial_cmp(&a.priority)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.symbol.cmp(&b.symbol))
             .then_with(|| a.category.cmp(&b.category))
     });
     targets.truncate(limit);
 
+    let findings = build_complete_findings(&parts);
+    let cycles: Vec<Vec<String>> = if !parts.cycle_details.is_empty() {
+        parts.cycle_details.iter().take(limit).map(|c| c.path.clone()).collect()
+    } else {
+        parts.cycles.into_iter().take(limit).collect()
+    };
+
     AdviceReport {
+        schema_version: REPORT_SCHEMA_VERSION,
         summary: AdviceSummary {
             quality_signal: score(parts.quality_signal),
             coupling_score: round2(parts.coupling_score),
@@ -216,7 +268,124 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
             main_sequence_distance: None,
         },
         targets,
-        cycles: parts.cycles.into_iter().take(limit).collect(),
+        cycles,
+        findings,
+    }
+}
+
+fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    if !parts.cycle_details.is_empty() {
+        for detail in &parts.cycle_details {
+            let file = detail
+                .path
+                .first()
+                .or_else(|| detail.members.first())
+                .cloned()
+                .unwrap_or_default();
+            findings.push(Finding {
+                kind: FindingKind::Cycle,
+                file,
+                qualified_symbol: None,
+                start_line: None,
+                end_line: None,
+                value: detail.members.len(),
+                threshold: 0,
+                cycle: Some(detail.clone()),
+            });
+        }
+    } else {
+        for members in &parts.cycles {
+            let mut sorted_members = members.clone();
+            sorted_members.sort();
+            sorted_members.dedup();
+            let file = members
+                .first()
+                .or_else(|| sorted_members.first())
+                .cloned()
+                .unwrap_or_default();
+            findings.push(Finding {
+                kind: FindingKind::Cycle,
+                file,
+                qualified_symbol: None,
+                start_line: None,
+                end_line: None,
+                value: sorted_members.len(),
+                threshold: 0,
+                cycle: Some(CycleDetail {
+                    path: members.clone(),
+                    members: sorted_members,
+                    cut_edges: Vec::new(),
+                }),
+            });
+        }
+    }
+
+    push_file_findings(&mut findings, FindingKind::GodFile, &parts.god_files);
+    push_file_findings(&mut findings, FindingKind::Hotspot, &parts.hotspot_files);
+    push_file_findings(&mut findings, FindingKind::LargeFile, &parts.long_files);
+    push_func_findings(&mut findings, FindingKind::ComplexFunction, &parts.complex_functions);
+    push_func_findings(&mut findings, FindingKind::LongFunction, &parts.long_functions);
+    push_func_findings(&mut findings, FindingKind::CogComplexFunction, &parts.cog_complex_functions);
+    push_func_findings(&mut findings, FindingKind::HighParamFunction, &parts.high_param_functions);
+
+    findings.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.qualified_symbol.cmp(&b.qualified_symbol))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.end_line.cmp(&b.end_line))
+            .then_with(|| b.value.cmp(&a.value))
+            .then_with(|| a.threshold.cmp(&b.threshold))
+            .then_with(|| {
+                let ap = a.cycle.as_ref().map(|c| c.path.as_slice()).unwrap_or(&[]);
+                let bp = b.cycle.as_ref().map(|c| c.path.as_slice()).unwrap_or(&[]);
+                ap.cmp(bp)
+            })
+            .then_with(|| {
+                let am = a.cycle.as_ref().map(|c| c.members.as_slice()).unwrap_or(&[]);
+                let bm = b.cycle.as_ref().map(|c| c.members.as_slice()).unwrap_or(&[]);
+                am.cmp(bm)
+            })
+    });
+
+    findings
+}
+
+fn push_file_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FileMetric]) {
+    for metric in items {
+        out.push(Finding {
+            kind,
+            file: metric.path.clone(),
+            qualified_symbol: None,
+            start_line: None,
+            end_line: None,
+            value: metric.value,
+            threshold: metric.threshold,
+            cycle: None,
+        });
+    }
+}
+
+fn push_func_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FuncMetric]) {
+    for metric in items {
+        let symbol = if metric.qualified_func.is_empty() {
+            metric.func.clone()
+        } else {
+            metric.qualified_func.clone()
+        };
+        out.push(Finding {
+            kind,
+            file: metric.file.clone(),
+            qualified_symbol: Some(symbol),
+            start_line: (metric.start_line > 0).then_some(metric.start_line),
+            end_line: (metric.end_line > 0).then_some(metric.end_line),
+            value: metric.value as usize,
+            threshold: metric.threshold as usize,
+            cycle: None,
+        });
     }
 }
 
@@ -314,6 +483,35 @@ fn round2(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::CycleEdge;
+
+    fn file_metric(path: &str, value: usize, threshold: usize) -> FileMetric {
+        FileMetric {
+            path: path.into(),
+            value,
+            threshold,
+        }
+    }
+
+    fn func_metric(
+        file: &str,
+        func: &str,
+        qualified: &str,
+        sl: u32,
+        el: u32,
+        value: u32,
+        threshold: u32,
+    ) -> FuncMetric {
+        FuncMetric {
+            file: file.into(),
+            func: func.into(),
+            qualified_func: qualified.into(),
+            start_line: sl,
+            end_line: el,
+            value,
+            threshold,
+        }
+    }
 
     #[test]
     fn ranks_complex_god_file_above_plain_fan_out() {
@@ -323,16 +521,15 @@ mod tests {
             cycle_count: 1,
             max_depth: 8,
             god_files: vec![
-                FileMetric { path: "src/plain.rs".into(), value: 18 },
-                FileMetric { path: "src/risky.rs".into(), value: 16 },
+                file_metric("src/plain.rs", 18, 15),
+                file_metric("src/risky.rs", 16, 15),
             ],
-            hotspot_files: vec![],
             complex_functions: vec![
-                FuncMetric { file: "src/risky.rs".into(), func: "run".into(), value: 91 },
+                func_metric("src/risky.rs", "run", "run", 10, 45, 91, 20),
             ],
-            long_functions: vec![],
-            cycles: vec![vec!["src/a.rs".into(), "src/b.rs".into()]],
+            cycles: vec![vec!["src/a.rs".into(), "src/b.rs".into(), "src/a.rs".into()]],
             limit: 10,
+            ..Default::default()
         });
 
         assert_eq!(report.targets[0].path, "src/risky.rs");
@@ -352,19 +549,130 @@ mod tests {
             coupling_score: 0.31,
             cycle_count: 1,
             max_depth: 8,
-            god_files: vec![FileMetric { path: "src/risky.rs".into(), value: 16 }],
-            hotspot_files: vec![],
-            complex_functions: vec![],
-            long_functions: vec![],
-            cycles: vec![vec!["src/a.rs".into(), "src/b.rs".into()]],
+            god_files: vec![file_metric("src/risky.rs", 16, 15)],
+            cycles: vec![vec!["src/a.rs".into(), "src/b.rs".into(), "src/a.rs".into()]],
             limit: 10,
+            ..Default::default()
         });
 
         let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["schema_version"], REPORT_SCHEMA_VERSION);
         assert_eq!(value["summary"]["quality_signal"], 4200);
         assert_eq!(value["targets"][0]["category"], "god_file");
         assert!(value["targets"][0]["evidence"]["fan_out"].is_number());
         assert!(value["cycles"].is_array());
+        assert!(value["findings"].is_array());
+    }
+
+    #[test]
+    fn findings_do_not_drop_or_merge_colliding_kinds_or_truncate() {
+        let cycle = CycleDetail {
+            path: vec!["src/a.ts".into(), "src/c.ts".into(), "src/b.ts".into(), "src/a.ts".into()],
+            members: vec!["src/a.ts".into(), "src/b.ts".into(), "src/c.ts".into()],
+            cut_edges: vec![CycleEdge {
+                from: "src/b.ts".into(),
+                to: "src/a.ts".into(),
+            }],
+        };
+
+        let report = build_advice_report_from_parts(AdviceParts {
+            quality_signal: 0.5,
+            coupling_score: 0.2,
+            cycle_count: 1,
+            max_depth: 4,
+            god_files: vec![file_metric("src/hub.ts", 20, 15)],
+            hotspot_files: vec![file_metric("src/hub.ts", 25, 20)],
+            long_files: vec![file_metric("src/hub.ts", 650, 500)],
+            complex_functions: vec![
+                func_metric("src/service.ts", "handle", "OrderService::handle", 10, 95, 24, 15),
+                func_metric("src/service.ts", "handle", "BillingService::handle", 100, 130, 18, 15),
+            ],
+            long_functions: vec![
+                func_metric("src/service.ts", "handle", "OrderService::handle", 10, 95, 86, 50),
+            ],
+            cycle_details: vec![cycle.clone()],
+            limit: 1, // Truncates targets/cycles, must NOT truncate findings
+            ..Default::default()
+        });
+
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.cycles, vec![cycle.path.clone()]);
+        assert_eq!(report.findings.len(), 7, "no finding may be dropped, merged, or truncated");
+
+        // Same function appears as both complex_function and long_function with lines and threshold.
+        let complex = report
+            .findings
+            .iter()
+            .find(|f| {
+                f.kind == FindingKind::ComplexFunction
+                    && f.qualified_symbol.as_deref() == Some("OrderService::handle")
+            })
+            .unwrap();
+        assert_eq!(complex.start_line, Some(10));
+        assert_eq!(complex.end_line, Some(95));
+        assert_eq!(complex.value, 24);
+        assert_eq!(complex.threshold, 15);
+
+        let long_fn = report
+            .findings
+            .iter()
+            .find(|f| {
+                f.kind == FindingKind::LongFunction
+                    && f.qualified_symbol.as_deref() == Some("OrderService::handle")
+            })
+            .unwrap();
+        assert_eq!(long_fn.start_line, Some(10));
+        assert_eq!(long_fn.end_line, Some(95));
+        assert_eq!(long_fn.value, 86);
+        assert_eq!(long_fn.threshold, 50);
+
+        // Same-named function in another class stays distinct via qualified_symbol.
+        assert!(report.findings.iter().any(|f| {
+            f.kind == FindingKind::ComplexFunction
+                && f.qualified_symbol.as_deref() == Some("BillingService::handle")
+                && f.start_line == Some(100)
+        }));
+
+        // Same file as god_file, hotspot, and large_file produces three separate findings.
+        assert!(report.findings.iter().any(|f| f.kind == FindingKind::GodFile && f.file == "src/hub.ts"));
+        assert!(report.findings.iter().any(|f| f.kind == FindingKind::Hotspot && f.file == "src/hub.ts"));
+        assert!(report.findings.iter().any(|f| f.kind == FindingKind::LargeFile && f.file == "src/hub.ts"));
+
+        // Cycle finding carries real directed path, all members, and a cut.
+        let cycle_finding = report
+            .findings
+            .iter()
+            .find(|f| f.kind == FindingKind::Cycle)
+            .unwrap();
+        assert_eq!(cycle_finding.value, 3);
+        assert_eq!(cycle_finding.threshold, 0);
+        assert_eq!(cycle_finding.cycle.as_ref(), Some(&cycle));
+    }
+
+    #[test]
+    fn findings_order_is_deterministic_across_input_permutations() {
+        let f1 = func_metric("src/b.ts", "run", "Beta::run", 20, 80, 20, 15);
+        let f2 = func_metric("src/a.ts", "run", "Alpha::run", 5, 70, 20, 15);
+        let g1 = file_metric("src/z.ts", 18, 15);
+        let g2 = file_metric("src/a.ts", 18, 15);
+
+        let r1 = build_advice_report_from_parts(AdviceParts {
+            god_files: vec![g1.clone(), g2.clone()],
+            complex_functions: vec![f1.clone(), f2.clone()],
+            limit: 10,
+            ..Default::default()
+        });
+        let r2 = build_advice_report_from_parts(AdviceParts {
+            god_files: vec![g2, g1],
+            complex_functions: vec![f2, f1],
+            limit: 10,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            serde_json::to_string(&r1).unwrap(),
+            serde_json::to_string(&r2).unwrap()
+        );
     }
 
     #[test]
@@ -384,6 +692,7 @@ mod tests {
         target.sa = Some(crate::core::types::StructuralAnalysis {
             functions: Some(vec![crate::core::types::FuncInfo {
                 n: "run".into(),
+                qn: None,
                 sl: 1,
                 el: 12,
                 ln: 12,

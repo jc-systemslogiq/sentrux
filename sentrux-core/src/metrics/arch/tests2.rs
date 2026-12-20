@@ -27,6 +27,7 @@ fn baseline_stable_no_degradation() {
         coupling_score: 0.28,
         circular_dep_count: 1,
         circular_dep_files: vec![],
+        cycles: vec![],
         total_import_edges: 15,
         cross_module_edges: 4,
         entropy: 0.3,
@@ -34,12 +35,12 @@ fn baseline_stable_no_degradation() {
         avg_cohesion: Some(0.5),
         max_depth: 4,
         god_files: vec![
-            crate::metrics::FileMetric { path: "app.rs".into(), value: 16 },
+            crate::metrics::FileMetric { path: "app.rs".into(), value: 16, threshold: 15 },
         ],
         hotspot_files: vec![],
         most_unstable: vec![],
         complex_functions: vec![
-            crate::metrics::FuncMetric { file: "a.rs".into(), func: "f".into(), value: 16 },
+            crate::metrics::FuncMetric { file: "a.rs".into(), func: "f".into(), qualified_func: "f".into(), start_line: 1, end_line: 16, value: 16, threshold: 15 },
         ],
         long_functions: vec![],
         cog_complex_functions: vec![],

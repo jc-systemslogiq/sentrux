@@ -501,4 +501,113 @@ main "$@"
         assert!(sa.imp.is_none() || sa.imp.as_ref().unwrap().is_empty(), "should have no imports");
     }
 
+    #[test]
+    fn qualified_symbols_capture_enclosing_scopes() {
+        // TypeScript: class methods + nested arrow helper + top-level function
+        let ts_code = br#"
+export class AlphaService {
+    run() {
+        const helper = () => 1;
+        return helper();
+    }
+}
+export class BetaService {
+    run() {
+        return 2;
+    }
+}
+export function topLevel() {
+    return 3;
+}
+"#;
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let ts_qns: Vec<(&str, Option<&str>)> = ts_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            ts_qns.contains(&("run", Some("AlphaService::run"))),
+            "missing AlphaService::run, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("helper", Some("AlphaService::run::helper"))),
+            "missing AlphaService::run::helper, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("run", Some("BetaService::run"))),
+            "missing BetaService::run, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("topLevel", None)),
+            "topLevel should not have enclosing qualifier, got {:?}",
+            ts_qns
+        );
+
+        // Rust: impl methods, trait impl methods, and nested functions
+        let rs_code = br#"
+mod inner {
+    struct Engine;
+    impl Engine {
+        fn start(&self) {
+            fn step() {}
+            step();
+        }
+    }
+    impl Default for Engine {
+        fn default() -> Self { Engine }
+    }
+}
+"#;
+        let rs_sa = parse_bytes(rs_code, "rust").expect("rust parse failed");
+        let rs_fns = rs_sa.functions.as_ref().expect("no rust functions");
+        let rs_qns: Vec<(&str, Option<&str>)> = rs_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            rs_qns.contains(&("start", Some("inner::Engine::start"))),
+            "missing inner::Engine::start, got {:?}",
+            rs_qns
+        );
+        assert!(
+            rs_qns.contains(&("step", Some("inner::Engine::start::step"))),
+            "missing inner::Engine::start::step, got {:?}",
+            rs_qns
+        );
+        assert!(
+            rs_qns.contains(&("default", Some("inner::Engine::Default::default"))),
+            "missing inner::Engine::Default::default, got {:?}",
+            rs_qns
+        );
+
+        // Python: class method and nested function
+        let py_code = br#"
+class Worker:
+    def process(self):
+        def check():
+            return True
+        return check()
+"#;
+        let py_sa = parse_bytes(py_code, "python").expect("python parse failed");
+        let py_fns = py_sa.functions.as_ref().expect("no python functions");
+        let py_qns: Vec<(&str, Option<&str>)> = py_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            py_qns.contains(&("process", Some("Worker::process"))),
+            "missing Worker::process, got {:?}",
+            py_qns
+        );
+        assert!(
+            py_qns.contains(&("check", Some("Worker::process::check"))),
+            "missing Worker::process::check, got {:?}",
+            py_qns
+        );
+    }
+
 }
