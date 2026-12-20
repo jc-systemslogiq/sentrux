@@ -7,35 +7,36 @@ max_cc = 25              # Max cyclomatic complexity per function
 max_fn_lines = 100       # Max function length
 no_god_files = false     # Allow god files for now
 
-# Layer definitions: higher order depends on lower order only.
+# Layer definitions: lower order = outer/top layer, higher order = more foundational.
+# A layer may only import layers with equal or higher order (from.order <= to.order).
 [[layers]]
-name = "core"
-paths = ["src/core/*"]
+name = "app"
+paths = ["src/app/*"]
 order = 0
-
-[[layers]]
-name = "analysis"
-paths = ["src/analysis/*"]
-order = 1
-
-[[layers]]
-name = "metrics"
-paths = ["src/metrics/*"]
-order = 2
-
-[[layers]]
-name = "layout"
-paths = ["src/layout/*"]
-order = 3
 
 [[layers]]
 name = "renderer"
 paths = ["src/renderer/*"]
+order = 1
+
+[[layers]]
+name = "layout"
+paths = ["src/layout/*"]
+order = 2
+
+[[layers]]
+name = "metrics"
+paths = ["src/metrics/*"]
+order = 3
+
+[[layers]]
+name = "analysis"
+paths = ["src/analysis/*"]
 order = 4
 
 [[layers]]
-name = "app"
-paths = ["src/app/*"]
+name = "core"
+paths = ["src/core/*"]
 order = 5
 
 # Boundary rules: forbidden cross-layer shortcuts

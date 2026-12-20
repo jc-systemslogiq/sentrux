@@ -97,6 +97,10 @@ enum Command {
         /// Directory to check
         #[arg(default_value = ".")]
         path: String,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Structural regression gate — compare against a saved baseline
@@ -306,8 +310,8 @@ pub fn run() -> eframe::Result<()> {
     let show_unresolved = cli.unresolved_internal;
 
     match cli.command {
-        Some(Command::Check { path }) => {
-            std::process::exit(run_check(&path, &scan_options, show_unresolved));
+        Some(Command::Check { path, format }) => {
+            std::process::exit(run_check(&path, format, &scan_options, show_unresolved));
         }
         Some(Command::Gate { save, path }) => {
             std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
@@ -689,6 +693,7 @@ fn run_unresolved_internal(path: &str, options: &analysis::scanner::ScanOptions)
 /// Run architectural rules check from CLI. Returns exit code.
 fn run_check(
     path: &str,
+    format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
@@ -698,16 +703,26 @@ fn run_check(
         return 1;
     }
 
-    let config = match metrics::rules::RulesConfig::try_load(root) {
-        Some(c) => c,
-        None => {
+    let config = match metrics::rules::RulesConfig::load_from_root(root) {
+        Ok(c) => c,
+        Err(metrics::rules::RulesLoadError::NotFound(_)) => {
             eprintln!("No .sentrux/rules.toml found in {path}");
             eprintln!("Create one to define architectural constraints.");
             return 1;
         }
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
     };
 
-    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::StrictGate,
+        // For JSON output, still emit the report (including `coverage`) on coverage
+        // failures and then exit non-zero.
+        OutputFormat::Json => CoveragePolicy::WarnOnly,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -716,14 +731,47 @@ fn run_check(
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let check = metrics::rules::check_rules(&config, &health, &arch_report, &result.snapshot.import_graph);
 
-    let code = print_check_results(&check, &health, &arch_report, &result.coverage);
-    if show_unresolved {
-        print_unresolved_internal(&result.unresolved_internal);
+    match format {
+        OutputFormat::Text => {
+            let code = print_check_results(&check, &health, &arch_report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
+            }
+            code
+        }
+        OutputFormat::Json => {
+            let coverage_failed = match result.coverage.validate_gate(path) {
+                Ok(()) => false,
+                Err(err) => {
+                    eprintln!("{err}");
+                    true
+                }
+            };
+            let mut report = metrics::rules::build_check_report(&check, &health);
+            if coverage_failed {
+                report.passed = false;
+            }
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            match render_versioned_json(value, &result.coverage, unresolved) {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+            if report.passed { 0 } else { 1 }
+        }
     }
-    code
 }
 
-/// Print check results and return exit code (0 = pass, 1 = violations).
+/// Print check results and return exit code (0 = pass, 1 = error violations).
 fn print_check_results(
     check: &metrics::rules::RuleCheckResult,
     health: &metrics::HealthReport,
@@ -739,18 +787,28 @@ fn print_check_results(
         println!("✓ All rules pass");
         0
     } else {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
         for v in &check.violations {
             let icon = match v.severity {
-                metrics::rules::Severity::Error => "✗",
-                metrics::rules::Severity::Warning => "⚠",
+                metrics::rules::Severity::Error => { errors += 1; "✗" }
+                metrics::rules::Severity::Warning => { warnings += 1; "⚠" }
             };
             println!("{icon} [{:?}] {}: {}", v.severity, v.rule, v.message);
             for f in &v.files {
                 println!("    {f}");
             }
         }
-        println!("\n✗ {} violation(s) found", check.violations.len());
-        1
+        if check.passed {
+            println!("\n✓ All rules pass ({warnings} warning(s))");
+            0
+        } else if warnings == 0 {
+            println!("\n✗ {} violation(s) found", errors);
+            1
+        } else {
+            println!("\n✗ {errors} error(s), {warnings} warning(s) found");
+            1
+        }
     }
 }
 
