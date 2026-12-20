@@ -16,9 +16,15 @@
 //!
 //! Everything else is reported without failing the comparison.
 //!
-//! Known limitation: because reports only contain above-threshold functions, a
-//! same-bare-named swap where one function drops below threshold while another
-//! crosses above it matches the crossing function against the departing one.
+//! Known limitations:
+//! - Because reports only contain above-threshold functions, a same-bare-named
+//!   swap where one function drops below threshold while another crosses above
+//!   it matches the crossing function against the departing one.
+//! - Sibling anonymous callbacks differing only in `#n` have no stable identity
+//!   when callbacks are added or removed above them, so within one file they are
+//!   grouped without `#n`, matched on equal `(cc, cog)` first, and then paired
+//!   from high to low (e.g. base 20 & 25 vs target 1, 23 & 20 passes because the
+//!   highest fell from 25 to 23).
 
 pub use crate::analysis::compare_git::{run_git_compare, GitCompareRequest};
 use super::advisor::{AdviceReport, AdviceSummary, Finding, FindingKind, RuleViolationDetail};
@@ -311,6 +317,14 @@ pub fn compare_reports(
         );
     }
 
+    let base_cx = build_complexity_index(&base.findings);
+    let head_cx = build_complexity_index(&head.findings);
+    let func_ctx = FuncContext {
+        renames,
+        base_cx: &base_cx,
+        head_cx: &head_cx,
+    };
+
     // 3. Function findings (3-step matching; new or worse complex function fails)
     for (kind, fail_on_new_or_worse) in [
         (FindingKind::ComplexFunction, true),
@@ -323,7 +337,7 @@ pub fn compare_reports(
             fail_on_new_or_worse,
             &filter_findings(&base.findings, kind),
             &filter_findings(&head.findings, kind),
-            renames,
+            &func_ctx,
             &mut findings,
         );
     }
@@ -332,27 +346,12 @@ pub fn compare_reports(
     compare_rule_violations(
         &filter_findings(&base.findings, FindingKind::RuleViolation),
         &filter_findings(&head.findings, FindingKind::RuleViolation),
-        renames,
+        &func_ctx,
         &mut findings,
     );
 
     sort_compared_findings(&mut findings);
-
-    let mut counts = CompareStatusCounts::default();
-    let mut failures = Vec::new();
-    for item in &findings {
-        match item.status {
-            FindingStatus::Introduced => counts.introduced += 1,
-            FindingStatus::Worse => counts.worse += 1,
-            FindingStatus::Better => counts.better += 1,
-            FindingStatus::Moved => counts.moved += 1,
-            FindingStatus::Resolved => counts.resolved += 1,
-            FindingStatus::Unchanged => counts.unchanged += 1,
-        }
-        if item.failing {
-            failures.push(item.clone());
-        }
-    }
+    let (counts, failures) = tally_compared_findings(&findings);
 
     let excludes = canonicalize_excludes(head.excludes.clone());
     Ok(CompareReport {
@@ -371,6 +370,27 @@ pub fn compare_reports(
         working_tree_tsconfigs: Vec::new(),
         notices: Vec::new(),
     })
+}
+
+fn tally_compared_findings(
+    findings: &[ComparedFinding],
+) -> (CompareStatusCounts, Vec<ComparedFinding>) {
+    let mut counts = CompareStatusCounts::default();
+    let mut failures = Vec::new();
+    for item in findings {
+        match item.status {
+            FindingStatus::Introduced => counts.introduced += 1,
+            FindingStatus::Worse => counts.worse += 1,
+            FindingStatus::Better => counts.better += 1,
+            FindingStatus::Moved => counts.moved += 1,
+            FindingStatus::Resolved => counts.resolved += 1,
+            FindingStatus::Unchanged => counts.unchanged += 1,
+        }
+        if item.failing {
+            failures.push(item.clone());
+        }
+    }
+    (counts, failures)
 }
 
 fn validate_compatibility(
@@ -628,12 +648,48 @@ fn compare_file_findings(
     }
 }
 
-// ── Function findings (3-step matching: same file+qualified, same file+bare, other file+bare) ──
+// ── Function findings (3-step matching: same file+qualified without #n, same file+bare, other file+bare) ──
+
+type ComplexityKey = (String, String, Option<u32>, Option<u32>);
+type ComplexityMap = BTreeMap<ComplexityKey, (Option<usize>, Option<usize>)>;
+
+struct FuncContext<'a> {
+    renames: &'a BTreeMap<String, String>,
+    base_cx: &'a ComplexityMap,
+    head_cx: &'a ComplexityMap,
+}
+
+fn complexity_key(f: &Finding) -> ComplexityKey {
+    (
+        f.file.clone(),
+        f.qualified_symbol.clone().unwrap_or_default(),
+        f.start_line,
+        f.end_line,
+    )
+}
+
+fn build_complexity_index(findings: &[Finding]) -> ComplexityMap {
+    let mut map: ComplexityMap = BTreeMap::new();
+    for f in findings {
+        match f.kind {
+            FindingKind::ComplexFunction => {
+                map.entry(complexity_key(f)).or_default().0 = Some(f.value);
+            }
+            FindingKind::CogComplexFunction => {
+                map.entry(complexity_key(f)).or_default().1 = Some(f.value);
+            }
+            _ => {}
+        }
+    }
+    map
+}
 
 #[derive(Clone)]
 struct FuncItem<'a> {
     finding: &'a Finding,
     symbol: String,
+    cc: Option<usize>,
+    cog: Option<usize>,
 }
 
 fn compare_function_findings(
@@ -641,14 +697,14 @@ fn compare_function_findings(
     fail_on_new_or_worse: bool,
     base: &[&Finding],
     head: &[&Finding],
-    renames: &BTreeMap<String, String>,
+    ctx: &FuncContext<'_>,
     out: &mut Vec<ComparedFinding>,
 ) {
     compare_function_group(
         kind,
         base,
         head,
-        renames,
+        ctx,
         |status, _b, _h| {
             fail_on_new_or_worse && matches!(status, FindingStatus::Introduced | FindingStatus::Worse)
         },
@@ -671,6 +727,8 @@ fn sort_func_items(items: &mut [FuncItem<'_>]) {
         b.finding
             .value
             .cmp(&a.finding.value)
+            .then_with(|| b.cog.cmp(&a.cog))
+            .then_with(|| b.cc.cmp(&a.cc))
             .then_with(|| a.finding.file.cmp(&b.finding.file))
             .then_with(|| a.symbol.cmp(&b.symbol))
             .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
@@ -680,6 +738,7 @@ fn sort_func_items(items: &mut [FuncItem<'_>]) {
 fn group_func_items<'a>(
     findings: &[&'a Finding],
     renames: Option<&BTreeMap<String, String>>,
+    cx: &ComplexityMap,
 ) -> BTreeMap<(String, String), Vec<FuncItem<'a>>> {
     let mut groups: BTreeMap<(String, String), Vec<FuncItem<'a>>> = BTreeMap::new();
     for &f in findings {
@@ -688,15 +747,18 @@ fn group_func_items<'a>(
             None => f.file.clone(),
         };
         let sym = f.qualified_symbol.clone().unwrap_or_default();
+        // Sibling callbacks differing only in `#n` share one group before exact-name matching.
+        let group_sym = strip_anon_ordinals(&sym);
+        let (cc, cog) = cx.get(&complexity_key(f)).copied().unwrap_or((None, None));
         groups
-            .entry((file, sym.clone()))
+            .entry((file, group_sym))
             .or_default()
-            .push(FuncItem { finding: f, symbol: sym });
+            .push(FuncItem { finding: f, symbol: sym, cc, cog });
     }
     groups
 }
 
-/// Cancel equal values within one key group (multiset intersection), returning unmatched remainders.
+/// Pair entries with equal primary value and equal `(cc, cog)` complexity first, returning remainders.
 fn cancel_unchanged_in_place<'a>(
     kind: FindingKind,
     mut b_items: Vec<FuncItem<'a>>,
@@ -707,15 +769,20 @@ fn cancel_unchanged_in_place<'a>(
 ) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
     sort_func_items(&mut b_items);
     sort_func_items(&mut h_items);
-    let mut h_by_val: BTreeMap<usize, Vec<FuncItem<'a>>> = BTreeMap::new();
+    let mut h_by_exact: BTreeMap<(usize, Option<usize>, Option<usize>), Vec<FuncItem<'a>>> =
+        BTreeMap::new();
     for item in h_items {
-        h_by_val.entry(item.finding.value).or_default().push(item);
+        h_by_exact
+            .entry((item.finding.value, item.cc, item.cog))
+            .or_default()
+            .push(item);
     }
 
     let mut b_rem = Vec::new();
     for b_item in b_items {
-        let matched = h_by_val
-            .get_mut(&b_item.finding.value)
+        let key = (b_item.finding.value, b_item.cc, b_item.cog);
+        let matched = h_by_exact
+            .get_mut(&key)
             .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
         if let Some(h_item) = matched {
             let status = resolve_unchanged_status(b_item.finding, h_item.finding);
@@ -728,7 +795,7 @@ fn cancel_unchanged_in_place<'a>(
     }
 
     let mut h_rem = Vec::new();
-    for (_, mut items) in h_by_val.into_iter().rev() {
+    for (_, mut items) in h_by_exact.into_iter().rev() {
         h_rem.append(&mut items);
     }
     (b_rem, h_rem)
@@ -748,10 +815,10 @@ fn pair_changed_in_place<'a>(
     let paired = b_rem.len().min(h_rem.len());
     for idx in 0..paired {
         let (b_item, h_item) = (&b_rem[idx], &h_rem[idx]);
-        let status = if h_item.finding.value > b_item.finding.value {
-            FindingStatus::Worse
-        } else {
-            FindingStatus::Better
+        let status = match h_item.finding.value.cmp(&b_item.finding.value) {
+            std::cmp::Ordering::Greater => FindingStatus::Worse,
+            std::cmp::Ordering::Less => FindingStatus::Better,
+            std::cmp::Ordering::Equal => resolve_unchanged_status(b_item.finding, h_item.finding),
         };
         let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
         let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
@@ -838,14 +905,14 @@ fn compare_function_group(
     kind: FindingKind,
     base: &[&Finding],
     head: &[&Finding],
-    renames: &BTreeMap<String, String>,
+    ctx: &FuncContext<'_>,
     is_failing: impl Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
     failure_reason: impl Fn(Option<&Finding>, &Finding) -> Option<String>,
     out: &mut Vec<ComparedFinding>,
 ) {
-    // Step 1: same canonical file and same qualified name.
-    let base_by_qual = group_func_items(base, Some(renames));
-    let head_by_qual = group_func_items(head, None);
+    // Step 1: same canonical file and same qualified name (ignoring `#n` callback ordinals).
+    let base_by_qual = group_func_items(base, Some(ctx.renames), ctx.base_cx);
+    let head_by_qual = group_func_items(head, None, ctx.head_cx);
     let (base_by_file_bare, head_by_file_bare) = run_in_place_pass(
         kind,
         base_by_qual,
@@ -1405,7 +1472,7 @@ fn pair_god_file_rule_moves(
 fn compare_func_rule_violations(
     base_funcs: &mut BTreeMap<String, Vec<&Finding>>,
     head_funcs: &mut BTreeMap<String, Vec<&Finding>>,
-    renames: &BTreeMap<String, String>,
+    ctx: &FuncContext<'_>,
     out: &mut Vec<ComparedFinding>,
 ) {
     let func_rules: BTreeSet<String> = base_funcs.keys().chain(head_funcs.keys()).cloned().collect();
@@ -1416,7 +1483,7 @@ fn compare_func_rule_violations(
             FindingKind::RuleViolation,
             &bf,
             &hf,
-            renames,
+            ctx,
             |status, b_opt, h_opt| match (status, b_opt, h_opt) {
                 (FindingStatus::Introduced, _, Some(h)) => rule_severity(h) == Severity::Error,
                 (_, Some(b), Some(h)) => {
@@ -1437,17 +1504,17 @@ fn compare_func_rule_violations(
 fn compare_rule_violations(
     base: &[&Finding],
     head: &[&Finding],
-    renames: &BTreeMap<String, String>,
+    ctx: &FuncContext<'_>,
     out: &mut Vec<ComparedFinding>,
 ) {
     let mut b = partition_rule_violations(base);
     let mut h = partition_rule_violations(head);
 
-    compare_keyed_rule_violations(&b.edges, &h.edges, edge_rule_key, renames, false, out);
-    compare_func_rule_violations(&mut b.funcs, &mut h.funcs, renames, out);
-    compare_god_file_rule_violations(&mut b.god_files, &mut h.god_files, renames, out);
-    compare_keyed_rule_violations(&b.files, &h.files, file_rule_key, renames, true, out);
-    compare_keyed_rule_violations(&b.repo, &h.repo, repo_rule_key, renames, true, out);
+    compare_keyed_rule_violations(&b.edges, &h.edges, edge_rule_key, ctx.renames, false, out);
+    compare_func_rule_violations(&mut b.funcs, &mut h.funcs, ctx, out);
+    compare_god_file_rule_violations(&mut b.god_files, &mut h.god_files, ctx.renames, out);
+    compare_keyed_rule_violations(&b.files, &h.files, file_rule_key, ctx.renames, true, out);
+    compare_keyed_rule_violations(&b.repo, &h.repo, repo_rule_key, ctx.renames, true, out);
 }
 
 fn index_rule_map<'a>(
@@ -2204,6 +2271,122 @@ mod tests {
         assert_eq!(comp_worse.failures[0].qualified_symbol.as_deref(), Some("Main > useEffect#2"));
         assert_eq!(comp_worse.failures[0].base_value, Some(20));
         assert_eq!(comp_worse.failures[0].head_value, Some(22));
+    }
+
+    #[test]
+    fn sibling_callbacks_ignore_ordinal_numbers_in_group_matching() {
+        let cog_fn = |file: &str, sym: &str, cog: usize| Finding {
+            kind: FindingKind::CogComplexFunction,
+            file: file.into(),
+            qualified_symbol: Some(sym.into()),
+            start_line: Some(10),
+            end_line: Some(50),
+            value: cog,
+            threshold: 15,
+            cycle: None,
+            rule_violation: None,
+        };
+        let rule_cc = |file: &str, sym: &str, cc: usize| Finding {
+            kind: FindingKind::RuleViolation,
+            file: file.into(),
+            qualified_symbol: Some(sym.into()),
+            start_line: Some(10),
+            end_line: Some(50),
+            value: cc,
+            threshold: 18,
+            cycle: None,
+            rule_violation: Some(RuleViolationDetail {
+                rule: "max_cc".into(),
+                severity: Severity::Error,
+                message: format!("{file}:{sym} (cc={cc}; max=18)"),
+                target_file: None,
+                reason: None,
+                from_pattern: None,
+                to_pattern: None,
+            }),
+        };
+
+        // Base has two callbacks: cc 20 (#1) and cc 25 (#2) plus max_cc rule findings.
+        let base = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect", 20),
+            cog_fn("src/App.tsx", "Main > useEffect", 18),
+            rule_cc("src/App.tsx", "Main > useEffect", 20),
+            complex_fn("src/App.tsx", "Main > useEffect#2", 25),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 30),
+            rule_cc("src/App.tsx", "Main > useEffect#2", 25),
+        ]);
+
+        // Case 1: base 20 & 25, target 1 (below limit), 20 (#2) & 25 (#3) -> PASSES.
+        let head_same = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 20),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 18),
+            rule_cc("src/App.tsx", "Main > useEffect#2", 20),
+            complex_fn("src/App.tsx", "Main > useEffect#3", 25),
+            cog_fn("src/App.tsx", "Main > useEffect#3", 30),
+            rule_cc("src/App.tsx", "Main > useEffect#3", 25),
+        ]);
+        let r1 = compare_reports(&base, &head_same, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(r1.passed, "base 20 & 25 vs target 1, 20 & 25 must pass: {:?}", r1.failures);
+        assert_eq!(r1.counts.unchanged, 6);
+
+        // Case 2: base 20 & 25, target 1, 20 (#2) & 27 (#3) -> FAILS as `worse` (25 -> 27).
+        let head_worse = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 20),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 18),
+            complex_fn("src/App.tsx", "Main > useEffect#3", 27),
+            cog_fn("src/App.tsx", "Main > useEffect#3", 32),
+        ]);
+        let r2 = compare_reports(&base, &head_worse, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!r2.passed, "base 20 & 25 vs target 1, 20 & 27 must fail");
+        assert_eq!(r2.failures.len(), 1);
+        assert_eq!(r2.failures[0].status, FindingStatus::Worse);
+        assert_eq!(r2.failures[0].base_value, Some(25));
+        assert_eq!(r2.failures[0].head_value, Some(27));
+
+        // Case 3: base 20 & 25, target 1, 23 (#2) & 20 (#3) -> PASSES (20 unchanged, 25 -> 23 better).
+        let head_better = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 23),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 26),
+            complex_fn("src/App.tsx", "Main > useEffect#3", 20),
+            cog_fn("src/App.tsx", "Main > useEffect#3", 18),
+        ]);
+        let r3 = compare_reports(&base, &head_better, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(r3.passed, "base 20 & 25 vs target 1, 23 & 20 must pass: {:?}", r3.failures);
+    }
+
+    #[test]
+    fn sibling_callbacks_tie_break_on_equal_cc_and_cog() {
+        let cog_fn = |file: &str, sym: &str, cog: usize| Finding {
+            kind: FindingKind::CogComplexFunction,
+            file: file.into(),
+            qualified_symbol: Some(sym.into()),
+            start_line: Some(10),
+            end_line: Some(50),
+            value: cog,
+            threshold: 15,
+            cycle: None,
+            rule_violation: None,
+        };
+        // Equal cc (20) tie-broken by equal (cc, cog) first:
+        // base (20, cog=18) & (20, cog=30) vs target (20, cog=30) & (22, cog=20).
+        let base_tie = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect", 20),
+            cog_fn("src/App.tsx", "Main > useEffect", 18),
+            complex_fn("src/App.tsx", "Main > useEffect#2", 20),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 30),
+        ]);
+        let head_tie = report(vec![
+            complex_fn("src/App.tsx", "Main > useEffect#2", 20),
+            cog_fn("src/App.tsx", "Main > useEffect#2", 30),
+            complex_fn("src/App.tsx", "Main > useEffect#3", 22),
+            cog_fn("src/App.tsx", "Main > useEffect#3", 20),
+        ]);
+        let r4 = compare_reports(&base_tie, &head_tie, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(!r4.passed);
+        assert_eq!(r4.failures.len(), 1);
+        assert_eq!(r4.failures[0].status, FindingStatus::Worse);
+        assert_eq!(r4.failures[0].base_symbol.as_deref(), Some("Main > useEffect"));
+        assert_eq!(r4.failures[0].qualified_symbol.as_deref(), Some("Main > useEffect#3"));
     }
 
     #[test]

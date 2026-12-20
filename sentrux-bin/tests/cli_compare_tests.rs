@@ -1194,3 +1194,57 @@ fn compare_allows_symlinked_config_dir_staying_inside_temp_root() {
     assert_eq!(json["passed"], true);
     assert_eq!(json["working_tree_tsconfigs"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn compare_sibling_callbacks_shifted_by_new_callback_match_as_group() {
+    let make_cb = |branches: usize| -> String {
+        let mut body = String::from("  useEffect(() => {\n    let total = 0;\n");
+        for i in 0..branches {
+            body.push_str(&format!("    if (x === {i}) {{ total += {i}; }}\n"));
+        }
+        body.push_str("    return total;\n  });\n");
+        body
+    };
+    let render_file = |callbacks: &[usize]| -> String {
+        let cbs: String = callbacks.iter().map(|&b| make_cb(b)).collect();
+        format!(
+            "function useEffect(fn: () => unknown) {{ return fn(); }}\nexport function Main(x: number) {{\n{cbs}  return <div />;\n}}\n"
+        )
+    };
+
+    let repo = TempRepo::new("sibling-callbacks");
+    // Base: two complex callbacks with cc = 20 (19 branches) and cc = 25 (24 branches),
+    // plus max_cc = 18 in rules.toml to verify function-scoped rule findings share grouping.
+    repo.write(".sentrux/rules.toml", "[constraints]\nmax_cc = 18\n");
+    repo.write("src/Main.tsx", &render_file(&[19, 24]));
+    repo.init_git();
+
+    // 1. Target: 1 (0 branches), 20, 25 -> PASSES (base 20 & 25 shifted to #2 & #3).
+    repo.write("src/Main.tsx", &render_file(&[0, 19, 24]));
+    let same = run_sentrux(&["compare", "--base", "main", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(
+        same.status.code(),
+        Some(0),
+        "base 20 & 25 vs target 1, 20 & 25 must pass:\n{}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+
+    // 2. Target: 1, 20, 27 -> FAILS as worse (25 -> 27).
+    repo.write("src/Main.tsx", &render_file(&[0, 19, 26]));
+    let worse = run_sentrux(&["compare", "--base", "main", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(worse.status.code(), Some(1), "base 20 & 25 vs target 1, 20 & 27 must fail");
+    let worse_json: Value = serde_json::from_slice(&worse.stdout).unwrap();
+    assert_eq!(worse_json["failures"][0]["status"], "worse");
+    assert_eq!(worse_json["failures"][0]["base_value"], 25);
+    assert_eq!(worse_json["failures"][0]["head_value"], 27);
+
+    // 3. Target: 1, 23, 20 -> PASSES (20 unchanged, highest 25 -> 23 better).
+    repo.write("src/Main.tsx", &render_file(&[0, 22, 19]));
+    let better = run_sentrux(&["compare", "--base", "main", "--format", "json"], Some(repo.path()), &[]);
+    assert_eq!(
+        better.status.code(),
+        Some(0),
+        "base 20 & 25 vs target 1, 23 & 20 must pass:\n{}",
+        String::from_utf8_lossy(&better.stdout)
+    );
+}
