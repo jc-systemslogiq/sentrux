@@ -317,7 +317,8 @@ impl TsJsResolver {
         if specifier.is_empty() || specifier.starts_with('<') {
             return TsJsResolution::External;
         }
-        let is_ts = file.lang == "typescript";
+        let is_ts = file.lang == "typescript"
+            || (file.lang == "tsx" && !file.path.ends_with(".jsx"));
 
         // 1. Relative imports: `./...`, `../...`, `.`, `..`
         if is_relative_specifier(specifier) {
@@ -490,7 +491,7 @@ impl TsJsResolver {
 }
 
 pub(crate) fn is_ts_js_lang(lang: &str) -> bool {
-    lang == "typescript" || lang == "javascript"
+    matches!(lang, "typescript" | "javascript" | "tsx")
 }
 
 pub(crate) fn is_relative_specifier(specifier: &str) -> bool {

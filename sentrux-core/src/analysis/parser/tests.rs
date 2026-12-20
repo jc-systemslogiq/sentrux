@@ -1003,4 +1003,91 @@ export function process(input: WidgetConfig): OutputModel {
         );
     }
 
+    #[test]
+    fn tsx_and_jsx_parse_react_components_without_hook_false_positives() {
+        assert_eq!(crate::analysis::lang_registry::detect_lang_from_ext("tsx"), "tsx");
+        assert_eq!(crate::analysis::lang_registry::detect_lang_from_ext("jsx"), "tsx");
+
+        let tsx_code = br#"
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { Item } from './types';
+
+function Badge({ label }: { label: string }) {
+  return <span className="badge">{label}</span>;
+}
+
+export const Header = ({ title }: { title: string }) => (
+  <header>
+    <h1>{title}</h1>
+  </header>
+);
+
+export function Panel({ active }: { active: boolean }) {
+  return <section>{active ? <Badge label="ok" /> : null}</section>;
+}
+
+export default function App() {
+  const [ready, setReady] = useState(false);
+  const label = useMemo(() => (ready ? 'yes' : 'no'), [ready]);
+  const toggle = useCallback(() => {
+    setReady((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (ready) {
+      console.log(label);
+    }
+  }, [ready, label]);
+
+  return (
+    <main>
+      <Header title={label} />
+      <Panel active={ready} />
+      <button onClick={toggle}>Toggle</button>
+    </main>
+  );
+}
+"#;
+        let sa = parse_bytes(tsx_code, "tsx").expect("tsx parse failed");
+        let fns = sa.functions.as_ref().expect("no tsx functions");
+        let fn_names: Vec<&str> = fns.iter().map(|f| f.n.as_str()).collect();
+
+        for comp in ["Badge", "Header", "Panel", "App"] {
+            assert!(fn_names.contains(&comp), "missing component {comp}, got {:?}", fn_names);
+        }
+        for hook in ["useState", "useMemo", "useCallback", "useEffect"] {
+            assert!(
+                !fn_names.contains(&hook),
+                "hook call {hook} must not be detected as a function definition, got {:?}",
+                fn_names
+            );
+        }
+        let app = fns.iter().find(|f| f.n == "App").unwrap();
+        assert!(app.is_public, "export default function App must be public");
+        let panel = fns.iter().find(|f| f.n == "Panel").unwrap();
+        let panel_calls = panel.co.as_deref().unwrap_or(&[]);
+        assert!(
+            panel_calls.iter().any(|c| c == "Badge"),
+            "JSX component <Badge /> should be recorded as a call, got {:?}",
+            panel_calls
+        );
+        assert!(
+            !panel_calls.iter().any(|c| c == "section"),
+            "HTML tag <section> must not be recorded as a call, got {:?}",
+            panel_calls
+        );
+
+        let jsx_code = br#"
+import React from 'react';
+export function Card({ title }) {
+  return <div className="card"><h2>{title}</h2></div>;
+}
+"#;
+        let jsx_sa = parse_bytes(jsx_code, "tsx").expect("jsx parse failed");
+        let jsx_fns = jsx_sa.functions.as_ref().expect("no jsx functions");
+        assert_eq!(jsx_fns.len(), 1);
+        assert_eq!(jsx_fns[0].n, "Card");
+        assert!(jsx_fns[0].is_public);
+    }
+
 }

@@ -1,0 +1,67 @@
+[plugin]
+name = "tsx"
+display_name = "TSX / JSX"
+version = "0.1.0"
+extensions = ["tsx", "jsx"]
+min_sentrux_version = "0.3.0"
+color_rgb = [70, 140, 195]
+
+[plugin.metadata]
+author = "sentrux"
+license = "MIT"
+
+[grammar]
+source = "https://github.com/tree-sitter/tree-sitter-typescript"
+ref = "master"
+abi_version = 14
+
+[queries]
+capabilities = ["functions", "classes", "imports"]
+
+[checksums]
+
+[semantics]
+import_extractor = ""
+base_class_extractor = "generic"
+base_class_node_kinds = ["class_heritage", "extends_clause"]
+package_index_files = ["index.tsx", "index.jsx", "index.ts", "index.js"]
+is_executable = true
+public_keywords = ["export"]
+test_decorators = ["describe(", "it(", "test("]
+method_parent_kinds = ["class_body"]
+test_suffixes = [".test.tsx", ".test.jsx", ".spec.tsx", ".spec.jsx"]
+test_dir_prefixes = ["__tests__/", "test/", "tests/"]
+test_dir_infixes = ["/__tests__/", "/test/", "/tests/"]
+main_filenames = []
+
+[semantics.project]
+manifest_files = ["package.json"]
+ignored_dirs = ["node_modules", "dist", "build", ".next", "coverage"]
+source_dirs = ["src", "lib", "packages"]
+
+[semantics.resolver]
+alias_file = "package.json"
+alias_field = "name"
+alias_entry_point = "src/index.tsx"
+path_alias_file = "tsconfig.json"
+path_alias_field = "compilerOptions.paths"
+path_alias_base_url = "compilerOptions.baseUrl"
+resolve_extensions = [".tsx", ".ts", ".jsx", ".js", ".mjs", ".mts", ".json"]
+source_root = "src"
+workspace_file = "package.json"
+workspace_format = "json"
+workspace_members_field = "workspaces"
+workspace_package_name_field = "name"
+workspace_entry_point = "src/index.tsx"
+
+[semantics.import_ast]
+strategy = "field_read"
+module_path_field = "source"
+module_path_node_kinds = ["string"]
+string_content_kind = "string_fragment"
+
+[semantics.complexity]
+branch_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_case", "catch_clause", "ternary_expression"]
+logic_nodes = ["binary_expression"]
+logic_operators = ["&&", "||", "??"]
+nesting_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_statement", "try_statement", "ternary_expression"]

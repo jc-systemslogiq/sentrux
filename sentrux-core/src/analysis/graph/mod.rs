@@ -212,6 +212,15 @@ fn log_build_graphs_timing(
     );
 }
 
+/// Return true when two languages share a module/call ecosystem (JS/TS/TSX/Vue).
+fn same_lang_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_js_ts_family = |lang: &str| matches!(lang, "typescript" | "javascript" | "tsx" | "vue");
+    is_js_ts_family(a) && is_js_ts_family(b)
+}
+
 /// Resolve a single call to target files, filtering by language and import relationship.
 fn resolve_call_targets<'a>(
     call_name: &str,
@@ -231,7 +240,7 @@ fn resolve_call_targets<'a>(
         .iter()
         .filter(|t| {
             **t != file_path
-                && lang_map.get(*t).copied().unwrap_or("") == src_lang
+                && same_lang_family(lang_map.get(*t).copied().unwrap_or(""), src_lang)
                 && (implicit_module || imported_files.is_some_and(|imp| imp.contains(*t)))
         })
         .copied()
@@ -321,7 +330,7 @@ fn is_valid_inherit_target(
     imported_files: Option<&HashSet<&str>>,
 ) -> bool {
     parent_file != child_path
-        && lang_map.get(parent_file).copied().unwrap_or("") == src_lang
+        && same_lang_family(lang_map.get(parent_file).copied().unwrap_or(""), src_lang)
         && imported_files.is_some_and(|imp| imp.contains(parent_file))
 }
 

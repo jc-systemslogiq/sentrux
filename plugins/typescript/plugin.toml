@@ -2,7 +2,7 @@
 name = "typescript"
 display_name = "TypeScript"
 version = "0.1.0"
-extensions = ["ts", "mts", "cts", "tsx"]
+extensions = ["ts", "mts", "cts"]
 min_sentrux_version = "0.3.0"
 color_rgb = [60, 110, 168]
 

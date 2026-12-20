@@ -972,3 +972,83 @@ fn startup_plugin_sync_continues_after_write_error_while_explicit_sync_collects_
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn missing_tsx_grammar_reports_clear_error_even_with_ts_and_js_grammars_loaded() {
+    let base = unique_dir("missing_tsx_grammar");
+    let repo = base.join("repo");
+    let plugins = base.join("plugins");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+
+    // Copy only typescript and javascript grammars (NOT tsx) from the active plugin directory.
+    let source_plugins = sentrux_core::analysis::plugin::plugins_dir()
+        .expect("plugins_dir must resolve");
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    for lang in ["typescript", "javascript"] {
+        let src_so = source_plugins.join(lang).join("grammars").join(grammar_file);
+        assert!(src_so.is_file(), "expected test host grammar at {}", src_so.display());
+        let dst_dir = plugins.join(lang).join("grammars");
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::copy(&src_so, dst_dir.join(grammar_file)).unwrap();
+    }
+
+    fs::write(repo.join(".sentrux/rules.toml"), "[constraints]\nmax_cycles = 0\n").unwrap();
+    fs::write(
+        repo.join("src/App.tsx"),
+        "export default function App() { return <main>Hello</main>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/Widget.jsx"),
+        "export function Widget() { return <div />; }\n",
+    )
+    .unwrap();
+
+    let plugins_str = plugins.to_string_lossy().to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    for args in [
+        vec!["check", repo_str.as_str()],
+        vec!["debt", "--format", "json", repo_str.as_str()],
+    ] {
+        let out = run_sentrux(&args, &[("SENTRUX_PLUGINS_DIR", plugins_str.as_str())]);
+        assert!(
+            !out.status.success(),
+            "command {:?} must fail closed when tsx grammar is missing; stdout={}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("missing grammar"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("tsx"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("2 files"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains(&plugins_str), "{:?} stderr: {stderr}", args);
+    }
+
+    // With tsx grammar loaded (default test HOME), scanning succeeds and finds components + imports.
+    fs::write(
+        repo.join("src/helper.ts"),
+        "export function label() { return 'ok'; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/App.tsx"),
+        "import { label } from './helper';\nexport default function App() { return <main>{label()}</main>; }\n",
+    )
+    .unwrap();
+
+    let detail = run_sentrux(&["file-detail", "--format", "json", &repo_str, "src/App.tsx"], &[]);
+    assert!(
+        detail.status.success(),
+        "file-detail on App.tsx failed: stderr={}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&detail.stdout).unwrap();
+    assert_eq!(parsed["language"], "tsx");
+    assert_eq!(parsed["functions"][0]["name"], "App");
+    assert_eq!(parsed["imports"][0], "src/helper.ts");
+
+    let _ = fs::remove_dir_all(&base);
+}
