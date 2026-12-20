@@ -153,7 +153,7 @@ pub fn build_dsm(edges: &[ImportEdge]) -> DesignStructureMatrix {
     // Filter mod-declaration edges before computing levels, consistent with arch report.
     // Previously used raw edges, causing DSM level assignments to disagree with arch report.
     let dep_edges: Vec<ImportEdge> = edges.iter()
-        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e))
+        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e) && !e.kind.is_type_only())
         .cloned()
         .collect();
     let (levels, _max_level) = arch::compute_levels(&dep_edges);

@@ -387,12 +387,10 @@ pub(crate) fn score_levelization(upward_ratio: f64) -> f64 {
 pub fn compute_arch(snapshot: &Snapshot) -> ArchReport {
     let edges = &snapshot.import_graph;
 
-    // Filter mod-declaration edges (Rust `pub mod foo;`) from levelization.
-    // Mod declarations are structural containment — NOT functional dependencies.
-    // Without this filter, parent→child + child→parent(facade) creates false cycles.
-    // Health metrics already filter these for coupling/depth/cycles; arch must too.
+    // Filter mod-declaration edges (Rust `pub mod foo;`) and compile-time type-only edges
+    // from levelization. Health metrics already exclude both for coupling/depth/cycles.
     let dep_edges: Vec<ImportEdge> = edges.iter()
-        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e))
+        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e) && !e.kind.is_type_only())
         .cloned()
         .collect();
 
@@ -405,8 +403,8 @@ pub fn compute_arch(snapshot: &Snapshot) -> ArchReport {
     } else {
         upward_violations.len() as f64 / dep_edges.len() as f64
     };
-    // Blast radius (already filters mod-declaration edges internally)
-    let blast_radius = compute_blast_radius(edges);
+    // Blast radius over runtime dependency edges
+    let blast_radius = compute_blast_radius(&dep_edges);
     let (max_blast_file, max_blast_radius) = blast_radius
         .iter()
         .max_by_key(|(_, &v)| v)
@@ -449,7 +447,7 @@ fn compute_arch_diagnostics(
     };
 
     // Distance from Main Sequence (Martin 2003) — diagnostic only
-    let distance_metrics = distance_mod::compute_distance_from_main_seq(snapshot, &snapshot.import_graph);
+    let distance_metrics = distance_mod::compute_distance_from_main_seq(snapshot, dep_edges);
     let avg_distance = {
         let non_foundation: Vec<&ModuleDistance> = distance_metrics.iter()
             .filter(|m| !m.is_foundation)

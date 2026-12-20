@@ -143,6 +143,7 @@ fn handle_health(_args: &Value, tier: &Tier, state: &mut McpState) -> Result<Val
         },
         "acyclicity": {
             "cycles": h.cycles,
+            "type_cycles": h.type_cycles,
         },
         "depth": {
             "max_depth": h.max_depth,

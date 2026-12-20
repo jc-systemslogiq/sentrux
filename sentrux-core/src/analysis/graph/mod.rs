@@ -7,7 +7,7 @@
 use super::entry_points::{compute_exec_depth, detect_entry_points};
 use super::resolver::suffix::resolve_path_imports_detailed;
 use crate::analysis::scanner::common::{MissingTsConfigExtends, UnresolvedImport};
-use crate::core::types::{CallEdge, EntryPoint, FileNode, ImportEdge, InheritEdge};
+use crate::core::types::{CallEdge, EntryPoint, FileNode, ImportEdge, ImportSite, InheritEdge};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -50,12 +50,12 @@ pub fn build_graphs(
     build_graphs_with_sites(files, scan_root, max_call_targets, None)
 }
 
-/// Build cross-file graphs using per-file `(specifier, line)` import sites when available.
+/// Build cross-file graphs using per-file `ImportSite`s when available.
 pub fn build_graphs_with_sites(
     files: &[&FileNode],
     scan_root: Option<&Path>,
     max_call_targets: usize,
-    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+    import_sites: Option<&HashMap<String, Vec<ImportSite>>>,
 ) -> GraphResult {
     let t0 = std::time::Instant::now();
 
@@ -68,14 +68,21 @@ pub fn build_graphs_with_sites(
     let missing_tsconfig_extends = resolved.missing_tsconfig_extends;
     let t_imports = t0.elapsed();
 
-    // Dedup BEFORE building target index to avoid wasted allocations
+    // Dedup BEFORE building target index to avoid wasted allocations;
+    // merge edge kinds so any runtime/re_export/dynamic import dominates type_only.
     dedup_import_edges(&mut import_edges);
 
-    let import_targets = build_import_target_index(&import_edges);
-    let call_edges = compute_call_edges(files, &lang_map, &func_map, &class_map, &import_targets, max_call_targets);
-    let inherit_edges = compute_inherit_edges(files, &lang_map, &class_map, &import_targets);
+    let all_import_targets = build_import_target_index(&import_edges, false);
+    let runtime_import_targets = build_import_target_index(&import_edges, true);
+    let call_edges = compute_call_edges(files, &lang_map, &func_map, &class_map, &runtime_import_targets, max_call_targets);
+    let inherit_edges = compute_inherit_edges(files, &lang_map, &class_map, &all_import_targets);
     let entry_points = collect_entry_points(files);
-    let exec_depth = compute_exec_depth(&import_edges, &entry_points);
+    let runtime_edges: Vec<ImportEdge> = import_edges
+        .iter()
+        .filter(|e| !e.kind.is_type_only())
+        .cloned()
+        .collect();
+    let exec_depth = compute_exec_depth(&runtime_edges, &entry_points);
 
     log_build_graphs_timing(files.len(), &t0, t_maps, t_imports, &import_edges, &call_edges, &inherit_edges);
 
@@ -107,7 +114,9 @@ fn index_file_symbols<'a>(
     };
     if let Some(fns) = &sa.functions {
         for f in fns {
-            func_map.entry(f.n.as_str()).or_default().push(&file.path);
+            if !f.is_anonymous {
+                func_map.entry(f.n.as_str()).or_default().push(&file.path);
+            }
         }
     }
     if let Some(classes) = &sa.cls {
@@ -135,9 +144,16 @@ fn build_lookup_maps<'a>(
 }
 
 /// Build a from_file → {to_file} index from import edges.
-fn build_import_target_index(import_edges: &[ImportEdge]) -> HashMap<&str, HashSet<&str>> {
+/// When `runtime_only` is true, `ImportKind::TypeOnly` edges are excluded.
+fn build_import_target_index(
+    import_edges: &[ImportEdge],
+    runtime_only: bool,
+) -> HashMap<&str, HashSet<&str>> {
     let mut m: HashMap<&str, HashSet<&str>> = HashMap::new();
     for edge in import_edges {
+        if runtime_only && edge.kind.is_type_only() {
+            continue;
+        }
         m.entry(edge.from_file.as_str())
             .or_default()
             .insert(edge.to_file.as_str());
@@ -146,24 +162,21 @@ fn build_import_target_index(import_edges: &[ImportEdge]) -> HashMap<&str, HashS
 }
 
 /// Dedup import edges: two specifiers can resolve to the same target. [ref:daa66d13]
+/// When multiple edges connect the same `(from_file, to_file)` pair with different
+/// kinds (e.g. `import type` and `import`), merge their kinds so runtime edges dominate.
 fn dedup_import_edges(import_edges: &mut Vec<ImportEdge>) {
-    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(import_edges.len());
-    // Safety: we borrow from `import_edges` elements which are not moved/dropped by `retain`
-    // until after the `seen` set is done being used. We use raw pointers to work around
-    // the borrow checker since `retain` takes `&mut self` but we need shared refs to elements.
-    // Instead, use a two-pass approach: mark indices to keep, then retain.
-    let mut keep = vec![false; import_edges.len()];
-    for (i, e) in import_edges.iter().enumerate() {
-        if seen.insert((e.from_file.as_str(), e.to_file.as_str())) {
-            keep[i] = true;
+    let mut kept: Vec<ImportEdge> = Vec::with_capacity(import_edges.len());
+    let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(import_edges.len());
+    for edge in import_edges.drain(..) {
+        let key = (edge.from_file.clone(), edge.to_file.clone());
+        if let Some(&pos) = index.get(&key) {
+            kept[pos].kind = kept[pos].kind.merge(edge.kind);
+        } else {
+            index.insert(key, kept.len());
+            kept.push(edge);
         }
     }
-    let mut idx = 0;
-    import_edges.retain(|_| {
-        let k = keep[idx];
-        idx += 1;
-        k
-    });
+    *import_edges = kept;
 }
 
 /// Detect entry points across all non-directory files.
@@ -201,6 +214,15 @@ fn log_build_graphs_timing(
     );
 }
 
+/// Return true when two languages share a module/call ecosystem (JS/TS/TSX/Vue).
+fn same_lang_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_js_ts_family = |lang: &str| matches!(lang, "typescript" | "javascript" | "tsx" | "vue");
+    is_js_ts_family(a) && is_js_ts_family(b)
+}
+
 /// Resolve a single call to target files, filtering by language and import relationship.
 fn resolve_call_targets<'a>(
     call_name: &str,
@@ -220,7 +242,7 @@ fn resolve_call_targets<'a>(
         .iter()
         .filter(|t| {
             **t != file_path
-                && lang_map.get(*t).copied().unwrap_or("") == src_lang
+                && same_lang_family(lang_map.get(*t).copied().unwrap_or(""), src_lang)
                 && (implicit_module || imported_files.is_some_and(|imp| imp.contains(*t)))
         })
         .copied()
@@ -310,7 +332,7 @@ fn is_valid_inherit_target(
     imported_files: Option<&HashSet<&str>>,
 ) -> bool {
     parent_file != child_path
-        && lang_map.get(parent_file).copied().unwrap_or("") == src_lang
+        && same_lang_family(lang_map.get(parent_file).copied().unwrap_or(""), src_lang)
         && imported_files.is_some_and(|imp| imp.contains(parent_file))
 }
 

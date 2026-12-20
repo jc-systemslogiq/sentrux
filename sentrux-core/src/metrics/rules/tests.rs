@@ -545,12 +545,13 @@ except_from = "web/mock/**"
                     co: None,
                     is_public: false,
                     is_method: false,
+                    is_anonymous: false,
                 }]),
                 cls: None,
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -621,12 +622,13 @@ max_cc = 25
                     co: None,
                     is_public: false,
                     is_method: false,
+                    is_anonymous: false,
                 }]),
                 cls: None,
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -745,12 +747,13 @@ order = 2
                     co: None,
                     is_public: false,
                     is_method: false,
+                    is_anonymous: false,
                 }]),
                 cls: None,
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -879,5 +882,399 @@ reason = "soft boundary"
         assert_eq!(json_report.warning_count, 2);
         let value = serde_json::to_value(&json_report).unwrap();
         assert_eq!(value["violations"][0]["severity"], "warning");
+    }
+
+    #[test]
+    fn tsx_and_jsx_inherit_typescript_and_javascript_language_rules_with_tsx_precedence() {
+        use crate::core::types::{FuncInfo, StructuralAnalysis};
+
+        let make_heavy = |path: &str, cc: u32, fn_lines: u32, file_lines: u32| FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir: false,
+            lines: file_lines,
+            logic: file_lines.saturating_sub(10),
+            comments: 5,
+            blanks: 5,
+            funcs: 1,
+            mtime: 0.0,
+            gs: String::new(),
+            lang: "tsx".into(),
+            sa: Some(StructuralAnalysis {
+                functions: Some(vec![FuncInfo {
+                    n: "Render".into(),
+                    qn: None,
+                    sl: 1,
+                    el: fn_lines,
+                    ln: fn_lines,
+                    cc: Some(cc),
+                    cog: None,
+                    pc: None,
+                    bh: None,
+                    d: None,
+                    co: None,
+                    is_public: true,
+                    is_method: false,
+                    is_anonymous: false,
+                }]),
+                cls: None,
+                imp: None,
+                co: None,
+                tags: None,
+                comment_lines: None,
+                imp_sites: Vec::new(),
+            }),
+            children: None,
+        };
+
+        let mut edges = Vec::new();
+        let mut files = vec![
+            make_heavy("src/App.tsx", 12, 45, 220),
+            make_heavy("src/Legacy.jsx", 14, 55, 260),
+        ];
+        for i in 0..17 {
+            let dep = format!("src/dep{i}.ts");
+            edges.push(edge("src/App.tsx", &dep));
+            edges.push(edge("src/Legacy.jsx", &dep));
+            let mut dep_file = file(&dep);
+            dep_file.lang = "typescript".into();
+            dep_file.lines = 10;
+            files.push(dep_file);
+        }
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        // 1. Without [language.tsx], [language.typescript] governs .tsx and [language.javascript] governs .jsx
+        // for all scoped checks (max_cc, max_file_lines, max_fn_lines, no_god_files) and severities.
+        let inherited = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+max_file_lines = 500
+max_fn_lines = 100
+no_god_files = true
+
+[language.typescript.constraints]
+max_cc = 10
+max_file_lines = 200
+max_fn_lines = 40
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+max_file_lines = 250
+max_fn_lines = 50
+no_god_files = false
+severity = "warning"
+"#).unwrap();
+
+        let res1 = check_rules(&inherited, &health, &arch_report, &edges);
+        assert!(
+            res1.passed,
+            "all violations come from warning-severity ts/js overrides, so check must pass: {:?}",
+            res1.violations
+        );
+        for rule in [
+            "language.typescript.max_cc",
+            "language.typescript.max_file_lines",
+            "language.typescript.max_fn_lines",
+            "language.typescript.no_god_files",
+        ] {
+            let v = res1
+                .violations
+                .iter()
+                .find(|v| v.rule == rule)
+                .unwrap_or_else(|| panic!("expected {rule} for App.tsx: {:?}", res1.violations));
+            assert_eq!(v.severity, Severity::Warning);
+            assert!(
+                v.files.iter().all(|f| f.contains("App.tsx")),
+                "{rule} should match only App.tsx: {:?}",
+                v.files
+            );
+        }
+        for rule in [
+            "language.javascript.max_cc",
+            "language.javascript.max_file_lines",
+            "language.javascript.max_fn_lines",
+        ] {
+            let v = res1
+                .violations
+                .iter()
+                .find(|v| v.rule == rule)
+                .unwrap_or_else(|| panic!("expected {rule} for Legacy.jsx: {:?}", res1.violations));
+            assert_eq!(v.severity, Severity::Warning);
+            assert!(
+                v.files.iter().all(|f| f.contains("Legacy.jsx")),
+                "{rule} should match only Legacy.jsx: {:?}",
+                v.files
+            );
+        }
+        assert!(
+            !res1.violations.iter().any(|v| v.rule == "no_god_files" || v.rule == "language.javascript.no_god_files"),
+            "no_god_files=false in javascript and warning override in typescript must exclude both from global no_god_files: {:?}",
+            res1.violations
+        );
+
+        // 2. An explicit [language.tsx] wins over both [language.typescript] and [language.javascript].
+        let explicit_tsx = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+no_god_files = true
+
+[language.typescript.constraints]
+max_cc = 10
+max_fn_lines = 40
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+max_fn_lines = 50
+severity = "warning"
+
+[language.tsx.constraints]
+max_cc = 13
+no_god_files = false
+severity = "error"
+"#).unwrap();
+
+        let res2 = check_rules(&explicit_tsx, &health, &arch_report, &edges);
+        assert!(!res2.passed, "explicit language.tsx.max_cc=13 error must fail on Legacy.jsx (cc=14)");
+        let tsx_cc = res2
+            .violations
+            .iter()
+            .find(|v| v.rule == "language.tsx.max_cc")
+            .unwrap_or_else(|| panic!("expected language.tsx.max_cc: {:?}", res2.violations));
+        assert_eq!(tsx_cc.severity, Severity::Error);
+        assert_eq!(tsx_cc.files.len(), 1);
+        assert!(tsx_cc.files[0].contains("Legacy.jsx"), "App.tsx (cc=12 <= 13) must pass under tsx override: {:?}", tsx_cc.files);
+        assert!(
+            !res2.violations.iter().any(|v| v.rule == "language.typescript.max_cc" || v.rule == "language.javascript.max_cc"),
+            "explicit tsx max_cc must supersede both typescript and javascript max_cc: {:?}",
+            res2.violations
+        );
+        assert!(
+            !res2.violations.iter().any(|v| v.rule.contains("no_god_files")),
+            "explicit tsx no_god_files=false must supersede global and typescript/javascript: {:?}",
+            res2.violations
+        );
+        // Checks whose limits are not overridden in [language.tsx] inherit their limits from
+        // typescript/javascript while still taking [language.tsx]'s explicit severity = "error".
+        let tsx_fn_violations: Vec<_> = res2
+            .violations
+            .iter()
+            .filter(|v| v.rule == "language.tsx.max_fn_lines")
+            .collect();
+        assert_eq!(
+            tsx_fn_violations.len(),
+            2,
+            "App.tsx (limit 40 from typescript) and Legacy.jsx (limit 50 from javascript) must both fail with explicit tsx severity=error: {:?}",
+            res2.violations
+        );
+        assert!(tsx_fn_violations.iter().all(|v| v.severity == Severity::Error));
+        assert!(tsx_fn_violations.iter().any(|v| v.files.iter().any(|f| f.contains("App.tsx"))));
+        assert!(tsx_fn_violations.iter().any(|v| v.files.iter().any(|f| f.contains("Legacy.jsx"))));
+    }
+
+    #[test]
+    fn rule_lookup_resolves_limit_and_severity_separately_including_explicit_global_values() {
+        use crate::core::types::{FuncInfo, StructuralAnalysis};
+
+        let make_file = |path: &str, lang: &str, cc: u32, fn_lines: u32, file_lines: u32| FileNode {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir: false,
+            lines: file_lines,
+            logic: file_lines.saturating_sub(10),
+            comments: 5,
+            blanks: 5,
+            funcs: 1,
+            mtime: 0.0,
+            gs: String::new(),
+            lang: lang.into(),
+            sa: Some(StructuralAnalysis {
+                functions: Some(vec![FuncInfo {
+                    n: "work".into(),
+                    qn: None,
+                    sl: 1,
+                    el: fn_lines,
+                    ln: fn_lines,
+                    cc: Some(cc),
+                    cog: None,
+                    pc: None,
+                    bh: None,
+                    d: None,
+                    co: None,
+                    is_public: true,
+                    is_method: false,
+                    is_anonymous: false,
+                }]),
+                cls: None,
+                imp: None,
+                co: None,
+                tags: None,
+                comment_lines: None,
+                imp_sites: Vec::new(),
+            }),
+            children: None,
+        };
+
+        let make_god_edges = |sources: &[&str]| {
+            let mut edges = Vec::new();
+            let mut deps = Vec::new();
+            for i in 0..17 {
+                let dep = format!("src/dep{i}.ts");
+                for &src in sources {
+                    edges.push(edge(src, &dep));
+                }
+                let mut dep_file = file(&dep);
+                dep_file.lang = "typescript".into();
+                dep_file.lines = 10;
+                deps.push(dep_file);
+            }
+            (edges, deps)
+        };
+
+        // Case A: [language.tsx] explicitly sets severity = "error" (matching global default),
+        // while [language.typescript] and [language.javascript] set limits + severity = "warning".
+        // Limit must still come from typescript/javascript, and explicit tsx severity = "error" must win.
+        let (edges_a, mut files_a) = make_god_edges(&["src/Plain.ts", "src/App.tsx", "src/Legacy.jsx"]);
+        files_a.push(make_file("src/Plain.ts", "typescript", 12, 45, 220));
+        files_a.push(make_file("src/App.tsx", "tsx", 12, 45, 220));
+        files_a.push(make_file("src/Legacy.jsx", "tsx", 14, 55, 260));
+        let snap_a = make_snapshot(edges_a.clone(), files_a);
+        let health_a = metrics::compute_health(&snap_a);
+        let arch_a = arch::compute_arch(&snap_a);
+
+        let cfg_a = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+max_file_lines = 500
+max_fn_lines = 100
+no_god_files = true
+severity = "error"
+
+[language.typescript.constraints]
+max_cc = 10
+max_file_lines = 200
+max_fn_lines = 40
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+max_file_lines = 250
+max_fn_lines = 50
+no_god_files = false
+severity = "warning"
+
+[language.tsx.constraints]
+severity = "error"
+"#).unwrap();
+
+        let res_a = check_rules(&cfg_a, &health_a, &arch_a, &edges_a);
+        assert!(!res_a.passed, "explicit tsx severity=error must fail check: {:?}", res_a.violations);
+        fn find_for<'a>(res: &'a RuleCheckResult, suffix: &str, needle: &str) -> &'a RuleViolation {
+            res.violations
+                .iter()
+                .find(|v| v.rule.ends_with(suffix) && v.files.iter().any(|f| f.contains(needle)))
+                .unwrap_or_else(|| panic!("missing {suffix} violation for {needle}: {:?}", res.violations))
+        }
+        for suffix in ["max_cc", "max_file_lines", "max_fn_lines", "no_god_files"] {
+            assert_eq!(find_for(&res_a, suffix, "Plain.ts").severity, Severity::Warning, "Plain.ts {suffix}");
+            assert_eq!(find_for(&res_a, suffix, "App.tsx").severity, Severity::Error, "App.tsx {suffix}");
+        }
+        for suffix in ["max_cc", "max_file_lines", "max_fn_lines"] {
+            assert_eq!(find_for(&res_a, suffix, "Legacy.jsx").severity, Severity::Error, "Legacy.jsx {suffix}");
+        }
+        assert!(
+            !res_a.violations.iter().any(|v| v.rule.ends_with("no_god_files") && v.files.iter().any(|f| f.contains("Legacy.jsx"))),
+            "Legacy.jsx inherits no_god_files=false from javascript: {:?}",
+            res_a.violations
+        );
+
+        // Case B: [language.tsx] explicitly sets max_cc = 20 and no_god_files = true (both equal
+        // to global values!) with NO severity. Limits must beat typescript/javascript, while
+        // severity must still inherit independently from typescript (warning) vs global (error).
+        let (edges_b, mut files_b) = make_god_edges(&["src/Plain.ts", "src/App.tsx", "src/Legacy.jsx"]);
+        files_b.push(make_file("src/Plain.ts", "typescript", 15, 10, 50));
+        files_b.push(make_file("src/App.tsx", "tsx", 15, 10, 50));
+        files_b.push(make_file("src/Heavy.tsx", "tsx", 22, 10, 50));
+        files_b.push(make_file("src/Legacy.jsx", "tsx", 22, 10, 50));
+        let snap_b = make_snapshot(edges_b.clone(), files_b);
+        let health_b = metrics::compute_health(&snap_b);
+        let arch_b = arch::compute_arch(&snap_b);
+
+        let cfg_b = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+no_god_files = true
+severity = "error"
+
+[language.typescript.constraints]
+max_cc = 10
+no_god_files = false
+severity = "warning"
+
+[language.javascript.constraints]
+max_cc = 12
+no_god_files = false
+
+[language.tsx.constraints]
+max_cc = 20
+no_god_files = true
+"#).unwrap();
+
+        let res_b = check_rules(&cfg_b, &health_b, &arch_b, &edges_b);
+        assert!(!res_b.passed, "Legacy.jsx must fail with global error severity: {:?}", res_b.violations);
+        assert!(
+            !res_b.violations.iter().any(|v| v.rule.ends_with("max_cc") && v.files.iter().any(|f| f.contains("App.tsx"))),
+            "App.tsx (cc=15) must pass explicit tsx max_cc=20 even though 20==global: {:?}",
+            res_b.violations
+        );
+        assert_eq!(find_for(&res_b, "max_cc", "Heavy.tsx").severity, Severity::Warning);
+        assert_eq!(find_for(&res_b, "no_god_files", "App.tsx").severity, Severity::Warning);
+        assert_eq!(find_for(&res_b, "max_cc", "Legacy.jsx").severity, Severity::Error);
+        assert_eq!(find_for(&res_b, "no_god_files", "Legacy.jsx").severity, Severity::Error);
+        assert_eq!(find_for(&res_b, "max_cc", "Plain.ts").severity, Severity::Warning);
+        assert!(
+            !res_b.violations.iter().any(|v| v.rule.ends_with("no_god_files") && v.files.iter().any(|f| f.contains("Plain.ts"))),
+            "Plain.ts stays exempt via typescript no_god_files=false: {:?}",
+            res_b.violations
+        );
+
+        // Case C: [language.tsx] sets only severity = "warning", [language.typescript] sets only
+        // max_cc = 10 (no severity). App.tsx must get limit 10 (typescript) + warning (tsx),
+        // while Legacy.jsx gets limit 20 (global) + warning (tsx), and Plain.ts gets 10 + error.
+        let files_c = vec![
+            make_file("src/Plain.ts", "typescript", 15, 10, 50),
+            make_file("src/App.tsx", "tsx", 15, 10, 50),
+            make_file("src/LegacyOk.jsx", "tsx", 15, 10, 50),
+            make_file("src/LegacyOver.jsx", "tsx", 22, 10, 50),
+        ];
+        let snap_c = make_snapshot(vec![], files_c);
+        let health_c = metrics::compute_health(&snap_c);
+        let arch_c = arch::compute_arch(&snap_c);
+
+        let cfg_c = RulesConfig::parse(r#"
+[constraints]
+max_cc = 20
+severity = "error"
+
+[language.typescript.constraints]
+max_cc = 10
+
+[language.tsx.constraints]
+severity = "warning"
+"#).unwrap();
+
+        let res_c = check_rules(&cfg_c, &health_c, &arch_c, &[]);
+        assert_eq!(find_for(&res_c, "max_cc", "Plain.ts").severity, Severity::Error);
+        assert_eq!(find_for(&res_c, "max_cc", "App.tsx").severity, Severity::Warning);
+        assert!(
+            !res_c.violations.iter().any(|v| v.files.iter().any(|f| f.contains("LegacyOk.jsx"))),
+            "LegacyOk.jsx (cc=15) must use global limit 20, not typescript's 10: {:?}",
+            res_c.violations
+        );
+        assert_eq!(find_for(&res_c, "max_cc", "LegacyOver.jsx").severity, Severity::Warning);
     }
 }

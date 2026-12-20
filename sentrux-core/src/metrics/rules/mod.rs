@@ -324,6 +324,120 @@ fn detect_lang_for_rel_path(path: &str) -> String {
     crate::analysis::scanner::common::detect_lang(Path::new(path))
 }
 
+/// Candidate `[language.<key>]` sections for `path` in descending precedence:
+/// `.tsx` checks `tsx` then `typescript`; `.jsx` checks `tsx` then `javascript`;
+/// all other files check their detected language.
+fn rule_lang_chain(path: &str) -> (String, Option<&'static str>) {
+    let lang = detect_lang_for_rel_path(path);
+    let fallback = if lang == "tsx" {
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|ext| {
+                if ext.eq_ignore_ascii_case("tsx") {
+                    Some("typescript")
+                } else if ext.eq_ignore_ascii_case("jsx") {
+                    Some("javascript")
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+    (lang, fallback)
+}
+
+fn resolve_scoped_field<'a, T: Copy>(
+    config: &'a RulesConfig,
+    primary: &str,
+    fallback: Option<&str>,
+    get: impl Fn(&LanguageConstraintOverrides) -> Option<T>,
+    global: Option<T>,
+) -> Option<(T, Option<&'a str>)> {
+    if let Some((key, lc)) = config.language.get_key_value(primary) {
+        if let Some(val) = get(&lc.constraints) {
+            return Some((val, Some(key.as_str())));
+        }
+    }
+    if let Some(fb) = fallback {
+        if let Some((key, lc)) = config.language.get_key_value(fb) {
+            if let Some(val) = get(&lc.constraints) {
+                return Some((val, Some(key.as_str())));
+            }
+        }
+    }
+    global.map(|val| (val, None))
+}
+
+fn resolve_scoped_severity<'a>(
+    config: &'a RulesConfig,
+    primary: &str,
+    fallback: Option<&str>,
+) -> (Severity, Option<&'a str>) {
+    resolve_scoped_field(
+        config,
+        primary,
+        fallback,
+        |o| o.severity,
+        Some(config.constraints.severity),
+    )
+    .unwrap_or((config.constraints.severity, None))
+}
+
+fn most_specific_owner<'a>(
+    primary: &str,
+    limit_src: Option<&'a str>,
+    sev_src: Option<&'a str>,
+) -> Option<&'a str> {
+    match (limit_src, sev_src) {
+        (Some(a), Some(b)) => {
+            if a == primary {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Resolve limit and severity separately for `path`, each in descending order:
+/// explicit `[language.tsx]` -> `[language.typescript]` / `[language.javascript]` -> global.
+/// Any written field in a language section counts as explicit even when equal to global.
+fn resolve_scoped_u32<'a>(
+    config: &'a RulesConfig,
+    path: &str,
+    get: impl Fn(&LanguageConstraintOverrides) -> Option<u32>,
+    global: Option<u32>,
+) -> Option<(u32, Severity, Option<&'a str>)> {
+    let (primary, fallback) = rule_lang_chain(path);
+    let (limit, limit_src) = resolve_scoped_field(config, &primary, fallback, get, global)?;
+    let (sev, sev_src) = resolve_scoped_severity(config, &primary, fallback);
+    Some((limit, sev, most_specific_owner(&primary, limit_src, sev_src)))
+}
+
+fn resolve_scoped_no_god_files<'a>(
+    config: &'a RulesConfig,
+    path: &str,
+) -> Option<(Severity, Option<&'a str>)> {
+    let (primary, fallback) = rule_lang_chain(path);
+    let (enabled, limit_src) = resolve_scoped_field(
+        config,
+        &primary,
+        fallback,
+        |o| o.no_god_files,
+        Some(config.constraints.no_god_files),
+    )?;
+    if !enabled {
+        return None;
+    }
+    let (sev, sev_src) = resolve_scoped_severity(config, &primary, fallback);
+    Some((sev, most_specific_owner(&primary, limit_src, sev_src)))
+}
+
 /// Check all rules against current health and architecture reports.
 /// Orchestrates per-rule helpers from `checks` module.
 pub fn check_rules(
@@ -380,33 +494,60 @@ pub fn check_rules(
     RuleCheckResult { passed, violations, rules_checked }
 }
 
-fn lang_customizes_u32(
-    lc: &LanguageConstraints,
-    lang_limit: Option<u32>,
-    global_limit: Option<u32>,
-    global_severity: Severity,
-) -> Option<(u32, Severity)> {
-    let severity_override = lc.constraints.severity.filter(|&s| s != global_severity);
-    let effective_limit = match (lang_limit, severity_override) {
-        (Some(limit), _) => limit,
-        (None, Some(_)) => global_limit?,
-        (None, None) => return None,
-    };
-    Some((effective_limit, lc.constraints.severity.unwrap_or(global_severity)))
+fn scoped_rule_name(owner: Option<&str>, base: &str) -> String {
+    match owner {
+        Some(lang) => format!("language.{lang}.{base}"),
+        None => base.to_string(),
+    }
 }
 
-fn lang_customizes_no_god_files(
-    lc: &LanguageConstraints,
-    global_enabled: bool,
-    global_severity: Severity,
-) -> Option<(bool, Severity)> {
-    let severity_override = lc.constraints.severity.filter(|&s| s != global_severity);
-    let effective_enabled = match (lc.constraints.no_god_files, severity_override) {
-        (Some(enabled), _) => enabled,
-        (None, Some(_)) if global_enabled => true,
-        _ => return None,
-    };
-    Some((effective_enabled, lc.constraints.severity.unwrap_or(global_severity)))
+fn count_u32_scoped_rules(
+    config: &RulesConfig,
+    get: impl Fn(&LanguageConstraintOverrides) -> Option<u32>,
+    global: Option<u32>,
+) -> usize {
+    let mut n = usize::from(global.is_some());
+    for (lang, lc) in &config.language {
+        let has_limit = get(&lc.constraints).is_some();
+        let has_inherited = global.is_some()
+            || (lang == "tsx"
+                && ["typescript", "javascript"].iter().any(|fb| {
+                    config
+                        .language
+                        .get(*fb)
+                        .and_then(|fb_lc| get(&fb_lc.constraints))
+                        .is_some()
+                }));
+        if has_limit || (lc.constraints.severity.is_some() && has_inherited) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn count_no_god_files_scoped_rules(config: &RulesConfig, global: bool) -> usize {
+    let mut n = usize::from(global);
+    for (lang, lc) in &config.language {
+        let enabled = match lc.constraints.no_god_files {
+            Some(v) => v,
+            None => {
+                lc.constraints.severity.is_some()
+                    && (global
+                        || (lang == "tsx"
+                            && ["typescript", "javascript"].iter().any(|fb| {
+                                config
+                                    .language
+                                    .get(*fb)
+                                    .and_then(|fb_lc| fb_lc.constraints.no_god_files)
+                                    == Some(true)
+                            })))
+            }
+        };
+        if enabled {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn check_scoped_constraints(
@@ -419,166 +560,105 @@ fn check_scoped_constraints(
 
     let c = &config.constraints;
 
-    // max_cc: global (excluding languages with a limit or severity override) + per-language rules
-    if let Some(limit) = c.max_cc {
-        *rules_checked += 1;
-        if let Some(v) = check_max_cc_filtered(
-            "max_cc",
-            None,
-            limit,
-            c.severity,
-            &health.all_function_ccs,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.file);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity).is_some()
-                })
-            },
-        ) {
-            violations.push(v);
+    // max_cc
+    *rules_checked += count_u32_scoped_rules(config, |o| o.max_cc, c.max_cc);
+    let mut cc_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.all_function_ccs.iter().enumerate() {
+        if let Some((limit, sev, owner)) =
+            resolve_scoped_u32(config, &f.file, |o| o.max_cc, c.max_cc)
+        {
+            if f.value > limit {
+                cc_groups
+                    .entry((owner, limit, sev == Severity::Warning))
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
-    for (lang, lc) in &config.language {
-        if let Some((limit, sev)) =
-            lang_customizes_u32(lc, lc.constraints.max_cc, c.max_cc, c.severity)
-        {
-            *rules_checked += 1;
-            let rule = format!("language.{lang}.max_cc");
-            if let Some(v) = check_max_cc_filtered(
-                &rule,
-                Some(lang),
-                limit,
-                sev,
-                &health.all_function_ccs,
-                |f| detect_lang_for_rel_path(&f.file) == *lang,
-            ) {
-                violations.push(v);
-            }
+    for ((owner, limit, is_warn), indices) in cc_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "max_cc");
+        let subset: Vec<_> = indices
+            .iter()
+            .map(|&i| health.all_function_ccs[i].clone())
+            .collect();
+        if let Some(v) = check_max_cc_filtered(&rule, owner, limit, sev, &subset, |_| true) {
+            violations.push(v);
         }
     }
 
     // max_file_lines
-    if let Some(limit) = c.max_file_lines {
-        *rules_checked += 1;
-        if let Some(v) = check_max_file_lines_filtered(
-            "max_file_lines",
-            None,
-            limit,
-            c.severity,
-            &health.all_file_lines,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.path);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(
-                        lc,
-                        lc.constraints.max_file_lines,
-                        c.max_file_lines,
-                        c.severity,
-                    )
-                    .is_some()
-                })
-            },
-        ) {
-            violations.push(v);
+    *rules_checked += count_u32_scoped_rules(config, |o| o.max_file_lines, c.max_file_lines);
+    let mut file_line_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.all_file_lines.iter().enumerate() {
+        if let Some((limit, sev, owner)) =
+            resolve_scoped_u32(config, &f.path, |o| o.max_file_lines, c.max_file_lines)
+        {
+            if f.value > limit as usize {
+                file_line_groups
+                    .entry((owner, limit, sev == Severity::Warning))
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
-    for (lang, lc) in &config.language {
-        if let Some((limit, sev)) = lang_customizes_u32(
-            lc,
-            lc.constraints.max_file_lines,
-            c.max_file_lines,
-            c.severity,
-        ) {
-            *rules_checked += 1;
-            let rule = format!("language.{lang}.max_file_lines");
-            if let Some(v) = check_max_file_lines_filtered(
-                &rule,
-                Some(lang),
-                limit,
-                sev,
-                &health.all_file_lines,
-                |f| detect_lang_for_rel_path(&f.path) == *lang,
-            ) {
-                violations.push(v);
-            }
+    for ((owner, limit, is_warn), indices) in file_line_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "max_file_lines");
+        let subset: Vec<_> = indices
+            .iter()
+            .map(|&i| health.all_file_lines[i].clone())
+            .collect();
+        if let Some(v) = check_max_file_lines_filtered(&rule, owner, limit, sev, &subset, |_| true)
+        {
+            violations.push(v);
         }
     }
 
     // max_fn_lines
-    if let Some(limit) = c.max_fn_lines {
-        *rules_checked += 1;
-        if let Some(v) = check_max_fn_lines_filtered(
-            "max_fn_lines",
-            None,
-            limit,
-            c.severity,
-            &health.all_function_lines,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.file);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_u32(
-                        lc,
-                        lc.constraints.max_fn_lines,
-                        c.max_fn_lines,
-                        c.severity,
-                    )
-                    .is_some()
-                })
-            },
-        ) {
-            violations.push(v);
+    *rules_checked += count_u32_scoped_rules(config, |o| o.max_fn_lines, c.max_fn_lines);
+    let mut fn_line_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.all_function_lines.iter().enumerate() {
+        if let Some((limit, sev, owner)) =
+            resolve_scoped_u32(config, &f.file, |o| o.max_fn_lines, c.max_fn_lines)
+        {
+            if f.value > limit {
+                fn_line_groups
+                    .entry((owner, limit, sev == Severity::Warning))
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
-    for (lang, lc) in &config.language {
-        if let Some((limit, sev)) =
-            lang_customizes_u32(lc, lc.constraints.max_fn_lines, c.max_fn_lines, c.severity)
-        {
-            *rules_checked += 1;
-            let rule = format!("language.{lang}.max_fn_lines");
-            if let Some(v) = check_max_fn_lines_filtered(
-                &rule,
-                Some(lang),
-                limit,
-                sev,
-                &health.all_function_lines,
-                |f| detect_lang_for_rel_path(&f.file) == *lang,
-            ) {
-                violations.push(v);
-            }
+    for ((owner, limit, is_warn), indices) in fn_line_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "max_fn_lines");
+        let subset: Vec<_> = indices
+            .iter()
+            .map(|&i| health.all_function_lines[i].clone())
+            .collect();
+        if let Some(v) = check_max_fn_lines_filtered(&rule, owner, limit, sev, &subset, |_| true) {
+            violations.push(v);
         }
     }
 
     // no_god_files
-    if c.no_god_files {
-        *rules_checked += 1;
-        if let Some(v) = check_no_god_files_filtered(
-            "no_god_files",
-            None,
-            c.severity,
-            &health.god_files,
-            |f| {
-                let lang = detect_lang_for_rel_path(&f.path);
-                !config.language.get(&lang).is_some_and(|lc| {
-                    lang_customizes_no_god_files(lc, c.no_god_files, c.severity).is_some()
-                })
-            },
-        ) {
-            violations.push(v);
+    *rules_checked += count_no_god_files_scoped_rules(config, c.no_god_files);
+    let mut god_groups: BTreeMap<(Option<&str>, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.god_files.iter().enumerate() {
+        if let Some((sev, owner)) = resolve_scoped_no_god_files(config, &f.path) {
+            god_groups
+                .entry((owner, sev == Severity::Warning))
+                .or_default()
+                .push(idx);
         }
     }
-    for (lang, lc) in &config.language {
-        if let Some((true, sev)) = lang_customizes_no_god_files(lc, c.no_god_files, c.severity) {
-            *rules_checked += 1;
-            let rule = format!("language.{lang}.no_god_files");
-            if let Some(v) = check_no_god_files_filtered(
-                &rule,
-                Some(lang),
-                sev,
-                &health.god_files,
-                |f| detect_lang_for_rel_path(&f.path) == *lang,
-            ) {
-                violations.push(v);
-            }
+    for ((owner, is_warn), indices) in god_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "no_god_files");
+        let subset: Vec<_> = indices.iter().map(|&i| health.god_files[i].clone()).collect();
+        if let Some(v) = check_no_god_files_filtered(&rule, owner, sev, &subset, |_| true) {
+            violations.push(v);
         }
     }
 }

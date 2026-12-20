@@ -4,17 +4,23 @@
 //! across mod_tests.rs, mod_tests2.rs, arch/tests.rs, arch/tests2.rs,
 //! dsm/tests.rs, rules/tests.rs, and whatif/tests.rs.
 
-use crate::core::types::ImportEdge;
+use crate::core::types::{ImportEdge, ImportKind};
 use crate::core::snapshot::Snapshot;
 use crate::core::types::FileNode;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Build a minimal `ImportEdge` from two path strings.
+/// Build a minimal runtime `ImportEdge` from two path strings.
 pub fn edge(from: &str, to: &str) -> ImportEdge {
+    edge_with_kind(from, to, ImportKind::Runtime)
+}
+
+/// Build an `ImportEdge` with an explicit `ImportKind`.
+pub fn edge_with_kind(from: &str, to: &str, kind: ImportKind) -> ImportEdge {
     ImportEdge {
         from_file: from.to_string(),
         to_file: to.to_string(),
+        kind,
     }
 }
 

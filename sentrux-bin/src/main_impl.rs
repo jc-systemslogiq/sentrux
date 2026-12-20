@@ -890,6 +890,9 @@ fn print_debt_report(
         (health.quality_signal * 10000.0).round() as u32);
     println!("Coupling:     {:.2}", health.coupling_score);
     println!("Cycles:       {}", health.circular_dep_count);
+    if !health.type_cycles.is_empty() {
+        println!("Type cycles:  {}", health.type_cycles.len());
+    }
     println!("God files:    {}", health.god_files.len());
     println!("Hotspots:     {}", health.hotspot_files.len());
     println!("Complex fns:  {}", health.complex_functions.len());
@@ -900,7 +903,10 @@ fn print_debt_report(
 
     print_file_metric_section("God files by fan-out", &health.god_files, "fan-out", limit);
     print_file_metric_section("Hotspots by fan-in", &health.hotspot_files, "fan-in", limit);
-    print_cycles(&health.cycles, limit);
+    print_cycles("Cycles", &health.cycles, limit);
+    if !health.type_cycles.is_empty() {
+        print_cycles("Type-only cycles", &health.type_cycles, limit);
+    }
     print_func_metric_section(
         "Complex functions by cyclomatic complexity",
         &health.complex_functions,
@@ -1242,8 +1248,8 @@ fn print_func_metric_section(
     print_more_count(metrics.len(), limit);
 }
 
-fn print_cycles(cycles: &[metrics::CycleDetail], limit: usize) {
-    println!("\nCycles");
+fn print_cycles(title: &str, cycles: &[metrics::CycleDetail], limit: usize) {
+    println!("\n{title}");
     if cycles.is_empty() {
         println!("  none");
         return;

@@ -206,6 +206,7 @@ fn test_cross_type_lane_separation() {
         import_graph: vec![ImportEdge {
             from_file: "root/a.rs".to_string(),
             to_file: "root/b.rs".to_string(),
+            kind: crate::core::types::ImportKind::Runtime,
         }],
         call_graph: vec![CallEdge {
             from_file: "root/a.rs".to_string(),

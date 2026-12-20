@@ -972,3 +972,295 @@ fn startup_plugin_sync_continues_after_write_error_while_explicit_sync_collects_
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn missing_tsx_grammar_reports_clear_error_even_with_ts_and_js_grammars_loaded() {
+    let base = unique_dir("missing_tsx_grammar");
+    let repo = base.join("repo");
+    let plugins = base.join("plugins");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+
+    // Copy only typescript and javascript grammars (NOT tsx) from the active plugin directory.
+    let source_plugins = sentrux_core::analysis::plugin::plugins_dir()
+        .expect("plugins_dir must resolve");
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    for lang in ["typescript", "javascript"] {
+        let src_so = source_plugins.join(lang).join("grammars").join(grammar_file);
+        assert!(src_so.is_file(), "expected test host grammar at {}", src_so.display());
+        let dst_dir = plugins.join(lang).join("grammars");
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::copy(&src_so, dst_dir.join(grammar_file)).unwrap();
+    }
+
+    fs::write(repo.join(".sentrux/rules.toml"), "[constraints]\nmax_cycles = 0\n").unwrap();
+    fs::write(
+        repo.join("src/App.tsx"),
+        "export default function App() { return <main>Hello</main>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/Widget.jsx"),
+        "export function Widget() { return <div />; }\n",
+    )
+    .unwrap();
+
+    let plugins_str = plugins.to_string_lossy().to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    for args in [
+        vec!["check", repo_str.as_str()],
+        vec!["debt", "--format", "json", repo_str.as_str()],
+    ] {
+        let out = run_sentrux(&args, &[("SENTRUX_PLUGINS_DIR", plugins_str.as_str())]);
+        assert!(
+            !out.status.success(),
+            "command {:?} must fail closed when tsx grammar is missing; stdout={}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("missing grammar"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("tsx"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("2 files"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains(&plugins_str), "{:?} stderr: {stderr}", args);
+    }
+
+    // With tsx grammar loaded (default test HOME), scanning succeeds and finds components + imports.
+    fs::write(
+        repo.join("src/helper.ts"),
+        "export function label() { return 'ok'; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/App.tsx"),
+        "import { label } from './helper';\nexport default function App() { return <main>{label()}</main>; }\n",
+    )
+    .unwrap();
+
+    let detail = run_sentrux(&["file-detail", "--format", "json", &repo_str, "src/App.tsx"], &[]);
+    assert!(
+        detail.status.success(),
+        "file-detail on App.tsx failed: stderr={}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&detail.stdout).unwrap();
+    assert_eq!(parsed["language"], "tsx");
+    assert_eq!(parsed["functions"][0]["name"], "App");
+    assert_eq!(parsed["imports"][0], "src/helper.ts");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn vue_sfc_imports_complexity_and_boundaries_work_end_to_end() {
+    let repo = unique_dir("vue_sfc_e2e");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("src/pages")).unwrap();
+    fs::create_dir_all(repo.join("src/lib")).unwrap();
+    fs::create_dir_all(repo.join("src/forbidden")).unwrap();
+
+    fs::write(
+        repo.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".sentrux/rules.toml"),
+        r#"[constraints]
+max_cycles = 0
+
+[[boundaries]]
+from = "src/pages/**"
+to = "src/forbidden/**"
+reason = "pages must not import forbidden layer"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib/helper.ts"),
+        "export function format(v: number) { return String(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/forbidden/secret.ts"),
+        "export type Secret = { token: string };\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pages/Child.vue"),
+        "<template><span /></template>\n<script setup lang=\"ts\">\nfunction ping() { return 1; }\n</script>\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pages/Demo.vue"),
+        r#"<template>
+  <div><Child /></div>
+</template>
+
+<script setup lang="ts">
+import Child from './Child.vue';
+import { format } from '@/lib/helper';
+import type { Secret } from '@/forbidden/secret';
+
+function renderValue(v: number | null, s: Secret | null) {
+  const n = v ?? 0;
+  return s ? format(n) : format(0);
+}
+</script>
+
+<style scoped>
+div { display: block; }
+</style>
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let detail = run_sentrux(
+        &["file-detail", "--format", "json", &repo_str, "src/pages/Demo.vue"],
+        &[],
+    );
+    assert!(
+        detail.status.success(),
+        "file-detail on Demo.vue failed: stderr={}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&detail.stdout).unwrap();
+    assert_eq!(parsed["language"], "vue");
+    assert_eq!(parsed["functions"][0]["name"], "renderValue");
+    // 1 base + 1 (`??`) + 1 (`?:`) = 3
+    assert_eq!(parsed["functions"][0]["cyclomatic_complexity"], 3);
+    let imports: Vec<&str> = parsed["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(imports.contains(&"src/pages/Child.vue"), "imports: {imports:?}");
+    assert!(imports.contains(&"src/lib/helper.ts"), "imports: {imports:?}");
+    assert!(imports.contains(&"src/forbidden/secret.ts"), "imports: {imports:?}");
+
+    // Boundary check must catch the type-only import from Demo.vue -> forbidden/secret.ts
+    let check = run_sentrux(&["check", "--format", "json", &repo_str], &[]);
+    assert!(!check.status.success(), "boundary violation in Demo.vue must fail check");
+    let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check_json["passed"], false);
+    assert!(
+        check_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "boundary" && v["message"].as_str().unwrap().contains("Demo.vue")),
+        "expected boundary violation from Demo.vue: {check_json}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn install_tsx_grammar_script_is_wired_in_ci_and_noop_when_pinned() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script_path = workspace_root.join("scripts/install-tsx-grammar.sh");
+    assert!(script_path.is_file(), "missing {}", script_path.display());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&script_path).unwrap().permissions().mode();
+        assert!(mode & 0o111 != 0, "install-tsx-grammar.sh must be executable");
+    }
+
+    let script_src = fs::read_to_string(&script_path).unwrap();
+    let pin = script_src
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PIN_COMMIT=\""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("PIN_COMMIT must be set in scripts/install-tsx-grammar.sh");
+    assert_eq!(pin.len(), 40, "PIN_COMMIT should be a full 40-char git SHA: {pin}");
+
+    // Verify ci.yml invokes the script inside "Install language grammars".
+    let ci_yml = fs::read_to_string(workspace_root.join(".github/workflows/ci.yml")).unwrap();
+    let install_idx = ci_yml
+        .find("Install language grammars")
+        .expect("ci.yml missing Install language grammars step");
+    let after_install = &ci_yml[install_idx..];
+    let next_step = after_install[1..]
+        .find("\n      - name:")
+        .map(|i| i + 1)
+        .unwrap_or(after_install.len());
+    let install_step = &after_install[..next_step];
+    assert!(
+        install_step.contains("scripts/install-tsx-grammar.sh"),
+        "Install language grammars step must call scripts/install-tsx-grammar.sh:\n{install_step}"
+    );
+
+    // Prepare a fake PATH where git and cc fail immediately if invoked.
+    let fake_bin = unique_dir("tsx_script_fake_bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["git", "cc"] {
+            let p = fake_bin.join(tool);
+            fs::write(&p, "#!/bin/sh\necho unexpected call to tool >&2\nexit 99\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let poisoned_path = format!("{}:{}", fake_bin.display(), orig_path);
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+
+    // 1. Honours SENTRUX_PLUGINS_DIR and does nothing when grammar + pin match.
+    let custom_plugins = unique_dir("tsx_script_plugins");
+    let grammars_dir = custom_plugins.join("tsx/grammars");
+    fs::create_dir_all(&grammars_dir).unwrap();
+    let sentinel = b"pinned-sentinel-payload";
+    fs::write(grammars_dir.join(grammar_file), sentinel).unwrap();
+    fs::write(grammars_dir.join(format!("{grammar_file}.pin")), format!("{pin}\n")).unwrap();
+
+    let out = Command::new(&script_path)
+        .env("SENTRUX_PLUGINS_DIR", &custom_plugins)
+        .env("PATH", &poisoned_path)
+        .output()
+        .expect("failed to execute install-tsx-grammar.sh");
+    assert!(
+        out.status.success(),
+        "expected no-op success with SENTRUX_PLUGINS_DIR: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(grammars_dir.join(grammar_file)).unwrap(), sentinel);
+
+    // 2. Falls back to $HOME/.sentrux/plugins when SENTRUX_PLUGINS_DIR is unset.
+    let fake_home = unique_dir("tsx_script_home");
+    let home_grammars = fake_home.join(".sentrux/plugins/tsx/grammars");
+    fs::create_dir_all(&home_grammars).unwrap();
+    fs::write(home_grammars.join(grammar_file), sentinel).unwrap();
+    fs::write(home_grammars.join(format!("{grammar_file}.pin")), format!("{pin}\n")).unwrap();
+
+    let out_home = Command::new(&script_path)
+        .env_remove("SENTRUX_PLUGINS_DIR")
+        .env("HOME", &fake_home)
+        .env("PATH", &poisoned_path)
+        .output()
+        .expect("failed to execute install-tsx-grammar.sh with HOME");
+    assert!(
+        out_home.status.success(),
+        "expected no-op success with HOME fallback: stderr={}",
+        String::from_utf8_lossy(&out_home.stderr)
+    );
+    assert_eq!(fs::read(home_grammars.join(grammar_file)).unwrap(), sentinel);
+
+    let _ = fs::remove_dir_all(&fake_bin);
+    let _ = fs::remove_dir_all(&custom_plugins);
+    let _ = fs::remove_dir_all(&fake_home);
+}

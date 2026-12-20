@@ -2,7 +2,7 @@
 name = "javascript"
 display_name = "JavaScript"
 version = "0.1.0"
-extensions = ["js", "mjs", "cjs", "jsx"]
+extensions = ["js", "mjs", "cjs"]
 min_sentrux_version = "0.3.0"
 color_rgb = [175, 165, 85]
 
@@ -61,7 +61,7 @@ module_path_node_kinds = ["string"]
 string_content_kind = "string_fragment"
 
 [semantics.complexity]
-branch_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_statement", "catch_clause"]
+branch_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_case", "catch_clause", "ternary_expression"]
 logic_nodes = ["binary_expression"]
-logic_operators = ["&&", "||"]
-nesting_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_statement", "try_statement"]
+logic_operators = ["&&", "||", "??"]
+nesting_nodes = ["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_statement", "try_statement", "ternary_expression"]

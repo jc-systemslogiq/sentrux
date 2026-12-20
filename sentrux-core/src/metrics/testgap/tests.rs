@@ -13,6 +13,7 @@ fn edge(from: &str, to: &str) -> crate::core::types::ImportEdge {
     crate::core::types::ImportEdge {
         from_file: from.to_string(),
         to_file: to.to_string(),
+        kind: crate::core::types::ImportKind::Runtime,
     }
 }
 

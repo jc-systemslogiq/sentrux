@@ -317,7 +317,8 @@ impl TsJsResolver {
         if specifier.is_empty() || specifier.starts_with('<') {
             return TsJsResolution::External;
         }
-        let is_ts = file.lang == "typescript";
+        let is_ts = matches!(file.lang.as_str(), "typescript" | "vue")
+            || (file.lang == "tsx" && !file.path.ends_with(".jsx"));
 
         // 1. Relative imports: `./...`, `../...`, `.`, `..`
         if is_relative_specifier(specifier) {
@@ -490,7 +491,7 @@ impl TsJsResolver {
 }
 
 pub(crate) fn is_ts_js_lang(lang: &str) -> bool {
-    lang == "typescript" || lang == "javascript"
+    matches!(lang, "typescript" | "javascript" | "tsx" | "vue")
 }
 
 pub(crate) fn is_relative_specifier(specifier: &str) -> bool {
@@ -2165,7 +2166,7 @@ mod tests {
                 },
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
         )
     }
@@ -2639,13 +2640,13 @@ mod tests {
         sites.insert(
             "apps/web/src/entry.ts".to_string(),
             vec![
-                ("@acme/core".to_string(), 1),
-                ("@acme/core/math".to_string(), 2),
-                ("@app/present".to_string(), 3),
-                ("./missing-rel".to_string(), 5),
-                ("@app/missing-alias".to_string(), 8),
-                ("@acme/core/missing-subpath".to_string(), 11),
-                ("react".to_string(), 14),
+                crate::core::types::ImportSite { module: "@acme/core".to_string(), line: 1, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@acme/core/math".to_string(), line: 2, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@app/present".to_string(), line: 3, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "./missing-rel".to_string(), line: 5, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@app/missing-alias".to_string(), line: 8, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@acme/core/missing-subpath".to_string(), line: 11, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "react".to_string(), line: 14, kind: crate::core::types::ImportKind::Runtime },
             ],
         );
 

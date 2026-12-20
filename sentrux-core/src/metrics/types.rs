@@ -26,6 +26,9 @@ pub struct HealthReport {
     pub circular_dep_files: Vec<Vec<String>>,
     /// Detailed circular dependencies: real shortest directed path, all members, and a cut
     pub cycles: Vec<super::cycles::CycleDetail>,
+    /// Circular dependencies formed exclusively by type-only imports (excluded from runtime cycles).
+    /// Informational only: pairs that also have a value import are merged as runtime edges and omitted here.
+    pub type_cycles: Vec<super::cycles::CycleDetail>,
     /// Total import edges in the dependency graph
     pub total_import_edges: usize,
     /// Import edges that cross module boundaries

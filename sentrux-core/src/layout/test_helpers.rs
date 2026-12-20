@@ -113,6 +113,7 @@ pub fn simple_snapshot() -> Snapshot {
         import_graph: vec![ImportEdge {
             from_file: "project/src/main.rs".to_string(),
             to_file: "project/src/util.rs".to_string(),
+            kind: crate::core::types::ImportKind::Runtime,
         }],
         inherit_graph: vec![],
         entry_points: vec![],

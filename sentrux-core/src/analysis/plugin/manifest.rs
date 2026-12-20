@@ -108,6 +108,11 @@ impl PluginManifest {
     /// Validate that required capabilities have matching captures in query source.
     /// Accepts multiple naming conventions (func.def, definition.function, func.name, etc.)
     pub fn validate_query_captures(&self, query_src: &str) -> Result<(), String> {
+        // Container SFC plugins (such as Vue) delegate script extraction to embedded
+        // language grammars rather than extracting functions/imports in their own tags.scm.
+        if self.plugin.name == "vue" {
+            return Ok(());
+        }
         for cap in &self.queries.capabilities {
             let patterns: &[&str] = match cap.as_str() {
                 "functions" => &["func.def", "func.name", "definition.function", "definition.method", "function_definition", "name"],
@@ -126,5 +131,48 @@ impl PluginManifest {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginManifest;
+    use crate::analysis::plugin::embedded::EMBEDDED_PLUGINS;
+    use std::collections::HashSet;
+
+    fn embedded_manifest(name: &str) -> PluginManifest {
+        let (_, toml_str, _) = EMBEDDED_PLUGINS
+            .iter()
+            .find(|&&(n, _, _)| n == name)
+            .unwrap_or_else(|| panic!("missing embedded plugin {name}"));
+        toml::from_str(toml_str).unwrap_or_else(|e| panic!("bad manifest {name}: {e}"))
+    }
+
+    #[test]
+    fn vue_and_tsx_plugins_do_not_add_unexpected_ignored_dirs() {
+        let vue = embedded_manifest("vue");
+        assert_eq!(
+            vue.semantics.project.ignored_dirs,
+            vec!["node_modules".to_string(), "dist".to_string()],
+            "vue ignored_dirs must not exclude build/.next/coverage"
+        );
+
+        let ts = embedded_manifest("typescript");
+        let js = embedded_manifest("javascript");
+        let tsx = embedded_manifest("tsx");
+        let allowed: HashSet<&str> = ts
+            .semantics
+            .project
+            .ignored_dirs
+            .iter()
+            .chain(js.semantics.project.ignored_dirs.iter())
+            .map(|s| s.as_str())
+            .collect();
+        for dir in &tsx.semantics.project.ignored_dirs {
+            assert!(
+                allowed.contains(dir.as_str()),
+                "tsx plugin adds ignored_dir `{dir}` not present in typescript or javascript"
+            );
+        }
     }
 }

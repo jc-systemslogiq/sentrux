@@ -18,12 +18,12 @@ mod tests2;
 mod ast_import_test;
 
 
-use super::lang_registry;
 use self::captures::{
-    classify_captures, process_func_def, process_class_def, process_import,
-    ImportContext, ImportSink, MatchKind, ParseContext,
+    classify_captures, collect_anonymous_js_ts_functions, collect_exported_js_ts_functions,
+    collect_exported_names, collect_func_def, finalize_functions, process_class_def,
+    process_import, ImportContext, ImportSink, MatchKind, ParseContext, PendingFunc,
 };
-use crate::core::types::{FuncInfo, StructuralAnalysis};
+use crate::core::types::{FuncInfo, ImportKind, ImportSite, StructuralAnalysis};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -32,19 +32,19 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 const CACHE_CAP: usize = 2000;
 
-/// Parsed structural analysis together with 1-based import line numbers.
+/// Parsed structural analysis together with 1-based import line numbers and kinds.
 #[derive(Debug, Clone)]
 pub(crate) struct DetailedParseResult {
     pub analysis: StructuralAnalysis,
-    pub import_sites: Vec<(String, u32)>,
+    pub import_sites: Vec<ImportSite>,
 }
 
 /// Explicit outcome of attempting to parse a file with tree-sitter.
 pub(crate) enum ParseOutcome {
     /// Tree-sitter returned a syntax tree (including trees containing syntax errors).
     Parsed(DetailedParseResult),
-    /// No compiled grammar / query is loaded for this language.
-    MissingGrammar,
+    /// No compiled grammar / query is loaded for the named language.
+    MissingGrammar(String),
     /// Grammar is loaded, but `set_language` failed or `parser.parse` returned `None`.
     ParseFailed,
 }
@@ -114,6 +114,25 @@ pub fn clear_cache() {
     }
 }
 
+fn mark_comment_lines(node: tree_sitter::Node, row_offset: usize, is_comment: &mut [bool]) {
+    let kind = node.kind();
+    if kind == "comment" || kind == "line_comment" || kind == "block_comment" {
+        let start = node.start_position().row + row_offset;
+        let end = node.end_position().row + row_offset;
+        if !is_comment.is_empty() && start < is_comment.len() {
+            for line in start..=end.min(is_comment.len() - 1) {
+                is_comment[line] = true;
+            }
+        }
+        return;
+    }
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            mark_comment_lines(child, row_offset, is_comment);
+        }
+    }
+}
+
 /// Count lines covered by comment nodes in the tree-sitter AST.
 /// Uses a bool-per-line array to handle overlapping/multi-line comments.
 /// Recognizes "comment", "line_comment", "block_comment" node kinds
@@ -125,26 +144,210 @@ pub(crate) fn count_comment_lines(tree: &tree_sitter::Tree) -> u32 {
         return 0;
     }
     let mut is_comment = vec![false; total_lines];
+    mark_comment_lines(root, 0, &mut is_comment);
+    is_comment.iter().filter(|&&b| b).count() as u32
+}
 
-    fn walk(node: tree_sitter::Node, is_comment: &mut [bool]) {
-        let kind = node.kind();
-        if kind == "comment" || kind == "line_comment" || kind == "block_comment" {
-            let start = node.start_position().row;
-            let end = node.end_position().row;
-            for line in start..=end.min(is_comment.len() - 1) {
-                is_comment[line] = true;
-            }
-            return;
+fn parse_with_grammar(content: &[u8], lang: &str, grammar: &tree_sitter::Language) -> Option<Tree> {
+    TL_PARSER.with(|parser_cell| {
+        let mut parser = parser_cell.borrow_mut();
+        if let Err(e) = parser.set_language(grammar) {
+            crate::debug_log!("[parser] set_language failed for {}: {}", lang, e);
+            return None;
         }
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                walk(child, is_comment);
+        parser.parse(content, None)
+    })
+}
+
+/// Determine the delegated script language (`"typescript"`, `"tsx"`, or `"javascript"`)
+/// from a Vue `<script ...>` element's `lang` attribute.
+fn vue_script_lang(script_elem: tree_sitter::Node, content: &[u8]) -> Option<&'static str> {
+    let mut start_tag = None;
+    for i in 0..script_elem.named_child_count() {
+        if let Some(child) = script_elem.named_child(i) {
+            if child.kind() == "start_tag" {
+                start_tag = Some(child);
+                break;
+            }
+        }
+    }
+    let Some(start_tag) = start_tag else {
+        return Some("javascript");
+    };
+    for i in 0..start_tag.named_child_count() {
+        let Some(attr) = start_tag.named_child(i) else {
+            continue;
+        };
+        if attr.kind() != "attribute" {
+            continue;
+        }
+        let mut attr_name: Option<&str> = None;
+        let mut attr_val: Option<&str> = None;
+        for j in 0..attr.named_child_count() {
+            let Some(part) = attr.named_child(j) else {
+                continue;
+            };
+            if part.kind() == "attribute_name" {
+                attr_name = part.utf8_text(content).ok();
+            } else if attr_val.is_none() {
+                attr_val = part.utf8_text(content).ok();
+            }
+        }
+        if attr_name.is_some_and(|n| n.trim().eq_ignore_ascii_case("lang")) {
+            let raw = attr_val
+                .unwrap_or("")
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+            return match raw.to_ascii_lowercase().as_str() {
+                "" | "js" | "javascript" => Some("javascript"),
+                "ts" | "typescript" => Some("typescript"),
+                "tsx" | "jsx" => Some("tsx"),
+                _ => None,
+            };
+        }
+    }
+    Some("javascript")
+}
+
+/// Parse a Vue SFC by extracting its `<script>` and `<script setup>` blocks and
+/// delegating each block to the TypeScript, TSX, or JavaScript parser with
+/// line numbers shifted to match the `.vue` file. `<template>` and `<style>` stay out.
+fn extract_vue_sfc_detailed(tree: &Tree, content: &[u8]) -> ParseOutcome {
+    let root = tree.root_node();
+    let total_lines = root.end_position().row + 1;
+    let mut is_comment = vec![false; total_lines];
+    mark_comment_lines(root, 0, &mut is_comment);
+
+    let mut functions: Vec<FuncInfo> = Vec::new();
+    let mut anon_name_counts: HashMap<String, usize> = HashMap::new();
+    let mut classes: Vec<crate::core::types::ClassInfo> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+    let mut import_set: HashSet<String> = HashSet::new();
+    let mut import_sites: Vec<ImportSite> = Vec::new();
+    let mut import_site_set: HashSet<(String, u32, ImportKind)> = HashSet::new();
+    let mut module_calls: Vec<String> = Vec::new();
+    let mut module_call_set: HashSet<String> = HashSet::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut tag_set: HashSet<String> = HashSet::new();
+
+    for i in 0..root.named_child_count() {
+        let Some(child) = root.named_child(i) else {
+            continue;
+        };
+        if child.kind() != "script_element" {
+            continue;
+        }
+        let Some(script_lang) = vue_script_lang(child, content) else {
+            continue;
+        };
+        let mut raw_text_node = None;
+        for j in 0..child.named_child_count() {
+            if let Some(sub) = child.named_child(j) {
+                if sub.kind() == "raw_text" {
+                    raw_text_node = Some(sub);
+                    break;
+                }
+            }
+        }
+        let Some(raw_node) = raw_text_node else {
+            continue;
+        };
+        let script_bytes = &content[raw_node.start_byte()..raw_node.end_byte()];
+        if script_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+
+        let Some((sub_grammar, sub_query)) = super::lang_registry::get_grammar_and_query(script_lang) else {
+            return ParseOutcome::MissingGrammar(script_lang.to_string());
+        };
+        let Some(sub_tree) = parse_with_grammar(script_bytes, script_lang, sub_grammar) else {
+            return ParseOutcome::ParseFailed;
+        };
+
+        let row_offset = raw_node.start_position().row;
+        let line_offset = row_offset as u32;
+        mark_comment_lines(sub_tree.root_node(), row_offset, &mut is_comment);
+
+        let sub = extract_with_queries_detailed_with_counts(
+            &sub_tree,
+            script_bytes,
+            sub_query,
+            script_lang,
+            &mut anon_name_counts,
+        );
+
+        if let Some(sub_fns) = sub.analysis.functions {
+            for mut f in sub_fns {
+                f.sl += line_offset;
+                f.el += line_offset;
+                functions.push(f);
+            }
+        }
+        if let Some(sub_cls) = sub.analysis.cls {
+            classes.extend(sub_cls);
+        }
+        for mut site in sub.import_sites {
+            if site.line > 0 {
+                site.line += line_offset;
+            }
+            if import_site_set.insert((site.module.clone(), site.line, site.kind)) {
+                import_sites.push(site.clone());
+            }
+            if import_set.insert(site.module.clone()) {
+                imports.push(site.module);
+            }
+        }
+        if let Some(sub_co) = sub.analysis.co {
+            for c in sub_co {
+                if module_call_set.insert(c.clone()) {
+                    module_calls.push(c);
+                }
+            }
+        }
+        if let Some(sub_tags) = sub.analysis.tags {
+            for t in sub_tags {
+                if tag_set.insert(t.clone()) {
+                    tags.push(t);
+                }
             }
         }
     }
 
-    walk(root, &mut is_comment);
-    is_comment.iter().filter(|&&b| b).count() as u32
+    let comment_lines = is_comment.iter().filter(|&&b| b).count() as u32;
+    let analysis = StructuralAnalysis {
+        functions: if functions.is_empty() { None } else { Some(functions) },
+        cls: if classes.is_empty() { None } else { Some(classes) },
+        imp: if imports.is_empty() { None } else { Some(imports) },
+        co: if module_calls.is_empty() { None } else { Some(module_calls) },
+        tags: if tags.is_empty() { None } else { Some(tags) },
+        comment_lines: Some(comment_lines),
+        imp_sites: import_sites.clone(),
+    };
+
+    ParseOutcome::Parsed(DetailedParseResult {
+        analysis,
+        import_sites,
+    })
+}
+
+/// Parse content without touching the parse cache (shared by cached scanner/rescan and tests).
+fn parse_content_uncached(content: &[u8], lang: &str) -> ParseOutcome {
+    let Some((grammar, query)) = super::lang_registry::get_grammar_and_query(lang) else {
+        return ParseOutcome::MissingGrammar(lang.to_string());
+    };
+
+    let Some(tree) = parse_with_grammar(content, lang, grammar) else {
+        return ParseOutcome::ParseFailed;
+    };
+
+    if lang == "vue" {
+        return extract_vue_sfc_detailed(&tree, content);
+    }
+
+    let mut detailed = extract_with_queries_detailed(&tree, content, query, lang);
+    detailed.analysis.comment_lines = Some(count_comment_lines(&tree));
+    ParseOutcome::Parsed(detailed)
 }
 
 /// Parse pre-read content and return an explicit `ParseOutcome` so callers can
@@ -164,34 +367,15 @@ pub(crate) fn parse_file_from_content_detailed(content: &[u8], lang: &str) -> Pa
         }
     }
 
-    let Some((grammar, query)) = super::lang_registry::get_grammar_and_query(lang) else {
-        return ParseOutcome::MissingGrammar;
-    };
-
-    let Some(tree) = TL_PARSER.with(|parser_cell| {
-        let mut parser = parser_cell.borrow_mut();
-        if let Err(e) = parser.set_language(grammar) {
-            crate::debug_log!("[parser] set_language failed for {}: {}", lang, e);
-            return None;
-        }
-        parser.parse(content, None)
-    }) else {
-        return ParseOutcome::ParseFailed;
-    };
-
-    let mut detailed = extract_with_queries_detailed(&tree, content, query, lang);
-    detailed.analysis.comment_lines = Some(count_comment_lines(&tree));
-
-    // Cache
-    {
+    let outcome = parse_content_uncached(content, lang);
+    if let ParseOutcome::Parsed(ref detailed) = outcome {
         let mut cache = match CACHE.lock() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
         };
         cache.insert(hash, detailed.clone());
     }
-
-    ParseOutcome::Parsed(detailed)
+    outcome
 }
 
 /// Parse pre-read content and return StructuralAnalysis with comment_lines populated.
@@ -200,7 +384,7 @@ pub(crate) fn parse_file_from_content_detailed(content: &[u8], lang: &str) -> Pa
 pub(crate) fn parse_file_from_content(content: &[u8], lang: &str) -> Option<StructuralAnalysis> {
     match parse_file_from_content_detailed(content, lang) {
         ParseOutcome::Parsed(detailed) => Some(detailed.analysis),
-        ParseOutcome::MissingGrammar | ParseOutcome::ParseFailed => None,
+        ParseOutcome::MissingGrammar(_) | ParseOutcome::ParseFailed => None,
     }
 }
 
@@ -223,24 +407,24 @@ fn content_hash_str(content: &[u8], lang: &str) -> String {
 }
 
 /// Accumulated state during query extraction.
-struct ExtractionState {
-    functions: Vec<FuncInfo>,
-    func_spans: HashMap<(String, u32), Vec<(usize, usize)>>,
+struct ExtractionState<'a> {
+    pending_funcs: Vec<PendingFunc<'a>>,
+    func_nodes: HashMap<usize, usize>,
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
     import_set: HashSet<String>,
-    import_sites: Vec<(String, u32)>,
-    import_site_set: HashSet<(String, u32)>,
-    calls_raw: Vec<(String, u32)>,
+    import_sites: Vec<ImportSite>,
+    import_site_set: HashSet<(String, u32, ImportKind)>,
+    calls_raw: Vec<(String, usize, usize)>,
     tags: Vec<String>,
     tag_set: HashSet<String>,
 }
 
-impl ExtractionState {
+impl<'a> ExtractionState<'a> {
     fn new() -> Self {
         Self {
-            functions: Vec::new(),
-            func_spans: HashMap::new(),
+            pending_funcs: Vec::new(),
+            func_nodes: HashMap::new(),
             classes: Vec::new(),
             imports: Vec::new(),
             import_set: HashSet::new(),
@@ -255,16 +439,16 @@ impl ExtractionState {
     /// Dispatch a classified capture result to the appropriate handler.
     fn dispatch_match(
         &mut self,
-        r: captures::CaptureResult<'_>,
-        fallback_node: tree_sitter::Node<'_>,
+        r: captures::CaptureResult<'a>,
+        fallback_node: tree_sitter::Node<'a>,
         pctx: &ParseContext<'_>,
     ) {
         match r.match_type {
             Some(MatchKind::FuncDef) => {
                 if let Some(name) = r.name_text {
-                    process_func_def(
-                        name, r.match_node, fallback_node,
-                        pctx, &mut self.functions, &mut self.func_spans,
+                    collect_func_def(
+                        name, r.match_node, r.name_node, r.is_method_capture, fallback_node,
+                        &mut self.pending_funcs, &mut self.func_nodes,
                     );
                 }
             }
@@ -280,6 +464,7 @@ impl ExtractionState {
                     name_text: r.name_text,
                     import_node: r.import_node,
                     match_node: r.match_node,
+                    import_kind: r.import_kind,
                     import_line: r.import_line,
                 };
                 let mut sink = ImportSink {
@@ -292,7 +477,8 @@ impl ExtractionState {
             }
             Some(MatchKind::Call) => {
                 if let Some(name) = r.name_text {
-                    self.calls_raw.push((name, r.call_line));
+                    self.calls_raw
+                        .push((name, r.call_start_byte, r.call_end_byte));
                 }
             }
             None => {}
@@ -304,16 +490,25 @@ impl ExtractionState {
     fn post_process_imports(&mut self, _content: &[u8], _lang: &str) {
     }
 
-    /// Convert into a DetailedParseResult, distributing calls to functions.
-    fn into_detailed(mut self) -> DetailedParseResult {
-        let module_calls = distribute_calls_to_functions(&self.calls_raw, &mut self.functions);
+    /// Convert into a DetailedParseResult, finalizing functions and distributing calls.
+    fn into_detailed(
+        self,
+        pctx: &ParseContext<'_>,
+        exported_names: &HashSet<String>,
+        anon_name_counts: &mut HashMap<String, usize>,
+    ) -> DetailedParseResult {
+        let (mut functions, func_spans) =
+            finalize_functions(self.pending_funcs, pctx, exported_names, anon_name_counts);
+        let module_calls =
+            distribute_calls_to_functions(&self.calls_raw, &func_spans, &mut functions);
         let analysis = StructuralAnalysis {
-            functions: if self.functions.is_empty() { None } else { Some(self.functions) },
+            functions: if functions.is_empty() { None } else { Some(functions) },
             cls: if self.classes.is_empty() { None } else { Some(self.classes) },
             imp: if self.imports.is_empty() { None } else { Some(self.imports) },
             co: if module_calls.is_empty() { None } else { Some(module_calls) },
             tags: if self.tags.is_empty() { None } else { Some(self.tags) },
             comment_lines: None, // Filled later by parse_file_from_content_detailed
+            imp_sites: self.import_sites.clone(),
         };
         DetailedParseResult {
             analysis,
@@ -329,11 +524,23 @@ pub(crate) fn extract_with_queries_detailed(
     query: &Query,
     lang: &str,
 ) -> DetailedParseResult {
+    let mut anon_name_counts = HashMap::new();
+    extract_with_queries_detailed_with_counts(tree, content, query, lang, &mut anon_name_counts)
+}
+
+fn extract_with_queries_detailed_with_counts(
+    tree: &Tree,
+    content: &[u8],
+    query: &Query,
+    lang: &str,
+    anon_name_counts: &mut HashMap<String, usize>,
+) -> DetailedParseResult {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content);
     let capture_names = query.capture_names();
     let mut state = ExtractionState::new();
     let pctx = ParseContext { content, lang };
+    let exported_names = collect_exported_names(tree.root_node(), content);
 
     while let Some(m) = matches.next() {
         if m.captures.is_empty() {
@@ -354,8 +561,23 @@ pub(crate) fn extract_with_queries_detailed(
         state.dispatch_match(r, m.captures[0].node, &pctx);
     }
 
+    collect_exported_js_ts_functions(
+        tree.root_node(),
+        content,
+        lang,
+        &exported_names,
+        &mut state.pending_funcs,
+        &mut state.func_nodes,
+    );
+    collect_anonymous_js_ts_functions(
+        tree.root_node(),
+        lang,
+        &mut state.pending_funcs,
+        &mut state.func_nodes,
+    );
+
     state.post_process_imports(content, lang);
-    state.into_detailed()
+    state.into_detailed(&pctx, &exported_names, anon_name_counts)
 }
 
 /// Extract structural analysis from a parsed syntax tree using language-specific queries.
@@ -371,23 +593,26 @@ pub(crate) fn extract_with_queries(
 
 
 /// Distribute calls to their containing functions.
-/// Each call is assigned to the innermost function whose [sl, el] range
-/// contains the call's source line. Calls outside any function go to
-/// the file-level `co` (module-level code). Returns module-level calls.
-/// Find the index of the innermost function containing a given line.
-/// Uses binary search on a pre-sorted (by start line) slice for O(log F) lookup.
-fn find_containing_function(sorted_indices: &[(u32, u32, usize)], line: u32) -> Option<usize> {
-    // sorted_indices: Vec of (sl, el, original_index), sorted by sl ascending.
-    // Binary search for the rightmost function whose sl <= line.
-    let pos = sorted_indices.partition_point(|&(sl, _, _)| sl <= line);
+/// Each call is assigned to the innermost function whose source byte span
+/// `[start_byte, end_byte]` contains the call's byte span. Calls outside any
+/// function go to the file-level `co` (module-level code). Returns module-level calls.
+/// Find the index of the innermost function containing `[call_start, call_end]`.
+/// Uses binary search on a pre-sorted `(start_byte ASC, end_byte DESC)` slice for O(log F) lookup.
+fn find_containing_function(
+    sorted_spans: &[(usize, usize, usize)],
+    call_start: usize,
+    call_end: usize,
+) -> Option<usize> {
+    let pos = sorted_spans.partition_point(|&(start, _, _)| start <= call_start);
     if pos == 0 {
         return None;
     }
-    // Walk backwards from pos-1 to find the innermost (highest sl) function containing line.
-    // Since sorted by sl, the first match walking back from pos-1 is the innermost.
+    // Walk backwards from pos-1: because AST function nodes are strictly nested
+    // and sorted outer-before-inner on start_byte ties, the first span covering
+    // [call_start, call_end] is the innermost function.
     for i in (0..pos).rev() {
-        let (sl, el, orig_idx) = sorted_indices[i];
-        if line >= sl && line <= el {
+        let (start, end, orig_idx) = sorted_spans[i];
+        if call_start >= start && call_end <= end {
             return Some(orig_idx);
         }
     }
@@ -406,23 +631,24 @@ fn assign_deduped_calls(functions: &mut [FuncInfo], func_calls: &mut [Vec<String
 }
 
 fn distribute_calls_to_functions(
-    calls_raw: &[(String, u32)],
+    calls_raw: &[(String, usize, usize)],
+    func_spans: &[(usize, usize)],
     functions: &mut [FuncInfo],
 ) -> Vec<String> {
-    // Build sorted index for O(log F) lookup per call site.
-    let mut sorted_indices: Vec<(u32, u32, usize)> = functions
+    // Build sorted span index for O(log F) lookup per call site.
+    let mut sorted_spans: Vec<(usize, usize, usize)> = func_spans
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.sl, f.el, i))
+        .map(|(i, &(start, end))| (start, end, i))
         .collect();
-    sorted_indices.sort_unstable_by_key(|&(sl, _, _)| sl);
+    sorted_spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut func_calls: Vec<Vec<String>> = vec![Vec::new(); functions.len()];
     let mut module_calls: Vec<String> = Vec::new();
     let mut module_call_set: HashSet<String> = HashSet::new();
 
-    for (call_name, line) in calls_raw {
-        match find_containing_function(&sorted_indices, *line) {
+    for &(ref call_name, call_start, call_end) in calls_raw {
+        match find_containing_function(&sorted_spans, call_start, call_end) {
             Some(idx) => func_calls[idx].push(call_name.clone()),
             None => {
                 if module_call_set.insert(call_name.clone()) {
@@ -447,50 +673,7 @@ pub fn parse_file(path: &str, lang: &str, max_parse_size: usize) -> Option<Struc
         return None;
     }
     let content = std::fs::read(path).ok()?;
-
-    let hash = content_hash_str(&content, lang);
-
-    // Check cache (short lock, clone inside to release quickly)
-    {
-        let cache = match CACHE.lock() {
-            Ok(c) => c,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(cached) = cache.get(&hash) {
-            return Some(cached.analysis.clone());
-        }
-    }
-
-    // Look up language config from registry (plugins override built-in)
-    let (grammar, query) = lang_registry::get_grammar_and_query(lang)?;
-
-    // Use thread-local parser
-    let tree = TL_PARSER.with(|parser_cell| {
-        let mut parser = parser_cell.borrow_mut();
-        if let Err(e) = parser.set_language(grammar) {
-            crate::debug_log!("[parser] set_language failed for {}: {}", lang, e);
-            return None;
-        }
-        parser.parse(&content, None)
-    })?;
-
-    let detailed = extract_with_queries_detailed(&tree, &content, query, lang);
-    let sa = detailed.analysis.clone();
-
-    // Insert under lock — single data structure, no race between map and order.
-    // ParseCache::insert handles dedup + eviction atomically.
-    {
-        let mut cache = match CACHE.lock() {
-            Ok(c) => c,
-            Err(p) => {
-                crate::debug_log!("[parser] cache mutex poisoned, recovering");
-                p.into_inner()
-            }
-        };
-        cache.insert(hash, detailed);
-    }
-
-    Some(sa)
+    parse_file_from_content(&content, lang)
 }
 
 /// Parse all files in parallel using rayon, returning (rel_path, analysis) pairs.
@@ -545,24 +728,22 @@ pub fn parse_files_batch_with_progress(
 /// Parse raw bytes without file I/O or cache. Used by tests in parser_tests.
 #[cfg(test)]
 pub(crate) fn parse_bytes(content: &[u8], lang: &str) -> Option<StructuralAnalysis> {
-    let (grammar, query) = lang_registry::get_grammar_and_query(lang)?;
-    let tree = TL_PARSER.with(|parser_cell| {
-        let mut parser = parser_cell.borrow_mut();
-        parser.set_language(grammar).ok()?;
-        parser.parse(content, None)
-    })?;
-    Some(extract_with_queries(&tree, content, query, lang))
+    match parse_content_uncached(content, lang) {
+        ParseOutcome::Parsed(detailed) => Some(detailed.analysis),
+        ParseOutcome::MissingGrammar(_) | ParseOutcome::ParseFailed => None,
+    }
 }
 
 #[cfg(test)]
 mod outcome_tests {
     use super::*;
+    use crate::analysis::lang_registry;
 
     #[test]
     fn parse_outcome_distinguishes_missing_grammar_and_syntax_error_tree() {
         assert!(matches!(
             parse_file_from_content_detailed(b"fn x() {}", "nonexistent_language_xyz"),
-            ParseOutcome::MissingGrammar
+            ParseOutcome::MissingGrammar(ref l) if l == "nonexistent_language_xyz"
         ));
 
         assert!(
