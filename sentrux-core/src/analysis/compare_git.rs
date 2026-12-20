@@ -278,6 +278,7 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     .map_err(|e| e.to_string())?;
     result.working_tree_tsconfigs = working_tree_tsconfigs;
     result.notices = notices;
+    note_base_not_in_head(&repo, &targets, &mut result.notices);
     let acceptances = read_acceptances(&repo, &targets, &mut result.notices)?;
     if !acceptances.is_empty() {
         result.apply_acceptances(&acceptances);
@@ -287,6 +288,24 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         result.passed = result.restores.is_some();
     }
     Ok(result)
+}
+
+/// Say so when base has commits that head lacks: their effect looks like a change
+/// of head in the other direction.
+fn note_base_not_in_head(repo: &Repository, targets: &ResolvedGitTargets, notices: &mut Vec<String>) {
+    let (Some(base), Some(head)) = (&targets.base_commit, &targets.head_commit) else {
+        return;
+    };
+    if let Ok(common) = repo.merge_base(base.id(), head.id()) {
+        if common != base.id() {
+            notices.push(format!(
+                "{base} has commits that {head} lacks, so their changes count against {head}; rebase first, or compare with the common commit {common}",
+                base = targets.base_label,
+                head = targets.head_label,
+                common = &common.to_string()[..10],
+            ));
+        }
+    }
 }
 
 /// The `Sentrux-Accept` lines of the commits that head has and base has not. A
