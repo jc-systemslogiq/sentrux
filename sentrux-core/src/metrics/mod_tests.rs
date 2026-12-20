@@ -243,11 +243,13 @@ mod tests {
         assert_eq!(report.circular_dep_files[0].len(), 3);
     }
 
-    // ── Fan-out god file detection ──
+    // ── Fan-out god file detection (requires fan-out > limit AND lines > 300 or func cc > 15) ──
     #[test]
     fn detects_god_file() {
         let mut edges = Vec::new();
-        let mut files_vec = vec![file("src/god.rs")];
+        let mut god = file("src/god.rs");
+        god.lines = 350;
+        let mut files_vec = vec![god];
         for i in 0..20 {
             let target = format!("src/dep{}.rs", i);
             edges.push(edge("src/god.rs", &target));
@@ -258,6 +260,83 @@ mod tests {
         assert_eq!(report.god_files.len(), 1);
         assert_eq!(report.god_files[0].path, "src/god.rs");
         assert_eq!(report.god_files[0].value, 20);
+    }
+
+    #[test]
+    fn composite_god_file_requires_size_or_complexity() {
+        let make_edges_and_files = |mut f: FileNode| -> HealthReport {
+            let path = f.path.clone();
+            let mut edges = Vec::new();
+            let mut files_vec = vec![];
+            for i in 0..18 {
+                let target = format!("src/dep{i}.ts");
+                edges.push(edge(&path, &target));
+                let mut dep = file(&target);
+                dep.lang = "typescript".into();
+                files_vec.push(dep);
+            }
+            f.lang = "typescript".into();
+            files_vec.push(f);
+            compute_health(&snap_with_edges(edges, files_vec))
+        };
+
+        // 300 lines and max cc = 15 (not strictly over either threshold) -> NOT a god file.
+        let mut boundary = file("src/wire.ts");
+        boundary.lines = 300;
+        boundary.sa = Some(StructuralAnalysis {
+            functions: Some(vec![FuncInfo {
+                n: "wire".into(),
+                qn: None,
+                sl: 1,
+                el: 40,
+                ln: 40,
+                cc: Some(15),
+                cog: None,
+                pc: None,
+                bh: None,
+                d: None,
+                co: None,
+                is_public: true,
+                is_method: false,
+            }]),
+            cls: None, imp: None, co: None, tags: None, comment_lines: None,
+        });
+        assert!(
+            make_edges_and_files(boundary).god_files.is_empty(),
+            "fan-out > 15 with lines == 300 and max cc == 15 must not be a god file"
+        );
+
+        // 301 lines and simple functions -> IS a god file.
+        let mut large = file("src/large.ts");
+        large.lines = 301;
+        let large_report = make_edges_and_files(large);
+        assert_eq!(large_report.god_files.len(), 1);
+        assert_eq!(large_report.god_files[0].path, "src/large.ts");
+
+        // 120 lines but a function with cc == 16 -> IS a god file.
+        let mut complex = file("src/complex.ts");
+        complex.lines = 120;
+        complex.sa = Some(StructuralAnalysis {
+            functions: Some(vec![FuncInfo {
+                n: "dispatch".into(),
+                qn: None,
+                sl: 1,
+                el: 50,
+                ln: 50,
+                cc: Some(16),
+                cog: None,
+                pc: None,
+                bh: None,
+                d: None,
+                co: None,
+                is_public: true,
+                is_method: false,
+            }]),
+            cls: None, imp: None, co: None, tags: None, comment_lines: None,
+        });
+        let complex_report = make_edges_and_files(complex);
+        assert_eq!(complex_report.god_files.len(), 1);
+        assert_eq!(complex_report.god_files[0].path, "src/complex.ts");
     }
 
     // ── Complex function detection ──

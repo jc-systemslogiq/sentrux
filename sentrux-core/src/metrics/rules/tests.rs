@@ -599,8 +599,8 @@ max_cc = 25
             path: "src/big.py".into(),
             name: "big.py".into(),
             is_dir: false,
-            lines: 250,
-            logic: 200,
+            lines: 350,
+            logic: 300,
             comments: 20,
             blanks: 30,
             funcs: 1,
@@ -633,7 +633,7 @@ max_cc = 25
             children: None,
         };
         let mut rs_file = file("src/god.rs");
-        rs_file.lines = 250;
+        rs_file.lines = 350;
 
         // Make both src/big.py and src/god.rs god files (> 15 fan-out).
         let mut edges = Vec::new();
@@ -1359,5 +1359,71 @@ severity = "warning"
             !result.violations.iter().any(|v| v.rule == "language.rust.max_cog"),
             "rust function with cog=10 must pass language.rust.max_cog=12"
         );
+    }
+
+    #[test]
+    fn composition_roots_exempt_from_god_file_only_not_boundaries() {
+        let mut root_wire = file("src/bootstrap/wire.ts");
+        root_wire.lang = "typescript".into();
+        root_wire.lines = 400;
+
+        let mut other_god = file("src/feature/hub.ts");
+        other_god.lang = "typescript".into();
+        other_god.lines = 400;
+
+        let mut edges = Vec::new();
+        let mut files = vec![root_wire, other_god];
+        for i in 0..17 {
+            let dep = format!("src/internal/dep{i}.ts");
+            edges.push(edge("src/bootstrap/wire.ts", &dep));
+            edges.push(edge("src/feature/hub.ts", &dep));
+            let mut dep_file = file(&dep);
+            dep_file.lang = "typescript".into();
+            files.push(dep_file);
+        }
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+no_god_files = true
+
+[roles]
+composition_roots = ["src/bootstrap/**"]
+
+[[boundaries]]
+from = "src/bootstrap/**"
+to = "src/internal/dep0.ts"
+reason = "bootstrap must not reach dep0"
+"#).unwrap();
+
+        let snap = make_snapshot(edges.clone(), files);
+        let health = metrics::compute_health_with_rules(&snap, Some(&config));
+        assert_eq!(health.god_files.len(), 1);
+        assert_eq!(health.god_files[0].path, "src/feature/hub.ts");
+
+        let arch_report = arch::compute_arch(&snap);
+        let result = check_rules(&config, &health, &arch_report, &edges);
+        assert!(!result.passed);
+
+        let god_v = result.violations.iter().find(|v| v.rule == "no_god_files").unwrap();
+        assert_eq!(god_v.files.len(), 1);
+        assert!(god_v.files[0].starts_with("src/feature/hub.ts"));
+
+        // Boundary on the composition root MUST still fire!
+        let boundary_v = result.violations.iter().find(|v| v.rule == "boundary").unwrap();
+        assert_eq!(boundary_v.files, vec!["src/bootstrap/wire.ts", "src/internal/dep0.ts"]);
+
+        // Also check when health was computed without rules: check_rules still honors roles.
+        let raw_health = metrics::compute_health(&snap);
+        assert_eq!(raw_health.god_files.len(), 2);
+        let raw_result = check_rules(&config, &raw_health, &arch_report, &edges);
+        let raw_god_v = raw_result.violations.iter().find(|v| v.rule == "no_god_files").unwrap();
+        assert_eq!(raw_god_v.files.len(), 1);
+        assert!(raw_god_v.files[0].starts_with("src/feature/hub.ts"));
+    }
+
+    #[test]
+    fn roles_rejects_unknown_field() {
+        let err = RulesConfig::parse("[roles]\ncomposition_root = [\"src/a.ts\"]\n").unwrap_err();
+        assert!(err.contains("composition_root"), "unexpected error: {err}");
     }
 }

@@ -61,6 +61,10 @@ pub struct RulesConfig {
     /// Explicit deny rules between file patterns.
     #[serde(default)]
     pub boundaries: Vec<BoundaryRule>,
+
+    /// File role exemptions (e.g. composition roots exempted from god-file detection only).
+    #[serde(default)]
+    pub roles: RolesConfig,
 }
 
 /// Internal deserialization mirror that captures source spans for `[language.<name>]` keys.
@@ -75,6 +79,32 @@ struct RawRulesConfig {
     layers: Vec<LayerDef>,
     #[serde(default)]
     boundaries: Vec<BoundaryRule>,
+    #[serde(default)]
+    roles: RolesConfig,
+}
+
+/// File role declarations in `.sentrux/rules.toml`.
+///
+/// ```toml
+/// [roles]
+/// composition_roots = ["src/wire.ts", "packages/*/src/bootstrap.ts"]
+/// ```
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RolesConfig {
+    /// Glob patterns for composition root files exempted from the god-file rule only.
+    /// Boundaries, layers, cycles, and other rules still apply to these files.
+    #[serde(default)]
+    pub composition_roots: Vec<String>,
+}
+
+impl RolesConfig {
+    /// Return true when `path` matches any configured `composition_roots` glob.
+    pub fn is_composition_root(&self, path: &str) -> bool {
+        self.composition_roots
+            .iter()
+            .any(|pattern| glob_match(pattern, path))
+    }
 }
 
 /// Per-language section in rules.toml.
@@ -274,6 +304,7 @@ impl RulesConfig {
             language,
             layers: raw.layers,
             boundaries: raw.boundaries,
+            roles: raw.roles,
         })
     }
 
@@ -673,6 +704,9 @@ fn check_scoped_constraints(
     *rules_checked += count_no_god_files_scoped_rules(config, c.no_god_files);
     let mut god_groups: BTreeMap<(Option<&str>, bool), Vec<usize>> = BTreeMap::new();
     for (idx, f) in health.god_files.iter().enumerate() {
+        if config.roles.is_composition_root(&f.path) {
+            continue;
+        }
         if let Some((sev, owner)) = resolve_scoped_no_god_files(config, &f.path) {
             god_groups
                 .entry((owner, sev == Severity::Warning))

@@ -731,7 +731,7 @@ fn run_check(
         Err(code) => return code,
     };
 
-    let health = metrics::compute_health(&result.snapshot);
+    let health = metrics::compute_health_with_rules(&result.snapshot, Some(&config));
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let check = metrics::rules::check_rules(&config, &health, &arch_report, &result.snapshot.import_graph);
 
@@ -841,7 +841,15 @@ fn run_debt(
         Err(code) => return code,
     };
 
-    let health = metrics::compute_health(&result.snapshot);
+    let rules_cfg = match metrics::rules::RulesConfig::load_from_root(std::path::Path::new(path)) {
+        Ok(c) => Some(c),
+        Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
+        Err(e) => {
+            eprintln!("Warning: {e}");
+            None
+        }
+    };
+    let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
@@ -944,7 +952,15 @@ fn run_diagnostics(
         Err(code) => return code,
     };
 
-    let health = metrics::compute_health(&result.snapshot);
+    let rules_cfg = match metrics::rules::RulesConfig::load_from_root(std::path::Path::new(path)) {
+        Ok(c) => Some(c),
+        Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
+        Err(e) => {
+            eprintln!("Warning: {e}");
+            None
+        }
+    };
+    let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
@@ -1300,7 +1316,8 @@ fn run_gate(
         Err(code) => return code,
     };
 
-    let health = metrics::compute_health(&result.snapshot);
+    let rules_cfg = metrics::rules::RulesConfig::try_load(root);
+    let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
 
     let code = if save_mode {
