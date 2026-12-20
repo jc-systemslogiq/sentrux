@@ -587,6 +587,33 @@ fn check_scoped_constraints(
         }
     }
 
+    // max_cog
+    *rules_checked += count_u32_scoped_rules(config, |o| o.max_cog, c.max_cog);
+    let mut cog_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in health.all_function_cogs.iter().enumerate() {
+        if let Some((limit, sev, owner)) =
+            resolve_scoped_u32(config, &f.file, |o| o.max_cog, c.max_cog)
+        {
+            if f.value > limit {
+                cog_groups
+                    .entry((owner, limit, sev == Severity::Warning))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+    for ((owner, limit, is_warn), indices) in cog_groups {
+        let sev = if is_warn { Severity::Warning } else { Severity::Error };
+        let rule = scoped_rule_name(owner, "max_cog");
+        let subset: Vec<_> = indices
+            .iter()
+            .map(|&i| health.all_function_cogs[i].clone())
+            .collect();
+        if let Some(v) = check_max_cog_filtered(&rule, owner, limit, sev, &subset, |_| true) {
+            violations.push(v);
+        }
+    }
+
     // max_file_lines
     *rules_checked += count_u32_scoped_rules(config, |o| o.max_file_lines, c.max_file_lines);
     let mut file_line_groups: BTreeMap<(Option<&str>, u32, bool), Vec<usize>> = BTreeMap::new();

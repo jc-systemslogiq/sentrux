@@ -276,6 +276,11 @@ fn collect_all_function_ccs(files: &[&FileNode]) -> Vec<FuncMetric> {
     collect_functions_exceeding(files, |_file, f| f.cc.map(|cc| (cc, 0)))
 }
 
+/// Collect ALL function cognitive complexities (unfiltered, for rules engine).
+fn collect_all_function_cogs(files: &[&FileNode]) -> Vec<FuncMetric> {
+    collect_functions_exceeding(files, |_file, f| f.cog.map(|cog| (cog, 0)))
+}
+
 /// Collect ALL function line counts (unfiltered, for rules engine).
 fn collect_all_function_lines(files: &[&FileNode]) -> Vec<FuncMetric> {
     collect_functions_exceeding(files, |_file, f| Some((f.ln, 0)))
@@ -664,6 +669,7 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
 
     // Raw unfiltered data for rules engine (user thresholds may be stricter than hardcoded ones)
     let all_function_ccs = collect_all_function_ccs(&files);
+    let all_function_cogs = collect_all_function_cogs(&files);
     let all_function_lines = collect_all_function_lines(&files);
     let all_file_lines = collect_all_file_lines(&files);
 
@@ -708,6 +714,7 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         dead_functions: fm.dead_functions,
         long_files: fm.long_files,
         all_function_ccs,
+        all_function_cogs,
         all_function_lines,
         all_file_lines,
         god_file_ratio: fm.god_ratio,

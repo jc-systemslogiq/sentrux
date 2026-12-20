@@ -896,6 +896,7 @@ fn print_debt_report(
     println!("God files:    {}", health.god_files.len());
     println!("Hotspots:     {}", health.hotspot_files.len());
     println!("Complex fns:  {}", health.complex_functions.len());
+    println!("Cog fns:      {}", health.cog_complex_functions.len());
     println!("Long fns:     {}", health.long_functions.len());
     if !arch_report.distance_metrics.is_empty() {
         println!("Main seq dist: {:.2}", arch_report.avg_distance);
@@ -917,6 +918,12 @@ fn print_debt_report(
         "Long functions by line count",
         &health.long_functions,
         "lines",
+        limit,
+    );
+    print_func_metric_section(
+        "Functions by cognitive complexity",
+        &health.cog_complex_functions,
+        "cog",
         limit,
     );
 }

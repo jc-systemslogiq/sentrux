@@ -74,6 +74,8 @@ pub struct HealthReport {
     // ── Raw data for rules engine (unfiltered, all functions/files) ──
     /// ALL function cyclomatic complexities: (file, func_name, cc)
     pub all_function_ccs: Vec<FuncMetric>,
+    /// ALL function cognitive complexities: (file, func_name, cog)
+    pub all_function_cogs: Vec<FuncMetric>,
     /// ALL function line counts: (file, func_name, lines)
     pub all_function_lines: Vec<FuncMetric>,
     /// ALL file line counts: (path, lines)

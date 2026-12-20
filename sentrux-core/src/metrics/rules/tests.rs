@@ -1277,4 +1277,87 @@ severity = "warning"
         );
         assert_eq!(find_for(&res_c, "max_cc", "LegacyOver.jsx").severity, Severity::Warning);
     }
+
+    #[test]
+    fn max_cog_global_and_per_language_overrides() {
+        let make_fn_file = |path: &str, lang: &str, name: &str, cog: u32| -> FileNode {
+            FileNode {
+                path: path.into(),
+                name: path.rsplit('/').next().unwrap().into(),
+                is_dir: false,
+                lines: 40,
+                logic: 30,
+                comments: 5,
+                blanks: 5,
+                funcs: 1,
+                mtime: 0.0,
+                gs: String::new(),
+                lang: lang.into(),
+                sa: Some(crate::core::types::StructuralAnalysis {
+                    functions: Some(vec![crate::core::types::FuncInfo {
+                        n: name.into(),
+                        qn: None,
+                        sl: 1,
+                        el: 40,
+                        ln: 40,
+                        cc: Some(5),
+                        cog: Some(cog),
+                        pc: None,
+                        bh: None,
+                        d: None,
+                        co: None,
+                        is_public: false,
+                        is_method: false,
+                        is_anonymous: false,
+                    }]),
+                    cls: None,
+                    imp: None,
+                    co: None,
+                    tags: None,
+                    comment_lines: None,
+                    imp_sites: Vec::new(),
+                }),
+                children: None,
+            }
+        };
+
+        // Both functions have cog = 10 (below default cog_high = 15, testing unfiltered all_function_cogs).
+        let files = vec![
+            make_fn_file("src/a.py", "python", "py_fn", 10),
+            make_fn_file("src/b.rs", "rust", "rs_fn", 10),
+            make_fn_file("src/c.ts", "typescript", "ts_fn", 10),
+        ];
+        let snap = make_snapshot(vec![], files);
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        // Global max_cog = 8, rust relaxed to 12, python stricter at 6 (warning).
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_cog = 8
+
+[language.rust.constraints]
+max_cog = 12
+
+[language.python.constraints]
+max_cog = 6
+severity = "warning"
+"#).unwrap();
+
+        let result = check_rules(&config, &health, &arch_report, &[]);
+        assert!(!result.passed, "typescript function exceeding global max_cog = 8 should fail");
+
+        let global_v = result.violations.iter().find(|v| v.rule == "max_cog").unwrap();
+        assert_eq!(global_v.severity, Severity::Error);
+        assert_eq!(global_v.files, vec!["src/c.ts:ts_fn (cog=10)"]);
+
+        let py_v = result.violations.iter().find(|v| v.rule == "language.python.max_cog").unwrap();
+        assert_eq!(py_v.severity, Severity::Warning);
+        assert_eq!(py_v.files, vec!["src/a.py:py_fn (cog=10)"]);
+
+        assert!(
+            !result.violations.iter().any(|v| v.rule == "language.rust.max_cog"),
+            "rust function with cog=10 must pass language.rust.max_cog=12"
+        );
+    }
 }

@@ -37,6 +37,8 @@ pub struct Constraints {
     pub max_cycles: Option<usize>,
     /// Maximum cyclomatic complexity per function
     pub max_cc: Option<u32>,
+    /// Maximum cognitive complexity per function
+    pub max_cog: Option<u32>,
     /// Maximum lines per file
     pub max_file_lines: Option<u32>,
     /// Maximum lines per function
@@ -61,6 +63,8 @@ pub struct Constraints {
 pub struct LanguageConstraintOverrides {
     /// Maximum cyclomatic complexity per function in this language
     pub max_cc: Option<u32>,
+    /// Maximum cognitive complexity per function in this language
+    pub max_cog: Option<u32>,
     /// Maximum lines per file in this language
     pub max_file_lines: Option<u32>,
     /// Maximum lines per function in this language
@@ -84,6 +88,7 @@ impl Constraints {
         if self.max_coupling_score.is_some() { n += 1; }
         if self.max_cycles.is_some() { n += 1; }
         if self.max_cc.is_some() { n += 1; }
+        if self.max_cog.is_some() { n += 1; }
         if self.max_file_lines.is_some() { n += 1; }
         if self.max_fn_lines.is_some() { n += 1; }
         if self.no_god_files { n += 1; }
@@ -103,6 +108,7 @@ impl Constraints {
             max_coupling_score: override_with.max_coupling_score.or(self.max_coupling_score),
             max_cycles: override_with.max_cycles.or(self.max_cycles),
             max_cc: override_with.max_cc.or(self.max_cc),
+            max_cog: override_with.max_cog.or(self.max_cog),
             max_file_lines: override_with.max_file_lines.or(self.max_file_lines),
             max_fn_lines: override_with.max_fn_lines.or(self.max_fn_lines),
             no_god_files: override_with.no_god_files || self.no_god_files,
@@ -123,6 +129,7 @@ impl Constraints {
             max_coupling_score: self.max_coupling_score,
             max_cycles: self.max_cycles,
             max_cc: override_with.max_cc.or(self.max_cc),
+            max_cog: override_with.max_cog.or(self.max_cog),
             max_file_lines: override_with.max_file_lines.or(self.max_file_lines),
             max_fn_lines: override_with.max_fn_lines.or(self.max_fn_lines),
             no_god_files: override_with.no_god_files.unwrap_or(self.no_god_files),
@@ -252,6 +259,49 @@ pub(crate) fn check_max_cc_filtered(
             severity,
             message: format!("{} {subject} exceed max cyclomatic complexity of {}", over.len(), max_cc),
             files: over.iter().map(|f| format!("{}:{} (cc={})", f.file, f.func, f.value)).collect(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Check maximum cognitive complexity per function.
+/// Uses `all_function_cogs` (unfiltered) so user thresholds stricter than the
+/// default cog threshold (15) are correctly enforced.
+pub fn check_max_cog(c: &Constraints, health: &HealthReport) -> Option<RuleViolation> {
+    let max_cog = c.max_cog?;
+    check_max_cog_filtered("max_cog", None, max_cog, c.severity, &health.all_function_cogs, |_| true)
+}
+
+/// Check maximum cognitive complexity for a filtered subset of functions.
+pub(crate) fn check_max_cog_filtered(
+    rule: &str,
+    lang_label: Option<&str>,
+    max_cog: u32,
+    severity: Severity,
+    funcs: &[FuncMetric],
+    mut include: impl FnMut(&FuncMetric) -> bool,
+) -> Option<RuleViolation> {
+    let mut over: Vec<_> = funcs
+        .iter()
+        .filter(|f| include(f) && f.value > max_cog)
+        .collect();
+    if !over.is_empty() {
+        over.sort_by(|a, b| {
+            b.value
+                .cmp(&a.value)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.func.cmp(&b.func))
+        });
+        let subject = match lang_label {
+            Some(lang) => format!("{lang} function(s)"),
+            None => "function(s)".to_string(),
+        };
+        Some(RuleViolation {
+            rule: rule.into(),
+            severity,
+            message: format!("{} {subject} exceed max cognitive complexity of {}", over.len(), max_cog),
+            files: over.iter().map(|f| format!("{}:{} (cog={})", f.file, f.func, f.value)).collect(),
         })
     } else {
         None
