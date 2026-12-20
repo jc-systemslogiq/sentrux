@@ -85,24 +85,22 @@ pub struct GitCompareRequest {
     pub limits: ScanLimits,
 }
 
-/// Compare two versions of a git repository (`base_ref` vs `head_ref` or working tree).
-///
-/// Returns `Ok(CompareReport)` when the comparison completed (inspect `report.passed`
-/// for exit code 0 vs 1), or `Err(message)` when comparison could not be performed
-/// (exit code 2). Temporary directories are always removed before returning.
-pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String> {
-    if !req.repo_path.is_dir() {
-        return Err(format!("not a directory: {}", req.repo_path.display()));
-    }
+struct ResolvedGitTargets<'repo> {
+    worktree_scan_root: Option<PathBuf>,
+    base_full_tree: Tree<'repo>,
+    base_subtree: Tree<'repo>,
+    base_label: String,
+    head_full_tree: Option<Tree<'repo>>,
+    head_subtree: Option<Tree<'repo>>,
+    head_label: String,
+    subprefix: String,
+}
 
-    let repo = Repository::discover(&req.repo_path).map_err(|e| {
-        format!(
-            "not a git repository at {}: {e}",
-            req.repo_path.display()
-        )
-    })?;
-
-    let (worktree_scan_root, subprefix) = resolve_workdir_and_subprefix(&repo, &req.repo_path)?;
+fn resolve_git_targets<'repo>(
+    repo: &'repo Repository,
+    req: &GitCompareRequest,
+) -> Result<ResolvedGitTargets<'repo>, String> {
+    let (worktree_scan_root, subprefix) = resolve_workdir_and_subprefix(repo, &req.repo_path)?;
     if req.head_ref.is_none() && worktree_scan_root.is_none() {
         return Err("cannot compare against the working tree in a bare repository".to_string());
     }
@@ -113,8 +111,8 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     let base_full_tree = base_obj
         .peel_to_tree()
         .map_err(|e| format!("base ref '{}' does not point to a git tree: {e}", req.base_ref))?;
-    let base_subtree = subtree_at_prefix(&repo, &base_full_tree, &subprefix, &req.base_ref)?;
-    let base_label = format_ref_label(&repo, &base_obj, &req.base_ref);
+    let base_subtree = subtree_at_prefix(repo, &base_full_tree, &subprefix, &req.base_ref)?;
+    let base_label = format_ref_label(repo, &base_obj, &req.base_ref);
 
     let (head_full_tree, head_subtree, head_label) = match &req.head_ref {
         Some(h_ref) => {
@@ -124,31 +122,79 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
             let full = head_obj
                 .peel_to_tree()
                 .map_err(|e| format!("head ref '{h_ref}' does not point to a git tree: {e}"))?;
-            let sub = subtree_at_prefix(&repo, &full, &subprefix, h_ref)?;
-            let label = format_ref_label(&repo, &head_obj, h_ref);
+            let sub = subtree_at_prefix(repo, &full, &subprefix, h_ref)?;
+            let label = format_ref_label(repo, &head_obj, h_ref);
             (Some(full), Some(sub), label)
         }
         None => (None, None, "working-tree".to_string()),
     };
 
-    // Detect git renames between base and head (read-only via git2).
+    Ok(ResolvedGitTargets {
+        worktree_scan_root,
+        base_full_tree,
+        base_subtree,
+        base_label,
+        head_full_tree,
+        head_subtree,
+        head_label,
+        subprefix,
+    })
+}
+
+fn copy_missing_tsconfigs_for_side(
+    side: &str,
+    label: &str,
+    temp_dir: &Path,
+    wt_root: &Path,
+    files: &[String],
+    excludes: &[String],
+    copied_out: &mut Vec<CopiedTsConfig>,
+    notices_out: &mut Vec<String>,
+) {
+    let active: Vec<String> = files
+        .iter()
+        .filter(|rel| !is_project_excluded(rel, excludes))
+        .cloned()
+        .collect();
+    for rel in TsJsResolver::copy_missing_extends_from_workdir(temp_dir, wt_root, &active) {
+        notices_out.push(format!(
+            "copied missing generated tsconfig from working tree for {side} ({label}): {rel}"
+        ));
+        copied_out.push(CopiedTsConfig {
+            side: side.into(),
+            path: rel,
+        });
+    }
+}
+
+/// Compare two versions of a git repository (`base_ref` vs `head_ref` or working tree).
+///
+/// Returns `Ok(CompareReport)` when the comparison completed (inspect `report.passed`
+/// for exit code 0 vs 1), or `Err(message)` when comparison could not be performed
+/// (exit code 2). Temporary directories are always removed before returning.
+pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String> {
+    if !req.repo_path.is_dir() {
+        return Err(format!("not a directory: {}", req.repo_path.display()));
+    }
+    let repo = Repository::discover(&req.repo_path)
+        .map_err(|e| format!("not a git repository at {}: {e}", req.repo_path.display()))?;
+    let targets = resolve_git_targets(&repo, req)?;
+
     let renames = detect_renames(
         &repo,
-        &base_full_tree,
-        head_full_tree.as_ref(),
-        &subprefix,
+        &targets.base_full_tree,
+        targets.head_full_tree.as_ref(),
+        &targets.subprefix,
         req.tracked_only,
     )?;
 
-    // Allocate RAII temp directory — guaranteed cleanup on every return path.
     let temp_guard = TempDirGuard::create("sentrux-compare")?;
-
     let base_dir = temp_guard.path().join("base");
     fs::create_dir_all(&base_dir)
         .map_err(|e| format!("failed to create temp base directory: {e}"))?;
-    let base_files = materialize_tree(&repo, &base_subtree, &base_dir)?;
+    let base_files = materialize_tree(&repo, &targets.base_subtree, &base_dir)?;
 
-    let (head_dir, head_files_opt) = match head_subtree {
+    let (head_dir, head_files_opt) = match targets.head_subtree {
         Some(ref ht) => {
             let dir = temp_guard.path().join("head");
             fs::create_dir_all(&dir)
@@ -156,18 +202,10 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
             let files = materialize_tree(&repo, ht, &dir)?;
             (dir, Some(files))
         }
-        None => (
-            worktree_scan_root
-                .clone()
-                .expect("checked working tree presence above"),
-            None,
-        ),
+        None => (targets.worktree_scan_root.clone().unwrap(), None),
     };
 
-    // Refuse symlinked .sentrux config files on head (working tree) as well as materialized trees.
-    refuse_sentrux_symlinks(&head_dir, &head_label)?;
-
-    // Both sides use head's rules.toml and exclude list.
+    refuse_sentrux_symlinks(&head_dir, &targets.head_label)?;
     let head_rules = match RulesConfig::load_from_root(&head_dir) {
         Ok(cfg) => Some(cfg),
         Err(RulesLoadError::NotFound(_)) => None,
@@ -175,51 +213,24 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     };
     let head_excludes = load_project_excludes_canonical(&head_dir);
 
-    let mut working_tree_tsconfigs: Vec<CopiedTsConfig> = Vec::new();
-    let mut notices: Vec<String> = Vec::new();
-
-    // Fill missing generated tsconfig extends targets from the working tree when available.
-    if let Some(ref wt_root) = worktree_scan_root {
-        let active_base: Vec<String> = base_files
-            .iter()
-            .filter(|rel| !is_project_excluded(rel, &head_excludes))
-            .cloned()
-            .collect();
-        for rel in TsJsResolver::copy_missing_extends_from_workdir(&base_dir, wt_root, &active_base)
-        {
-            notices.push(format!(
-                "copied missing generated tsconfig from working tree for base ({base_label}): {rel}"
-            ));
-            working_tree_tsconfigs.push(CopiedTsConfig {
-                side: "base".into(),
-                path: rel,
-            });
-        }
-
+    let mut working_tree_tsconfigs = Vec::new();
+    let mut notices = Vec::new();
+    if let Some(ref wt_root) = targets.worktree_scan_root {
+        copy_missing_tsconfigs_for_side(
+            "base", &targets.base_label, &base_dir, wt_root, &base_files, &head_excludes,
+            &mut working_tree_tsconfigs, &mut notices,
+        );
         if let Some(ref head_files) = head_files_opt {
-            let active_head: Vec<String> = head_files
-                .iter()
-                .filter(|rel| !is_project_excluded(rel, &head_excludes))
-                .cloned()
-                .collect();
-            for rel in
-                TsJsResolver::copy_missing_extends_from_workdir(&head_dir, wt_root, &active_head)
-            {
-                notices.push(format!(
-                    "copied missing generated tsconfig from working tree for head ({head_label}): {rel}"
-                ));
-                working_tree_tsconfigs.push(CopiedTsConfig {
-                    side: "head".into(),
-                    path: rel,
-                });
-            }
+            copy_missing_tsconfigs_for_side(
+                "head", &targets.head_label, &head_dir, wt_root, head_files, &head_excludes,
+                &mut working_tree_tsconfigs, &mut notices,
+            );
         }
     }
 
-    // Build complete comparable reports for both base and head.
     let base_report = scan_and_build_report(
         &base_dir,
-        &base_label,
+        &targets.base_label,
         &req.limits,
         &ScanOptions {
             tracked_only: false,
@@ -228,33 +239,29 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         },
         head_rules.as_ref(),
     )?;
-
-    let head_scan_opts = match head_files_opt {
-        Some(head_files) => ScanOptions {
-            tracked_only: false,
-            exclude_overrides: Some(head_excludes.clone()),
-            explicit_files: Some(head_files),
-        },
-        None => ScanOptions {
-            tracked_only: req.tracked_only,
-            exclude_overrides: Some(head_excludes.clone()),
-            explicit_files: None,
-        },
+    let head_scan_opts = ScanOptions {
+        tracked_only: head_files_opt.is_none() && req.tracked_only,
+        exclude_overrides: Some(head_excludes),
+        explicit_files: head_files_opt,
     };
     let head_report = scan_and_build_report(
         &head_dir,
-        &head_label,
+        &targets.head_label,
         &req.limits,
         &head_scan_opts,
         head_rules.as_ref(),
     )?;
 
-    let mut result = compare_reports(&base_report, &head_report, &renames, &base_label, &head_label)
-        .map_err(|e| e.to_string())?;
+    let mut result = compare_reports(
+        &base_report,
+        &head_report,
+        &renames,
+        &targets.base_label,
+        &targets.head_label,
+    )
+    .map_err(|e| e.to_string())?;
     result.working_tree_tsconfigs = working_tree_tsconfigs;
     result.notices = notices;
-
-    // `temp_guard` drops right here on function return, cleaning up all temp files.
     Ok(result)
 }
 
@@ -460,6 +467,42 @@ fn is_safe_relative_path(rel: &str) -> bool {
     true
 }
 
+fn materialize_blob(repo: &Repository, oid: git2::Oid, rel: &str, target_path: &Path) -> Result<(), String> {
+    let blob = repo
+        .find_blob(oid)
+        .map_err(|e| format!("failed to read git blob for {rel}: {e}"))?;
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent directory for {rel}: {e}"))?;
+    }
+    fs::write(target_path, blob.content()).map_err(|e| format!("failed to write {rel}: {e}"))
+}
+
+fn materialize_symlink(
+    repo: &Repository,
+    oid: git2::Oid,
+    rel: &str,
+    target_path: &Path,
+) -> Result<bool, String> {
+    if is_sensitive_sentrux_rel(rel) {
+        return Err(format!("refusing symbolic link at {rel} in git tree"));
+    }
+    let blob = repo
+        .find_blob(oid)
+        .map_err(|e| format!("failed to read symlink blob for {rel}: {e}"))?;
+    let Ok(link_target) = std::str::from_utf8(blob.content()) else {
+        return Ok(false);
+    };
+    if let Some(parent) = target_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(link_target, target_path);
+    }
+    Ok(true)
+}
+
 /// Materialize a git tree into `dest` using `git2` read-only object lookups.
 /// Returns the list of repo-relative file paths written (matching git tracked entries).
 fn materialize_tree(
@@ -479,77 +522,32 @@ fn materialize_tree(
             walk_error = Some(format!("refusing unsafe path in git tree: {rel}"));
             return TreeWalkResult::Abort;
         }
-
         let target_path = dest.join(&rel);
-        let mode = entry.filemode();
-        match mode {
-            // Directory (subtree)
-            0o040000 => {
-                if let Err(e) = fs::create_dir_all(&target_path) {
-                    walk_error = Some(format!("failed to create directory {rel}: {e}"));
-                    return TreeWalkResult::Abort;
-                }
-            }
-            // Regular or executable blob
-            0o100644 | 0o100755 => {
-                let blob = match repo.find_blob(entry.id()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        walk_error = Some(format!("failed to read git blob for {rel}: {e}"));
-                        return TreeWalkResult::Abort;
-                    }
-                };
-                if let Some(parent) = target_path.parent() {
-                    if let Err(e) = fs::create_dir_all(parent) {
-                        walk_error = Some(format!("failed to create parent directory for {rel}: {e}"));
-                        return TreeWalkResult::Abort;
-                    }
-                }
-                if let Err(e) = fs::write(&target_path, blob.content()) {
-                    walk_error = Some(format!("failed to write {rel}: {e}"));
-                    return TreeWalkResult::Abort;
-                }
+        let res = match entry.filemode() {
+            0o040000 => fs::create_dir_all(&target_path)
+                .map_err(|e| format!("failed to create directory {rel}: {e}")),
+            0o100644 | 0o100755 => materialize_blob(repo, entry.id(), &rel, &target_path).map(|()| {
                 files.push(rel);
-            }
-            // Symbolic link
-            0o120000 => {
-                if is_sensitive_sentrux_rel(&rel) {
-                    walk_error = Some(format!("refusing symbolic link at {rel} in git tree"));
-                    return TreeWalkResult::Abort;
-                }
-                let blob = match repo.find_blob(entry.id()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        walk_error = Some(format!("failed to read symlink blob for {rel}: {e}"));
-                        return TreeWalkResult::Abort;
-                    }
-                };
-                if let Ok(link_target) = std::str::from_utf8(blob.content()) {
-                    if let Some(parent) = target_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    #[cfg(unix)]
-                    {
-                        let _ = std::os::unix::fs::symlink(link_target, &target_path);
-                    }
+            }),
+            0o120000 => materialize_symlink(repo, entry.id(), &rel, &target_path).map(|created| {
+                if created {
                     files.push(rel);
                 }
-            }
-            // Submodule (gitlink 0o160000) or other non-file entries — skip cleanly.
-            _ => {}
+            }),
+            _ => Ok(()),
+        };
+        if let Err(err) = res {
+            walk_error = Some(err);
+            return TreeWalkResult::Abort;
         }
-
         TreeWalkResult::Ok
     });
 
     if let Some(err) = walk_error {
         return Err(err);
     }
-    if let Err(e) = walk_res {
-        return Err(format!("failed to walk git tree: {e}"));
-    }
+    walk_res.map_err(|e| format!("failed to walk git tree: {e}"))?;
 
-    // Filter out any symlinks whose resolved target escapes `dest` so scanning never reads outside.
     let dest_canon = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
     files.retain(|rel| {
         let p = dest.join(rel);
@@ -562,6 +560,5 @@ fn materialize_tree(
             Err(_) => false,
         }
     });
-
     Ok(files)
 }

@@ -14,6 +14,7 @@
 //!
 //! Everything else is reported without failing the comparison.
 
+pub use crate::analysis::compare_git::{run_git_compare, GitCompareRequest};
 use super::advisor::{AdviceReport, AdviceSummary, Finding, FindingKind, RuleViolationDetail};
 use super::cycles::{CycleDetail, CycleEdge};
 use super::rules::Severity;
@@ -402,6 +403,99 @@ fn filter_findings(findings: &[Finding], kind: FindingKind) -> Vec<&Finding> {
 
 // ── File findings (GodFile, Hotspot, LargeFile) ──
 
+fn index_file_findings_by_path<'a>(
+    findings: &[&'a Finding],
+    renames: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, &'a Finding> {
+    let mut map: BTreeMap<String, &'a Finding> = BTreeMap::new();
+    for &f in findings {
+        let key = match renames {
+            Some(r) => canon_path(&f.file, r).to_string(),
+            None => f.file.clone(),
+        };
+        map.entry(key)
+            .and_modify(|existing| {
+                if f.value > existing.value {
+                    *existing = f;
+                }
+            })
+            .or_insert(f);
+    }
+    map
+}
+
+fn classify_file_pair(
+    kind: FindingKind,
+    fail_on_introduced: bool,
+    base: Option<&Finding>,
+    head: Option<&Finding>,
+) -> Option<ComparedFinding> {
+    match (base, head) {
+        (None, Some(h)) => Some(ComparedFinding {
+            kind,
+            status: FindingStatus::Introduced,
+            failing: fail_on_introduced,
+            file: h.file.clone(),
+            base_file: None,
+            qualified_symbol: None,
+            base_symbol: None,
+            start_line: None,
+            end_line: None,
+            base_value: None,
+            head_value: Some(h.value),
+            threshold: h.threshold,
+            cycle: None,
+            new_cycle_edges: Vec::new(),
+            rule_violation: None,
+            reason: fail_on_introduced.then(|| format!("new god file (fan-out={})", h.value)),
+        }),
+        (Some(b), None) => Some(ComparedFinding {
+            kind,
+            status: FindingStatus::Resolved,
+            failing: false,
+            file: b.file.clone(),
+            base_file: None,
+            qualified_symbol: None,
+            base_symbol: None,
+            start_line: None,
+            end_line: None,
+            base_value: Some(b.value),
+            head_value: None,
+            threshold: b.threshold,
+            cycle: None,
+            new_cycle_edges: Vec::new(),
+            rule_violation: None,
+            reason: None,
+        }),
+        (Some(b), Some(h)) => {
+            let status = match h.value.cmp(&b.value) {
+                std::cmp::Ordering::Equal => FindingStatus::Unchanged,
+                std::cmp::Ordering::Greater => FindingStatus::Worse,
+                std::cmp::Ordering::Less => FindingStatus::Better,
+            };
+            Some(ComparedFinding {
+                kind,
+                status,
+                failing: false,
+                file: h.file.clone(),
+                base_file: (b.file != h.file).then(|| b.file.clone()),
+                qualified_symbol: None,
+                base_symbol: None,
+                start_line: None,
+                end_line: None,
+                base_value: Some(b.value),
+                head_value: Some(h.value),
+                threshold: h.threshold,
+                cycle: None,
+                new_cycle_edges: Vec::new(),
+                rule_violation: None,
+                reason: None,
+            })
+        }
+        (None, None) => None,
+    }
+}
+
 fn compare_file_findings(
     kind: FindingKind,
     fail_on_introduced: bool,
@@ -410,112 +504,26 @@ fn compare_file_findings(
     renames: &BTreeMap<String, String>,
     out: &mut Vec<ComparedFinding>,
 ) {
-    let mut base_by_canon: BTreeMap<String, &Finding> = BTreeMap::new();
-    for f in base {
-        let canon = canon_path(&f.file, renames).to_string();
-        base_by_canon
-            .entry(canon)
-            .and_modify(|existing| {
-                if f.value > existing.value {
-                    *existing = *f;
-                }
-            })
-            .or_insert(*f);
-    }
-
-    let mut head_by_file: BTreeMap<String, &Finding> = BTreeMap::new();
-    for f in head {
-        head_by_file
-            .entry(f.file.clone())
-            .and_modify(|existing| {
-                if f.value > existing.value {
-                    *existing = *f;
-                }
-            })
-            .or_insert(*f);
-    }
-
+    let base_by_canon = index_file_findings_by_path(base, Some(renames));
+    let head_by_file = index_file_findings_by_path(head, None);
     let all_keys: BTreeSet<String> = base_by_canon
         .keys()
         .chain(head_by_file.keys())
         .cloned()
         .collect();
-
     for key in all_keys {
-        match (base_by_canon.get(&key), head_by_file.get(&key)) {
-            (None, Some(h)) => {
-                out.push(ComparedFinding {
-                    kind,
-                    status: FindingStatus::Introduced,
-                    failing: fail_on_introduced,
-                    file: h.file.clone(),
-                    base_file: None,
-                    qualified_symbol: None,
-                    base_symbol: None,
-                    start_line: None,
-                    end_line: None,
-                    base_value: None,
-                    head_value: Some(h.value),
-                    threshold: h.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: None,
-                    reason: fail_on_introduced.then(|| format!("new god file (fan-out={})", h.value)),
-                });
-            }
-            (Some(b), None) => {
-                out.push(ComparedFinding {
-                    kind,
-                    status: FindingStatus::Resolved,
-                    failing: false,
-                    file: b.file.clone(),
-                    base_file: None,
-                    qualified_symbol: None,
-                    base_symbol: None,
-                    start_line: None,
-                    end_line: None,
-                    base_value: Some(b.value),
-                    head_value: None,
-                    threshold: b.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: None,
-                    reason: None,
-                });
-            }
-            (Some(b), Some(h)) => {
-                let status = if h.value == b.value {
-                    FindingStatus::Unchanged
-                } else if h.value > b.value {
-                    FindingStatus::Worse
-                } else {
-                    FindingStatus::Better
-                };
-                out.push(ComparedFinding {
-                    kind,
-                    status,
-                    failing: false,
-                    file: h.file.clone(),
-                    base_file: (b.file != h.file).then(|| b.file.clone()),
-                    qualified_symbol: None,
-                    base_symbol: None,
-                    start_line: None,
-                    end_line: None,
-                    base_value: Some(b.value),
-                    head_value: Some(h.value),
-                    threshold: h.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: None,
-                    reason: None,
-                });
-            }
-            (None, None) => {}
+        if let Some(item) = classify_file_pair(
+            kind,
+            fail_on_introduced,
+            base_by_canon.get(&key).copied(),
+            head_by_file.get(&key).copied(),
+        ) {
+            out.push(item);
         }
     }
 }
 
-// ── Function findings (exact 3-step algorithm matching sentrux-compare.py) ──
+// ── Function findings (3-step matching: same-file identity, cross-file move, surplus) ──
 
 #[derive(Clone)]
 struct FuncItem<'a> {
@@ -553,6 +561,146 @@ fn compare_function_findings(
     );
 }
 
+fn sort_func_items(items: &mut [FuncItem<'_>]) {
+    items.sort_by(|a, b| {
+        b.finding
+            .value
+            .cmp(&a.finding.value)
+            .then_with(|| a.finding.file.cmp(&b.finding.file))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
+    });
+}
+
+fn group_func_items<'a>(
+    findings: &[&'a Finding],
+    renames: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<(String, String), Vec<FuncItem<'a>>> {
+    let mut groups: BTreeMap<(String, String), Vec<FuncItem<'a>>> = BTreeMap::new();
+    for &f in findings {
+        let file = match renames {
+            Some(r) => canon_path(&f.file, r).to_string(),
+            None => f.file.clone(),
+        };
+        let sym = f.qualified_symbol.clone().unwrap_or_default();
+        groups
+            .entry((file, sym.clone()))
+            .or_default()
+            .push(FuncItem { finding: f, symbol: sym });
+    }
+    groups
+}
+
+/// Step 1: per `(file, symbol)`, cancel equal values (multiset intersection).
+fn cancel_unchanged_in_place<'a>(
+    kind: FindingKind,
+    mut b_items: Vec<FuncItem<'a>>,
+    mut h_items: Vec<FuncItem<'a>>,
+    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
+    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    out: &mut Vec<ComparedFinding>,
+) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
+    sort_func_items(&mut b_items);
+    sort_func_items(&mut h_items);
+    let mut h_by_val: BTreeMap<usize, Vec<FuncItem<'a>>> = BTreeMap::new();
+    for item in h_items {
+        h_by_val.entry(item.finding.value).or_default().push(item);
+    }
+
+    let mut b_rem = Vec::new();
+    for b_item in b_items {
+        let matched = h_by_val
+            .get_mut(&b_item.finding.value)
+            .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
+        if let Some(h_item) = matched {
+            let status = resolve_unchanged_status(b_item.finding, h_item.finding);
+            let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
+            let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
+            out.push(make_func_compared(kind, status, failing, Some(b_item.finding), Some(h_item.finding), reason));
+        } else {
+            b_rem.push(b_item);
+        }
+    }
+
+    let mut h_rem = Vec::new();
+    for (_, mut items) in h_by_val.into_iter().rev() {
+        h_rem.append(&mut items);
+    }
+    (b_rem, h_rem)
+}
+
+/// Step 2: per `(file, symbol)`, pair remaining items descending by value; surplus goes to Step 3.
+fn pair_changed_in_place<'a>(
+    kind: FindingKind,
+    mut b_rem: Vec<FuncItem<'a>>,
+    mut h_rem: Vec<FuncItem<'a>>,
+    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
+    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    out: &mut Vec<ComparedFinding>,
+    left_by_bare: &mut BTreeMap<String, Vec<FuncItem<'a>>>,
+    arrived_by_bare: &mut BTreeMap<String, Vec<FuncItem<'a>>>,
+) {
+    sort_func_items(&mut b_rem);
+    sort_func_items(&mut h_rem);
+    let paired = b_rem.len().min(h_rem.len());
+    for idx in 0..paired {
+        let (b_item, h_item) = (&b_rem[idx], &h_rem[idx]);
+        let status = if h_item.finding.value > b_item.finding.value {
+            FindingStatus::Worse
+        } else {
+            FindingStatus::Better
+        };
+        let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
+        let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
+        out.push(make_func_compared(kind, status, failing, Some(b_item.finding), Some(h_item.finding), reason));
+    }
+    for item in b_rem.into_iter().skip(paired) {
+        let bare = bare_symbol(&item.symbol).to_string();
+        left_by_bare.entry(bare).or_default().push(item);
+    }
+    for item in h_rem.into_iter().skip(paired) {
+        let bare = bare_symbol(&item.symbol).to_string();
+        arrived_by_bare.entry(bare).or_default().push(item);
+    }
+}
+
+/// Step 3: per bare symbol across all files, pair surplus left and arrived descending.
+fn pair_moved_across_files<'a>(
+    kind: FindingKind,
+    mut left: Vec<FuncItem<'a>>,
+    mut arrived: Vec<FuncItem<'a>>,
+    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
+    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    sort_func_items(&mut left);
+    sort_func_items(&mut arrived);
+    let emit_intro = |out: &mut Vec<ComparedFinding>, h: &Finding| {
+        let failing = is_failing(FindingStatus::Introduced, None, Some(h));
+        let reason = failing.then(|| failure_reason(None, h)).flatten();
+        out.push(make_func_compared(kind, FindingStatus::Introduced, failing, None, Some(h), reason));
+    };
+
+    let paired = left.len().min(arrived.len());
+    for idx in 0..paired {
+        let (b_item, h_item) = (&left[idx], &arrived[idx]);
+        if b_item.finding.value >= h_item.finding.value {
+            let failing = is_failing(FindingStatus::Moved, Some(b_item.finding), Some(h_item.finding));
+            let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
+            out.push(make_func_compared(kind, FindingStatus::Moved, failing, Some(b_item.finding), Some(h_item.finding), reason));
+        } else {
+            emit_intro(out, h_item.finding);
+            out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
+        }
+    }
+    for h_item in arrived.into_iter().skip(paired) {
+        emit_intro(out, h_item.finding);
+    }
+    for b_item in left.into_iter().skip(paired) {
+        out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
+    }
+}
+
 fn compare_function_group(
     kind: FindingKind,
     base: &[&Finding],
@@ -562,29 +710,8 @@ fn compare_function_group(
     failure_reason: impl Fn(Option<&Finding>, &Finding) -> Option<String>,
     out: &mut Vec<ComparedFinding>,
 ) {
-    // Group by (canon_file, qualified_symbol) for Steps 1 and 2.
-    let mut base_groups: BTreeMap<(String, String), Vec<FuncItem<'_>>> = BTreeMap::new();
-    for f in base {
-        let canon = canon_path(&f.file, renames).to_string();
-        let sym = f.qualified_symbol.clone().unwrap_or_default();
-        base_groups.entry((canon, sym.clone())).or_default().push(FuncItem {
-            finding: *f,
-            symbol: sym,
-        });
-    }
-
-    let mut head_groups: BTreeMap<(String, String), Vec<FuncItem<'_>>> = BTreeMap::new();
-    for f in head {
-        let sym = f.qualified_symbol.clone().unwrap_or_default();
-        head_groups
-            .entry((f.file.clone(), sym.clone()))
-            .or_default()
-            .push(FuncItem {
-                finding: *f,
-                symbol: sym,
-            });
-    }
-
+    let mut base_groups = group_func_items(base, Some(renames));
+    let mut head_groups = group_func_items(head, None);
     let all_keys: BTreeSet<(String, String)> = base_groups
         .keys()
         .chain(head_groups.keys())
@@ -595,187 +722,21 @@ fn compare_function_group(
     let mut arrived_by_bare: BTreeMap<String, Vec<FuncItem<'_>>> = BTreeMap::new();
 
     for key in all_keys {
-        let mut b_items = base_groups.remove(&key).unwrap_or_default();
-        let mut h_items = head_groups.remove(&key).unwrap_or_default();
-
-        // Deterministic sort before Step 1
-        b_items.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.file.cmp(&b.finding.file))
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-        h_items.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-
-        // Step 1: cancel equal values in place (multiset intersection).
-        let mut h_by_val: BTreeMap<usize, Vec<FuncItem<'_>>> = BTreeMap::new();
-        for item in h_items {
-            h_by_val.entry(item.finding.value).or_default().push(item);
-        }
-
-        let mut b_rem = Vec::new();
-        for b_item in b_items {
-            let matched_h = h_by_val
-                .get_mut(&b_item.finding.value)
-                .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
-            if let Some(h_item) = matched_h {
-                let status = resolve_unchanged_status(b_item.finding, h_item.finding);
-                let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
-                out.push(make_func_compared(
-                    kind,
-                    status,
-                    failing,
-                    Some(b_item.finding),
-                    Some(h_item.finding),
-                    if failing { failure_reason(Some(b_item.finding), h_item.finding) } else { None },
-                ));
-            } else {
-                b_rem.push(b_item);
-            }
-        }
-
-        let mut h_rem: Vec<FuncItem<'_>> = Vec::new();
-        for (_, mut items) in h_by_val.into_iter().rev() {
-            h_rem.append(&mut items);
-        }
-
-        // Step 2: pair remaining items in place, descending by value.
-        b_rem.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.file.cmp(&b.finding.file))
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-        h_rem.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-
-        let paired = b_rem.len().min(h_rem.len());
-        for idx in 0..paired {
-            let b_item = &b_rem[idx];
-            let h_item = &h_rem[idx];
-            let status = if h_item.finding.value > b_item.finding.value {
-                FindingStatus::Worse
-            } else {
-                FindingStatus::Better
-            };
-            let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
-            out.push(make_func_compared(
-                kind,
-                status,
-                failing,
-                Some(b_item.finding),
-                Some(h_item.finding),
-                if failing { failure_reason(Some(b_item.finding), h_item.finding) } else { None },
-            ));
-        }
-
-        for b_item in b_rem.into_iter().skip(paired) {
-            let bare = bare_symbol(&b_item.symbol).to_string();
-            left_by_bare.entry(bare).or_default().push(b_item);
-        }
-        for h_item in h_rem.into_iter().skip(paired) {
-            let bare = bare_symbol(&h_item.symbol).to_string();
-            arrived_by_bare.entry(bare).or_default().push(h_item);
-        }
+        let b_items = base_groups.remove(&key).unwrap_or_default();
+        let h_items = head_groups.remove(&key).unwrap_or_default();
+        let (b_rem, h_rem) = cancel_unchanged_in_place(kind, b_items, h_items, &is_failing, &failure_reason, out);
+        pair_changed_in_place(kind, b_rem, h_rem, &is_failing, &failure_reason, out, &mut left_by_bare, &mut arrived_by_bare);
     }
 
-    // Step 3: per bare symbol across all files, pair surplus left and arrived descending.
     let all_bare: BTreeSet<String> = left_by_bare
         .keys()
         .chain(arrived_by_bare.keys())
         .cloned()
         .collect();
-
     for bare in all_bare {
-        let mut left = left_by_bare.remove(&bare).unwrap_or_default();
-        let mut arrived = arrived_by_bare.remove(&bare).unwrap_or_default();
-
-        left.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.file.cmp(&b.finding.file))
-                .then_with(|| a.symbol.cmp(&b.symbol))
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-        arrived.sort_by(|a, b| {
-            b.finding
-                .value
-                .cmp(&a.finding.value)
-                .then_with(|| a.finding.file.cmp(&b.finding.file))
-                .then_with(|| a.symbol.cmp(&b.symbol))
-                .then_with(|| a.finding.start_line.cmp(&b.finding.start_line))
-        });
-
-        let paired = left.len().min(arrived.len());
-        for idx in 0..paired {
-            let b_item = &left[idx];
-            let h_item = &arrived[idx];
-            if b_item.finding.value >= h_item.finding.value {
-                let status = FindingStatus::Moved;
-                let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
-                out.push(make_func_compared(
-                    kind,
-                    status,
-                    failing,
-                    Some(b_item.finding),
-                    Some(h_item.finding),
-                    if failing { failure_reason(Some(b_item.finding), h_item.finding) } else { None },
-                ));
-            } else {
-                // Left value too low to cover arrived value: arrived is introduced, left is resolved.
-                let failing = is_failing(FindingStatus::Introduced, None, Some(h_item.finding));
-                out.push(make_func_compared(
-                    kind,
-                    FindingStatus::Introduced,
-                    failing,
-                    None,
-                    Some(h_item.finding),
-                    if failing { failure_reason(None, h_item.finding) } else { None },
-                ));
-                out.push(make_func_compared(
-                    kind,
-                    FindingStatus::Resolved,
-                    false,
-                    Some(b_item.finding),
-                    None,
-                    None,
-                ));
-            }
-        }
-
-        for h_item in arrived.into_iter().skip(paired) {
-            let failing = is_failing(FindingStatus::Introduced, None, Some(h_item.finding));
-            out.push(make_func_compared(
-                kind,
-                FindingStatus::Introduced,
-                failing,
-                None,
-                Some(h_item.finding),
-                if failing { failure_reason(None, h_item.finding) } else { None },
-            ));
-        }
-        for b_item in left.into_iter().skip(paired) {
-            out.push(make_func_compared(
-                kind,
-                FindingStatus::Resolved,
-                false,
-                Some(b_item.finding),
-                None,
-                None,
-            ));
-        }
+        let left = left_by_bare.remove(&bare).unwrap_or_default();
+        let arrived = arrived_by_bare.remove(&bare).unwrap_or_default();
+        pair_moved_across_files(kind, left, arrived, &is_failing, &failure_reason, out);
     }
 }
 
@@ -915,6 +876,121 @@ fn canonicalize_cycle<'a>(
     }
 }
 
+fn make_cycle_compared(
+    status: FindingStatus,
+    failing: bool,
+    finding: &Finding,
+    base_file: Option<String>,
+    base_value: Option<usize>,
+    head_value: Option<usize>,
+    new_cycle_edges: Vec<CycleEdge>,
+    reason: Option<String>,
+) -> ComparedFinding {
+    ComparedFinding {
+        kind: FindingKind::Cycle,
+        status,
+        failing,
+        file: finding.file.clone(),
+        base_file,
+        qualified_symbol: None,
+        base_symbol: None,
+        start_line: None,
+        end_line: None,
+        base_value,
+        head_value,
+        threshold: 0,
+        cycle: finding.cycle.clone(),
+        new_cycle_edges,
+        rule_violation: None,
+        reason,
+    }
+}
+
+fn evaluate_head_cycle(
+    hc: &CanonCycle<'_>,
+    base_cycles: &[CanonCycle<'_>],
+    overlapping: &[usize],
+) -> ComparedFinding {
+    if overlapping.is_empty() {
+        let new_edges: Vec<CycleEdge> = hc.edges.iter().cloned().collect();
+        let path_desc = hc
+            .finding
+            .cycle
+            .as_ref()
+            .map(|c| c.path.join(" -> "))
+            .unwrap_or_else(|| hc.finding.file.clone());
+        return make_cycle_compared(
+            FindingStatus::Introduced,
+            true,
+            hc.finding,
+            None,
+            None,
+            Some(hc.members.len()),
+            new_edges,
+            Some(format!("new import cycle: {path_desc}")),
+        );
+    }
+
+    let mut base_union_edges: BTreeSet<&CycleEdge> = BTreeSet::new();
+    let mut base_member_count = 0usize;
+    for &bi in overlapping {
+        base_member_count += base_cycles[bi].members.len();
+        base_union_edges.extend(base_cycles[bi].edges.iter());
+    }
+
+    let new_edges: Vec<CycleEdge> = hc
+        .edges
+        .iter()
+        .filter(|e| !base_union_edges.contains(e))
+        .cloned()
+        .collect();
+
+    if !new_edges.is_empty() {
+        let edge_desc: Vec<String> = new_edges
+            .iter()
+            .map(|e| format!("{} -> {}", e.from, e.to))
+            .collect();
+        return make_cycle_compared(
+            FindingStatus::Worse,
+            true,
+            hc.finding,
+            None,
+            Some(base_member_count),
+            Some(hc.members.len()),
+            new_edges,
+            Some(format!("new edge(s) inside existing cycle group: {}", edge_desc.join(", "))),
+        );
+    }
+
+    if overlapping.len() == 1
+        && base_cycles[overlapping[0]].members == hc.members
+        && base_cycles[overlapping[0]].edges == hc.edges
+    {
+        let bc = &base_cycles[overlapping[0]];
+        return make_cycle_compared(
+            FindingStatus::Unchanged,
+            false,
+            hc.finding,
+            (bc.finding.file != hc.finding.file).then(|| bc.finding.file.clone()),
+            Some(bc.members.len()),
+            Some(hc.members.len()),
+            Vec::new(),
+            None,
+        );
+    }
+
+    make_cycle_compared(
+        FindingStatus::Better,
+        false,
+        hc.finding,
+        None,
+        Some(base_member_count),
+        Some(hc.members.len()),
+        Vec::new(),
+        None,
+    )
+}
+
 fn compare_cycles(
     base: &[&Finding],
     head: &[&Finding],
@@ -922,162 +998,36 @@ fn compare_cycles(
     out: &mut Vec<ComparedFinding>,
 ) {
     let empty_renames = BTreeMap::new();
-    let base_cycles: Vec<CanonCycle<'_>> = base
-        .iter()
-        .map(|f| canonicalize_cycle(f, renames))
-        .collect();
+    let base_cycles: Vec<CanonCycle<'_>> = base.iter().map(|f| canonicalize_cycle(f, renames)).collect();
     let head_cycles: Vec<CanonCycle<'_>> = head
         .iter()
         .map(|f| canonicalize_cycle(f, &empty_renames))
         .collect();
 
     let mut base_matched = vec![false; base_cycles.len()];
-
     for hc in &head_cycles {
-        let mut overlapping_indices = Vec::new();
+        let mut overlapping = Vec::new();
         for (bi, bc) in base_cycles.iter().enumerate() {
             if !bc.members.is_disjoint(&hc.members) {
-                overlapping_indices.push(bi);
+                overlapping.push(bi);
                 base_matched[bi] = true;
             }
         }
-
-        if overlapping_indices.is_empty() {
-            let new_edges: Vec<CycleEdge> = hc.edges.iter().cloned().collect();
-            let path_desc = hc
-                .finding
-                .cycle
-                .as_ref()
-                .map(|c| c.path.join(" -> "))
-                .unwrap_or_else(|| hc.finding.file.clone());
-            out.push(ComparedFinding {
-                kind: FindingKind::Cycle,
-                status: FindingStatus::Introduced,
-                failing: true,
-                file: hc.finding.file.clone(),
-                base_file: None,
-                qualified_symbol: None,
-                base_symbol: None,
-                start_line: None,
-                end_line: None,
-                base_value: None,
-                head_value: Some(hc.members.len()),
-                threshold: 0,
-                cycle: hc.finding.cycle.clone(),
-                new_cycle_edges: new_edges,
-                rule_violation: None,
-                reason: Some(format!("new import cycle: {path_desc}")),
-            });
-            continue;
-        }
-
-        let mut base_union_edges: BTreeSet<&CycleEdge> = BTreeSet::new();
-        let mut base_member_count = 0usize;
-        for &bi in &overlapping_indices {
-            base_member_count += base_cycles[bi].members.len();
-            for e in &base_cycles[bi].edges {
-                base_union_edges.insert(e);
-            }
-        }
-
-        let new_edges: Vec<CycleEdge> = hc
-            .edges
-            .iter()
-            .filter(|e| !base_union_edges.contains(e))
-            .cloned()
-            .collect();
-
-        if !new_edges.is_empty() {
-            let edge_desc: Vec<String> = new_edges
-                .iter()
-                .map(|e| format!("{} -> {}", e.from, e.to))
-                .collect();
-            out.push(ComparedFinding {
-                kind: FindingKind::Cycle,
-                status: FindingStatus::Worse,
-                failing: true,
-                file: hc.finding.file.clone(),
-                base_file: None,
-                qualified_symbol: None,
-                base_symbol: None,
-                start_line: None,
-                end_line: None,
-                base_value: Some(base_member_count),
-                head_value: Some(hc.members.len()),
-                threshold: 0,
-                cycle: hc.finding.cycle.clone(),
-                new_cycle_edges: new_edges,
-                rule_violation: None,
-                reason: Some(format!(
-                    "new edge(s) inside existing cycle group: {}",
-                    edge_desc.join(", ")
-                )),
-            });
-        } else if overlapping_indices.len() == 1
-            && base_cycles[overlapping_indices[0]].members == hc.members
-            && base_cycles[overlapping_indices[0]].edges == hc.edges
-        {
-            let bc = &base_cycles[overlapping_indices[0]];
-            out.push(ComparedFinding {
-                kind: FindingKind::Cycle,
-                status: FindingStatus::Unchanged,
-                failing: false,
-                file: hc.finding.file.clone(),
-                base_file: (bc.finding.file != hc.finding.file).then(|| bc.finding.file.clone()),
-                qualified_symbol: None,
-                base_symbol: None,
-                start_line: None,
-                end_line: None,
-                base_value: Some(bc.members.len()),
-                head_value: Some(hc.members.len()),
-                threshold: 0,
-                cycle: hc.finding.cycle.clone(),
-                new_cycle_edges: Vec::new(),
-                rule_violation: None,
-                reason: None,
-            });
-        } else {
-            out.push(ComparedFinding {
-                kind: FindingKind::Cycle,
-                status: FindingStatus::Better,
-                failing: false,
-                file: hc.finding.file.clone(),
-                base_file: None,
-                qualified_symbol: None,
-                base_symbol: None,
-                start_line: None,
-                end_line: None,
-                base_value: Some(base_member_count),
-                head_value: Some(hc.members.len()),
-                threshold: 0,
-                cycle: hc.finding.cycle.clone(),
-                new_cycle_edges: Vec::new(),
-                rule_violation: None,
-                reason: None,
-            });
-        }
+        out.push(evaluate_head_cycle(hc, &base_cycles, &overlapping));
     }
 
     for (bi, bc) in base_cycles.iter().enumerate() {
         if !base_matched[bi] {
-            out.push(ComparedFinding {
-                kind: FindingKind::Cycle,
-                status: FindingStatus::Resolved,
-                failing: false,
-                file: bc.finding.file.clone(),
-                base_file: None,
-                qualified_symbol: None,
-                base_symbol: None,
-                start_line: None,
-                end_line: None,
-                base_value: Some(bc.members.len()),
-                head_value: None,
-                threshold: 0,
-                cycle: bc.finding.cycle.clone(),
-                new_cycle_edges: Vec::new(),
-                rule_violation: None,
-                reason: None,
-            });
+            out.push(make_cycle_compared(
+                FindingStatus::Resolved,
+                false,
+                bc.finding,
+                None,
+                Some(bc.members.len()),
+                None,
+                Vec::new(),
+                None,
+            ));
         }
     }
 }
@@ -1121,67 +1071,49 @@ fn rule_severity(f: &Finding) -> Severity {
         .unwrap_or(Severity::Error)
 }
 
-fn compare_rule_violations(
-    base: &[&Finding],
-    head: &[&Finding],
+#[derive(Default)]
+struct PartitionedRules<'a> {
+    edges: Vec<&'a Finding>,
+    funcs: BTreeMap<String, Vec<&'a Finding>>,
+    files: Vec<&'a Finding>,
+    repo: Vec<&'a Finding>,
+}
+
+fn partition_rule_violations<'a>(items: &[&'a Finding]) -> PartitionedRules<'a> {
+    let mut part = PartitionedRules::default();
+    for &f in items {
+        match rule_shape(f) {
+            RuleShape::Edge => part.edges.push(f),
+            RuleShape::Function => part.funcs.entry(rule_name(f).to_string()).or_default().push(f),
+            RuleShape::File => part.files.push(f),
+            RuleShape::Repo => part.repo.push(f),
+        }
+    }
+    part
+}
+
+fn edge_rule_key(f: &Finding, renames: &BTreeMap<String, String>) -> RuleKey {
+    let rv = f.rule_violation.as_ref();
+    let target = rv
+        .and_then(|d| d.target_file.as_deref())
+        .map(|t| canon_path(t, renames).to_string())
+        .unwrap_or_default();
+    let reason = rv.and_then(|d| d.reason.clone()).unwrap_or_default();
+    (
+        rule_name(f).to_string(),
+        canon_path(&f.file, renames).to_string(),
+        target,
+        reason,
+    )
+}
+
+fn compare_func_rule_violations(
+    base_funcs: &mut BTreeMap<String, Vec<&Finding>>,
+    head_funcs: &mut BTreeMap<String, Vec<&Finding>>,
     renames: &BTreeMap<String, String>,
     out: &mut Vec<ComparedFinding>,
 ) {
-    let mut base_edges = Vec::new();
-    let mut head_edges = Vec::new();
-    let mut base_funcs: BTreeMap<String, Vec<&Finding>> = BTreeMap::new();
-    let mut head_funcs: BTreeMap<String, Vec<&Finding>> = BTreeMap::new();
-    let mut base_files = Vec::new();
-    let mut head_files = Vec::new();
-    let mut base_repo = Vec::new();
-    let mut head_repo = Vec::new();
-
-    for &f in base {
-        match rule_shape(f) {
-            RuleShape::Edge => base_edges.push(f),
-            RuleShape::Function => base_funcs.entry(rule_name(f).to_string()).or_default().push(f),
-            RuleShape::File => base_files.push(f),
-            RuleShape::Repo => base_repo.push(f),
-        }
-    }
-    for &f in head {
-        match rule_shape(f) {
-            RuleShape::Edge => head_edges.push(f),
-            RuleShape::Function => head_funcs.entry(rule_name(f).to_string()).or_default().push(f),
-            RuleShape::File => head_files.push(f),
-            RuleShape::Repo => head_repo.push(f),
-        }
-    }
-
-    // 1. Edge rules (boundary, layer_direction)
-    compare_keyed_rule_violations(
-        &base_edges,
-        &head_edges,
-        |f, r| {
-            let rv = f.rule_violation.as_ref();
-            let target = rv
-                .and_then(|d| d.target_file.as_deref())
-                .map(|t| canon_path(t, r).to_string())
-                .unwrap_or_default();
-            let reason = rv.and_then(|d| d.reason.clone()).unwrap_or_default();
-            (
-                rule_name(f).to_string(),
-                canon_path(&f.file, r).to_string(),
-                target,
-                reason,
-            )
-        },
-        renames,
-        false,
-        out,
-    );
-
-    // 2. Per-function rules (max_cc, max_cog, max_fn_lines, language.*.max_*)
-    let func_rules: BTreeSet<String> = base_funcs
-        .keys()
-        .chain(head_funcs.keys())
-        .cloned()
-        .collect();
+    let func_rules: BTreeSet<String> = base_funcs.keys().chain(head_funcs.keys()).cloned().collect();
     for rule in func_rules {
         let bf = base_funcs.remove(&rule).unwrap_or_default();
         let hf = head_funcs.remove(&rule).unwrap_or_default();
@@ -1205,36 +1137,31 @@ fn compare_rule_violations(
             out,
         );
     }
+}
 
-    // 3. Per-file rules (max_file_lines, no_god_files, language.*.*)
+fn compare_rule_violations(
+    base: &[&Finding],
+    head: &[&Finding],
+    renames: &BTreeMap<String, String>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    let mut b = partition_rule_violations(base);
+    let mut h = partition_rule_violations(head);
+
+    compare_keyed_rule_violations(&b.edges, &h.edges, edge_rule_key, renames, false, out);
+    compare_func_rule_violations(&mut b.funcs, &mut h.funcs, renames, out);
     compare_keyed_rule_violations(
-        &base_files,
-        &head_files,
-        |f, r| {
-            (
-                rule_name(f).to_string(),
-                canon_path(&f.file, r).to_string(),
-                String::new(),
-                String::new(),
-            )
-        },
+        &b.files,
+        &h.files,
+        |f, r| (rule_name(f).to_string(), canon_path(&f.file, r).to_string(), String::new(), String::new()),
         renames,
         true,
         out,
     );
-
-    // 4. Repo-wide scalar rules (min_*, max_coupling_score, max_cycles, max_upward_violations)
     compare_keyed_rule_violations(
-        &base_repo,
-        &head_repo,
-        |f, _| {
-            (
-                rule_name(f).to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-            )
-        },
+        &b.repo,
+        &h.repo,
+        |f, _| (rule_name(f).to_string(), String::new(), String::new(), String::new()),
         renames,
         true,
         out,
@@ -1242,6 +1169,52 @@ fn compare_rule_violations(
 }
 
 type RuleKey = (String, String, String, String);
+
+fn classify_existing_rule_pair(b: &Finding, h: &Finding, compare_values: bool) -> (FindingStatus, bool) {
+    let sev_upgraded = rule_severity(b) == Severity::Warning && rule_severity(h) == Severity::Error;
+    let sev_downgraded = rule_severity(b) == Severity::Error && rule_severity(h) == Severity::Warning;
+    if sev_upgraded {
+        return (FindingStatus::Worse, true);
+    }
+    if sev_downgraded {
+        return (FindingStatus::Better, false);
+    }
+    if compare_values && h.value != b.value {
+        let higher_is_better = rule_name(h).starts_with("min_");
+        let got_worse = if higher_is_better { h.value < b.value } else { h.value > b.value };
+        return (if got_worse { FindingStatus::Worse } else { FindingStatus::Better }, false);
+    }
+    (FindingStatus::Unchanged, false)
+}
+
+fn make_rule_compared(
+    status: FindingStatus,
+    failing: bool,
+    primary: &Finding,
+    base_file: Option<String>,
+    base_value: Option<usize>,
+    head_value: Option<usize>,
+    reason: Option<String>,
+) -> ComparedFinding {
+    ComparedFinding {
+        kind: FindingKind::RuleViolation,
+        status,
+        failing,
+        file: primary.file.clone(),
+        base_file,
+        qualified_symbol: primary.qualified_symbol.clone(),
+        base_symbol: None,
+        start_line: primary.start_line,
+        end_line: primary.end_line,
+        base_value,
+        head_value,
+        threshold: primary.threshold,
+        cycle: None,
+        new_cycle_edges: Vec::new(),
+        rule_violation: primary.rule_violation.clone(),
+        reason,
+    }
+}
 
 fn compare_keyed_rule_violations(
     base: &[&Finding],
@@ -1251,120 +1224,36 @@ fn compare_keyed_rule_violations(
     compare_values: bool,
     out: &mut Vec<ComparedFinding>,
 ) {
-    let empty_renames = BTreeMap::new();
-    let mut base_map: BTreeMap<RuleKey, &Finding> = BTreeMap::new();
-    for &f in base {
-        base_map.insert(key_fn(f, renames), f);
-    }
-    let mut head_map: BTreeMap<RuleKey, &Finding> = BTreeMap::new();
-    for &f in head {
-        head_map.insert(key_fn(f, &empty_renames), f);
-    }
-
+    let empty = BTreeMap::new();
+    let base_map: BTreeMap<RuleKey, &Finding> = base.iter().map(|&f| (key_fn(f, renames), f)).collect();
+    let head_map: BTreeMap<RuleKey, &Finding> = head.iter().map(|&f| (key_fn(f, &empty), f)).collect();
     let all_keys: BTreeSet<RuleKey> = base_map.keys().chain(head_map.keys()).cloned().collect();
+
     for key in all_keys {
         match (base_map.get(&key), head_map.get(&key)) {
             (None, Some(&h)) => {
                 let failing = rule_severity(h) == Severity::Error;
-                let reason = h.rule_violation.as_ref().map(|rv| {
-                    if failing {
-                        format!("new rules.toml violation [{}]: {}", rv.rule, rv.message)
-                    } else {
-                        format!("new rules.toml warning [{}]: {}", rv.rule, rv.message)
-                    }
-                });
-                out.push(ComparedFinding {
-                    kind: FindingKind::RuleViolation,
-                    status: FindingStatus::Introduced,
-                    failing,
-                    file: h.file.clone(),
-                    base_file: None,
-                    qualified_symbol: h.qualified_symbol.clone(),
-                    base_symbol: None,
-                    start_line: h.start_line,
-                    end_line: h.end_line,
-                    base_value: None,
-                    head_value: Some(h.value),
-                    threshold: h.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: h.rule_violation.clone(),
-                    reason,
-                });
+                let tag = if failing { "violation" } else { "warning" };
+                let reason = h.rule_violation.as_ref().map(|rv| format!("new rules.toml {tag} [{}]: {}", rv.rule, rv.message));
+                out.push(make_rule_compared(FindingStatus::Introduced, failing, h, None, None, Some(h.value), reason));
             }
             (Some(&b), None) => {
-                out.push(ComparedFinding {
-                    kind: FindingKind::RuleViolation,
-                    status: FindingStatus::Resolved,
-                    failing: false,
-                    file: b.file.clone(),
-                    base_file: None,
-                    qualified_symbol: b.qualified_symbol.clone(),
-                    base_symbol: None,
-                    start_line: b.start_line,
-                    end_line: b.end_line,
-                    base_value: Some(b.value),
-                    head_value: None,
-                    threshold: b.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: b.rule_violation.clone(),
-                    reason: None,
-                });
+                out.push(make_rule_compared(FindingStatus::Resolved, false, b, None, Some(b.value), None, None));
             }
             (Some(&b), Some(&h)) => {
-                let sev_upgraded =
-                    rule_severity(b) == Severity::Warning && rule_severity(h) == Severity::Error;
-                let sev_downgraded =
-                    rule_severity(b) == Severity::Error && rule_severity(h) == Severity::Warning;
-                let status = if sev_upgraded {
-                    FindingStatus::Worse
-                } else if sev_downgraded {
-                    FindingStatus::Better
-                } else if compare_values && h.value != b.value {
-                    let higher_is_better = rule_name(h).starts_with("min_");
-                    let got_worse = if higher_is_better {
-                        h.value < b.value
-                    } else {
-                        h.value > b.value
-                    };
-                    if got_worse {
-                        FindingStatus::Worse
-                    } else {
-                        FindingStatus::Better
-                    }
-                } else {
-                    FindingStatus::Unchanged
-                };
-                let failing = sev_upgraded;
-                let reason = if failing {
-                    h.rule_violation.as_ref().map(|rv| {
-                        format!(
-                            "rules.toml violation upgraded to error [{}]: {}",
-                            rv.rule, rv.message
-                        )
-                    })
-                } else {
-                    None
-                };
-                out.push(ComparedFinding {
-                    kind: FindingKind::RuleViolation,
+                let (status, failing) = classify_existing_rule_pair(b, h, compare_values);
+                let reason = failing
+                    .then(|| h.rule_violation.as_ref().map(|rv| format!("rules.toml violation upgraded to error [{}]: {}", rv.rule, rv.message)))
+                    .flatten();
+                out.push(make_rule_compared(
                     status,
                     failing,
-                    file: h.file.clone(),
-                    base_file: (b.file != h.file).then(|| b.file.clone()),
-                    qualified_symbol: h.qualified_symbol.clone(),
-                    base_symbol: None,
-                    start_line: h.start_line,
-                    end_line: h.end_line,
-                    base_value: Some(b.value),
-                    head_value: Some(h.value),
-                    threshold: h.threshold,
-                    cycle: None,
-                    new_cycle_edges: Vec::new(),
-                    rule_violation: h.rule_violation.clone(),
+                    h,
+                    (b.file != h.file).then(|| b.file.clone()),
+                    Some(b.value),
+                    Some(h.value),
                     reason,
-                });
+                ));
             }
             (None, None) => {}
         }
@@ -1417,159 +1306,89 @@ fn fmt_float_delta(before: f64, after: f64) -> String {
     }
 }
 
-fn format_finding_line(item: &ComparedFinding) -> String {
-    match item.kind {
-        FindingKind::Cycle => {
-            if !item.new_cycle_edges.is_empty() && item.status == FindingStatus::Worse {
-                let edges: Vec<String> = item
-                    .new_cycle_edges
-                    .iter()
-                    .map(|e| format!("{} -> {}", e.from, e.to))
-                    .collect();
-                format!(
-                    "cycle ({}): new edge(s) inside cycle group: {}",
-                    item.status.as_str(),
-                    edges.join(", ")
-                )
-            } else {
-                let path = item
-                    .cycle
-                    .as_ref()
-                    .map(|c| c.path.join(" -> "))
-                    .unwrap_or_else(|| item.file.clone());
-                format!("cycle ({}): {}", item.status.as_str(), path)
-            }
-        }
-        FindingKind::RuleViolation => {
-            if let Some(ref rv) = item.rule_violation {
-                format!(
-                    "rule [{}] ({}, {:?}): {}",
-                    rv.rule,
-                    item.status.as_str(),
-                    rv.severity,
-                    rv.message
-                )
-            } else {
-                format!("rule ({}): {}", item.status.as_str(), item.file)
-            }
-        }
-        FindingKind::GodFile | FindingKind::Hotspot | FindingKind::LargeFile => {
-            let label = match item.kind {
-                FindingKind::GodFile => "god_file",
-                FindingKind::Hotspot => "hotspot",
-                FindingKind::LargeFile => "large_file",
-                _ => "file",
-            };
-            match (item.base_value, item.head_value) {
-                (None, Some(hv)) => format!("{label} ({}): {} ({})", item.status.as_str(), item.file, hv),
-                (Some(bv), None) => format!("{label} ({}): {} (was {})", item.status.as_str(), item.file, bv),
-                (Some(bv), Some(hv)) => {
-                    format!("{label} ({}): {} ({} -> {})", item.status.as_str(), item.file, bv, hv)
-                }
-                (None, None) => format!("{label} ({}): {}", item.status.as_str(), item.file),
-            }
-        }
-        FindingKind::ComplexFunction
-        | FindingKind::LongFunction
-        | FindingKind::CogComplexFunction
-        | FindingKind::HighParamFunction => {
-            let (kind_label, metric) = match item.kind {
-                FindingKind::ComplexFunction => ("complex_function", "cc"),
-                FindingKind::LongFunction => ("long_function", "lines"),
-                FindingKind::CogComplexFunction => ("cog_complex_function", "cog"),
-                FindingKind::HighParamFunction => ("high_param_function", "params"),
-                _ => ("function", "val"),
-            };
-            let sym = item.qualified_symbol.as_deref().unwrap_or("<anon>");
-            match (item.status, item.base_value, item.head_value) {
-                (FindingStatus::Moved, Some(bv), Some(hv)) => {
-                    let from_file = item.base_file.as_deref().unwrap_or(&item.file);
-                    let from_sym = item.base_symbol.as_deref().unwrap_or(sym);
-                    format!(
-                        "{kind_label} (moved): {from_file}::{from_sym} ({metric}={bv}) -> {}::{sym} ({metric}={hv})",
-                        item.file
-                    )
-                }
-                (_, None, Some(hv)) => format!(
-                    "{kind_label} ({}): {}::{sym} ({metric}={hv}, threshold={})",
-                    item.status.as_str(),
-                    item.file,
-                    item.threshold
-                ),
-                (_, Some(bv), None) => format!(
-                    "{kind_label} ({}): {}::{sym} (was {metric}={bv})",
-                    item.status.as_str(),
-                    item.file
-                ),
-                (_, Some(bv), Some(hv)) => format!(
-                    "{kind_label} ({}): {}::{sym} ({metric}={bv} -> {hv})",
-                    item.status.as_str(),
-                    item.file
-                ),
-                (_, None, None) => {
-                    format!("{kind_label} ({}): {}::{sym}", item.status.as_str(), item.file)
-                }
-            }
-        }
+fn format_cycle_line(item: &ComparedFinding) -> String {
+    if !item.new_cycle_edges.is_empty() && item.status == FindingStatus::Worse {
+        let edges: Vec<String> = item
+            .new_cycle_edges
+            .iter()
+            .map(|e| format!("{} -> {}", e.from, e.to))
+            .collect();
+        return format!(
+            "cycle ({}): new edge(s) inside cycle group: {}",
+            item.status.as_str(),
+            edges.join(", ")
+        );
+    }
+    let path = item
+        .cycle
+        .as_ref()
+        .map(|c| c.path.join(" -> "))
+        .unwrap_or_else(|| item.file.clone());
+    format!("cycle ({}): {}", item.status.as_str(), path)
+}
+
+fn format_file_line(item: &ComparedFinding) -> String {
+    let label = match item.kind {
+        FindingKind::GodFile => "god_file",
+        FindingKind::Hotspot => "hotspot",
+        _ => "large_file",
+    };
+    match (item.base_value, item.head_value) {
+        (None, Some(hv)) => format!("{label} ({}): {} ({hv})", item.status.as_str(), item.file),
+        (Some(bv), None) => format!("{label} ({}): {} (was {bv})", item.status.as_str(), item.file),
+        (Some(bv), Some(hv)) => format!("{label} ({}): {} ({bv} -> {hv})", item.status.as_str(), item.file),
+        (None, None) => format!("{label} ({}): {}", item.status.as_str(), item.file),
     }
 }
 
-/// Format a `CompareReport` as concise human-readable text.
-pub fn format_compare_text(report: &CompareReport) -> String {
-    let mut lines = Vec::new();
-    for notice in &report.notices {
-        lines.push(format!("Note: {notice}"));
+fn format_func_line(item: &ComparedFinding) -> String {
+    let (kind_label, metric) = match item.kind {
+        FindingKind::ComplexFunction => ("complex_function", "cc"),
+        FindingKind::LongFunction => ("long_function", "lines"),
+        FindingKind::CogComplexFunction => ("cog_complex_function", "cog"),
+        _ => ("high_param_function", "params"),
+    };
+    let sym = item.qualified_symbol.as_deref().unwrap_or("<anon>");
+    match (item.status, item.base_value, item.head_value) {
+        (FindingStatus::Moved, Some(bv), Some(hv)) => {
+            let from_file = item.base_file.as_deref().unwrap_or(&item.file);
+            let from_sym = item.base_symbol.as_deref().unwrap_or(sym);
+            format!("{kind_label} (moved): {from_file}::{from_sym} ({metric}={bv}) -> {}::{sym} ({metric}={hv})", item.file)
+        }
+        (_, None, Some(hv)) => format!("{kind_label} ({}): {}::{sym} ({metric}={hv}, threshold={})", item.status.as_str(), item.file, item.threshold),
+        (_, Some(bv), None) => format!("{kind_label} ({}): {}::{sym} (was {metric}={bv})", item.status.as_str(), item.file),
+        (_, Some(bv), Some(hv)) => format!("{kind_label} ({}): {}::{sym} ({metric}={bv} -> {hv})", item.status.as_str(), item.file),
+        (_, None, None) => format!("{kind_label} ({}): {}::{sym}", item.status.as_str(), item.file),
     }
-    if !report.notices.is_empty() {
-        lines.push(String::new());
+}
+
+fn format_finding_line(item: &ComparedFinding) -> String {
+    match item.kind {
+        FindingKind::Cycle => format_cycle_line(item),
+        FindingKind::RuleViolation => match &item.rule_violation {
+            Some(rv) => format!("rule [{}] ({}, {:?}): {}", rv.rule, item.status.as_str(), rv.severity, rv.message),
+            None => format!("rule ({}): {}", item.status.as_str(), item.file),
+        },
+        FindingKind::GodFile | FindingKind::Hotspot | FindingKind::LargeFile => format_file_line(item),
+        FindingKind::ComplexFunction
+        | FindingKind::LongFunction
+        | FindingKind::CogComplexFunction
+        | FindingKind::HighParamFunction => format_func_line(item),
     }
+}
 
-    let verdict = if report.passed { "PASS" } else { "FAIL" };
-    lines.push(format!("sentrux compare: {verdict}"));
-    lines.push(format!(
-        "Comparing {} -> {}",
-        report.base_label, report.head_label
-    ));
-    lines.push(String::new());
-
-    let b = &report.base_summary;
-    let h = &report.head_summary;
-    lines.push(format!(
-        "Complex fns:  {} -> {} ({})",
-        b.complex_function_count,
-        h.complex_function_count,
-        fmt_int_delta(b.complex_function_count, h.complex_function_count)
-    ));
-    lines.push(format!(
-        "Cog fns:      {} -> {} ({})",
-        b.cog_complex_function_count,
-        h.cog_complex_function_count,
-        fmt_int_delta(b.cog_complex_function_count, h.cog_complex_function_count)
-    ));
-    lines.push(format!(
-        "Long fns:     {} -> {} ({})",
-        b.long_function_count,
-        h.long_function_count,
-        fmt_int_delta(b.long_function_count, h.long_function_count)
-    ));
-    lines.push(format!(
-        "God files:    {} -> {} ({})",
-        b.god_file_count,
-        h.god_file_count,
-        fmt_int_delta(b.god_file_count, h.god_file_count)
-    ));
-    lines.push(format!(
-        "Cycles:       {} -> {} ({})",
-        b.cycle_count,
-        h.cycle_count,
-        fmt_int_delta(b.cycle_count, h.cycle_count)
-    ));
-    lines.push(format!(
-        "Hotspots:     {} -> {} ({})",
-        b.hotspot_count,
-        h.hotspot_count,
-        fmt_int_delta(b.hotspot_count, h.hotspot_count)
-    ));
+fn push_compare_summary_lines(lines: &mut Vec<String>, b: &AdviceSummary, h: &AdviceSummary) {
+    let rows = [
+        ("Complex fns: ", b.complex_function_count, h.complex_function_count),
+        ("Cog fns:     ", b.cog_complex_function_count, h.cog_complex_function_count),
+        ("Long fns:    ", b.long_function_count, h.long_function_count),
+        ("God files:   ", b.god_file_count, h.god_file_count),
+        ("Cycles:      ", b.cycle_count, h.cycle_count),
+        ("Hotspots:    ", b.hotspot_count, h.hotspot_count),
+    ];
+    for (label, bv, hv) in rows {
+        lines.push(format!("{label} {bv} -> {hv} ({})", fmt_int_delta(bv, hv)));
+    }
     lines.push(format!(
         "Quality:      {} -> {} ({})",
         b.quality_signal,
@@ -1582,6 +1401,22 @@ pub fn format_compare_text(report: &CompareReport) -> String {
         h.coupling_score,
         fmt_float_delta(b.coupling_score, h.coupling_score)
     ));
+}
+
+/// Format a `CompareReport` as concise human-readable text.
+pub fn format_compare_text(report: &CompareReport) -> String {
+    let mut lines = Vec::new();
+    for notice in &report.notices {
+        lines.push(format!("Note: {notice}"));
+    }
+    if !report.notices.is_empty() {
+        lines.push(String::new());
+    }
+    let verdict = if report.passed { "PASS" } else { "FAIL" };
+    lines.push(format!("sentrux compare: {verdict}"));
+    lines.push(format!("Comparing {} -> {}", report.base_label, report.head_label));
+    lines.push(String::new());
+    push_compare_summary_lines(&mut lines, &report.base_summary, &report.head_summary);
 
     if !report.failures.is_empty() {
         lines.push(String::new());

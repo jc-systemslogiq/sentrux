@@ -226,14 +226,10 @@ max_cog = 8
 // 2. Composite god files, entry points, and `[roles] composition_roots`
 // ---------------------------------------------------------------------------
 
-#[test]
-fn composite_god_file_entry_points_and_composition_roots() {
-    let repo = TempRepo::new("god-files");
+fn build_god_files_fixture(label: &str) -> TempRepo {
+    let repo = TempRepo::new(label);
     let imports = write_fanout_deps(&repo, 18);
-    let mut sum_expr = String::from("0");
-    for i in 0..18 {
-        sum_expr.push_str(&format!(" + d{i}"));
-    }
+    let sum_expr = (0..18).map(|i| format!("d{i}")).collect::<Vec<_>>().join(" + ");
 
     // 1. Small & simple file with fan-out 18 (<= 300 lines, CC <= 15) -> NOT a god file.
     repo.write(
@@ -301,7 +297,12 @@ reason = "wire must not depend directly on d0"
 "#,
     );
     repo.init_git();
+    repo
+}
 
+#[test]
+fn composite_god_file_entry_points_and_composition_roots() {
+    let repo = build_god_files_fixture("god-files");
     let path = repo.path().to_str().unwrap();
 
     // Verify debt JSON sees ONLY src/large_hub.ts as a god file.
@@ -348,8 +349,7 @@ reason = "wire must not depend directly on d0"
 // 3. `sentrux compare-reports`: pure report diff, validation, renames, failures
 // ---------------------------------------------------------------------------
 
-#[test]
-fn compare_reports_validates_metadata_and_handles_renames_and_exit_codes() {
+fn build_compare_reports_pair() -> (TempRepo, PathBuf, PathBuf, PathBuf, Vec<u8>) {
     let base_repo = TempRepo::new("cr-base");
     base_repo.write("src/old_name.ts", &ts_complex_func("heavy", 18));
     base_repo.write("src/a.ts", "import { b } from './b';\nexport const a = () => b();\n");
@@ -358,9 +358,7 @@ fn compare_reports_validates_metadata_and_handles_renames_and_exit_codes() {
     base_repo.init_git();
 
     let head_repo = TempRepo::new("cr-head");
-    // Renamed file, same CC (19) -> passes with rename map.
     head_repo.write("src/new_name.ts", &ts_complex_func("heavy", 18));
-    // Existing 3-file cycle gains a shortcut edge a -> c!
     head_repo.write(
         "src/a.ts",
         "import { b } from './b';\nimport { c } from './c';\nexport const a = () => b() + c();\n",
@@ -389,9 +387,15 @@ fn compare_reports_validates_metadata_and_handles_renames_and_exit_codes() {
     fs::write(&base_file, &base_json_out.stdout).unwrap();
     fs::write(&head_file, &head_json_out.stdout).unwrap();
     fs::write(&renames_file, "R100\tsrc/old_name.ts\tsrc/new_name.ts\n").unwrap();
+    (scratch, base_file, head_file, renames_file, head_json_out.stdout)
+}
 
-    // 1. Fails with exit 1 specifically due to new edge a -> c inside existing cycle group;
-    //    renamed complex function passes without failing.
+#[test]
+fn compare_reports_handles_renames_and_new_cycle_edge_exit_code_1() {
+    let (_scratch, base_file, head_file, renames_file, _head_raw) = build_compare_reports_pair();
+
+    // Fails with exit 1 specifically due to new edge a -> c inside existing cycle group;
+    // renamed complex function passes without failing.
     let cmp_out = run_sentrux(
         &[
             "compare-reports",
@@ -415,64 +419,50 @@ fn compare_reports_validates_metadata_and_handles_renames_and_exit_codes() {
         cmp_json["failures"][0]["new_cycle_edges"],
         serde_json::json!([{"from": "src/a.ts", "to": "src/c.ts"}])
     );
+}
 
-    // 2. Refuses mismatched analyzer_commit with exit code 2.
-    let mut bad_commit: Value = serde_json::from_slice(&head_json_out.stdout).unwrap();
-    bad_commit["analyzer_commit"] = Value::String("different-sha".into());
-    let bad_commit_file = scratch.path().join("bad_commit.json");
-    fs::write(&bad_commit_file, serde_json::to_vec(&bad_commit).unwrap()).unwrap();
-    let out = run_sentrux(
-        &[
-            "compare-reports",
-            base_file.to_str().unwrap(),
-            bad_commit_file.to_str().unwrap(),
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("analyzer commits"),
-        "expected analyzer commit mismatch message: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+#[test]
+fn compare_reports_refuses_mismatched_metadata_with_exit_code_2() {
+    let (scratch, base_file, _head_file, _renames_file, head_raw) = build_compare_reports_pair();
 
-    // 3. Refuses mismatched schema_version with exit code 2.
-    let mut bad_schema: Value = serde_json::from_slice(&head_json_out.stdout).unwrap();
-    bad_schema["schema_version"] = Value::from(99);
-    let bad_schema_file = scratch.path().join("bad_schema.json");
-    fs::write(&bad_schema_file, serde_json::to_vec(&bad_schema).unwrap()).unwrap();
-    let out = run_sentrux(
-        &[
-            "compare-reports",
-            base_file.to_str().unwrap(),
-            bad_schema_file.to_str().unwrap(),
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(2));
+    let cases: [(&str, &str, Value, &str); 3] = [
+        (
+            "bad_commit.json",
+            "analyzer_commit",
+            Value::String("different-sha".into()),
+            "analyzer commits",
+        ),
+        ("bad_schema.json", "schema_version", Value::from(99), "schema"),
+        (
+            "bad_excludes.json",
+            "excludes",
+            serde_json::json!(["vendor/"]),
+            "exclude lists",
+        ),
+    ];
 
-    // 4. Refuses mismatched excludes with exit code 2.
-    let mut bad_excludes: Value = serde_json::from_slice(&head_json_out.stdout).unwrap();
-    bad_excludes["excludes"] = serde_json::json!(["vendor/"]);
-    let bad_excludes_file = scratch.path().join("bad_excludes.json");
-    fs::write(&bad_excludes_file, serde_json::to_vec(&bad_excludes).unwrap()).unwrap();
-    let out = run_sentrux(
-        &[
-            "compare-reports",
-            base_file.to_str().unwrap(),
-            bad_excludes_file.to_str().unwrap(),
-        ],
-        None,
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("exclude lists"),
-        "expected exclude mismatch message: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    for (filename, field, value, expected_err) in cases {
+        let mut mutated: Value = serde_json::from_slice(&head_raw).unwrap();
+        mutated[field] = value;
+        let path = scratch.path().join(filename);
+        fs::write(&path, serde_json::to_vec(&mutated).unwrap()).unwrap();
+
+        let out = run_sentrux(
+            &[
+                "compare-reports",
+                base_file.to_str().unwrap(),
+                path.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {field}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected `{expected_err}` in stderr for {field}: {stderr}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,18 +722,28 @@ fn compare_exit_code_2_on_bad_ref_or_non_git_dir() {
         &[],
     );
     assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("git repository"),
+        "expected git repository error message, got: {stderr}"
+    );
 
     let repo = TempRepo::new("bad-ref");
     repo.write("src/a.ts", "export const a = 1;\n");
     repo.init_git();
     let out = run_sentrux(&["compare", "--base", "nonexistent-ref"], Some(repo.path()), &[]);
     assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("nonexistent-ref"),
+        "expected bad ref error message, got: {stderr}"
+    );
 }
 
 #[test]
-fn compare_fails_on_merged_cycles_new_god_file_replacement_and_new_rules_violations() {
-    // 1. Merging two 2-cycles into one 4-cycle reduces cycle_count (2 -> 1),
-    //    yet MUST fail because new bridging edges were added inside the cycle group.
+fn compare_fails_on_merged_cycles() {
+    // Merging two 2-cycles into one 4-cycle reduces cycle_count (2 -> 1),
+    // yet MUST fail because new bridging edges were added inside the cycle group.
     let cyc = TempRepo::new("merge-cycles");
     cyc.write("src/a.ts", "import { b } from './b';\nexport const a = () => b();\n");
     cyc.write("src/b.ts", "import { a } from './a';\nexport const b = () => a();\n");
@@ -772,9 +772,12 @@ fn compare_fails_on_merged_cycles_new_god_file_replacement_and_new_rules_violati
     assert_eq!(cyc_json["head_summary"]["cycle_count"], 1);
     assert_eq!(cyc_json["failures"][0]["kind"], "cycle");
     assert_eq!(cyc_json["failures"][0]["status"], "worse");
+}
 
-    // 2. Replacing one god file with a genuinely distinct brand-new god file (not a git rename)
-    //    keeps count (1 -> 1), yet MUST fail because a new god file was introduced.
+#[test]
+fn compare_fails_on_new_god_file_replacement() {
+    // Replacing one god file with a genuinely distinct brand-new god file (not a git rename)
+    // keeps count (1 -> 1), yet MUST fail because a new god file was introduced.
     let gf = TempRepo::new("god-replacement");
     let imports = write_fanout_deps(&gf, 18);
     let old_padding = (0..310)
@@ -801,9 +804,10 @@ fn compare_fails_on_merged_cycles_new_god_file_replacement_and_new_rules_violati
     assert_eq!(gf_json["failures"][0]["kind"], "god_file");
     assert_eq!(gf_json["failures"][0]["file"], "src/new_god.ts");
     assert_eq!(gf_json["failures"][0]["status"], "introduced");
+}
 
-    // 3. New boundary and max_cog rules.toml violations fail; moving a complex function
-    //    to another file with equal/lower CC passes; worsening in place fails.
+#[test]
+fn compare_allows_moved_complex_fn_and_fails_on_new_rules_violations() {
     let mv = TempRepo::new("move-and-rules");
     mv.write("src/a.ts", &ts_complex_func("sharedWork", 18));
     mv.write("src/b.ts", &ts_complex_func("stayWork", 17));

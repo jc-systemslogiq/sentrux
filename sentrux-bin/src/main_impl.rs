@@ -347,71 +347,103 @@ pub fn run() -> eframe::Result<()> {
     let show_unresolved = cli.unresolved_internal;
 
     match cli.command {
-        Some(Command::Check { path, format }) => {
-            std::process::exit(run_check(&path, format, &scan_options, show_unresolved));
-        }
-        Some(Command::Gate { save, path }) => {
-            std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
-        }
-        Some(Command::Compare { base, target, path, format }) => {
-            std::process::exit(run_compare(base, target, &path, format, cli.tracked_only));
-        }
-        Some(Command::CompareReports { base, head, renames, format }) => {
-            std::process::exit(run_compare_reports(&base, &head, renames.as_deref(), format));
-        }
-        Some(Command::Debt { path, limit, format }) => {
-            std::process::exit(run_debt(&path, limit, format, &scan_options, show_unresolved));
-        }
-        Some(Command::Diagnostics { path, limit, format }) => {
-            std::process::exit(run_diagnostics(&path, limit, format, &scan_options, show_unresolved));
-        }
-        Some(Command::FileDetail { path, file, format }) => {
-            std::process::exit(run_file_detail(&path, &file, format, &scan_options, show_unresolved));
-        }
-        Some(Command::WhatIf { path, remove_edge, remove_file, move_file, break_cycle, format }) => {
-            std::process::exit(run_what_if(
-                &path,
-                remove_edge,
-                remove_file,
-                move_file,
-                break_cycle,
-                format,
-                &scan_options,
-                show_unresolved,
-            ));
-        }
-        Some(Command::Mcp) => {
-            app::mcp_server::run_mcp_server(None);
-            Ok(())
-        }
-        Some(Command::Plugin { action }) => {
-            run_plugin(action);
-            Ok(())
-        }
-        Some(Command::Analytics { action }) => {
-            run_analytics(action);
-            Ok(())
-        }
-        Some(Command::Login) => {
-            run_login();
-            Ok(())
-        }
-        Some(Command::Pro { action }) => {
-            run_pro(action);
-            Ok(())
-        }
-        Some(Command::Scan { path }) => {
-            if show_unresolved {
-                std::process::exit(run_unresolved_internal(path.as_deref().unwrap_or("."), &scan_options));
-            }
-            run_gui(path)
-        }
+        Some(cmd) => dispatch_command(cmd, &scan_options, show_unresolved),
         None => {
             if show_unresolved {
-                std::process::exit(run_unresolved_internal(cli.path.as_deref().unwrap_or("."), &scan_options));
+                std::process::exit(run_unresolved_internal(
+                    cli.path.as_deref().unwrap_or("."),
+                    &scan_options,
+                ));
             }
             run_gui(cli.path)
         }
+    }
+}
+
+fn dispatch_command(
+    command: Command,
+    scan_options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> eframe::Result<()> {
+    match command {
+        Command::Mcp => {
+            app::mcp_server::run_mcp_server(None);
+            Ok(())
+        }
+        Command::Plugin { action } => {
+            run_plugin(action);
+            Ok(())
+        }
+        Command::Analytics { action } => {
+            run_analytics(action);
+            Ok(())
+        }
+        Command::Login => {
+            run_login();
+            Ok(())
+        }
+        Command::Pro { action } => {
+            run_pro(action);
+            Ok(())
+        }
+        Command::Scan { path } => {
+            if show_unresolved {
+                std::process::exit(run_unresolved_internal(
+                    path.as_deref().unwrap_or("."),
+                    scan_options,
+                ));
+            }
+            run_gui(path)
+        }
+        other => std::process::exit(dispatch_analysis_command(
+            other,
+            scan_options,
+            show_unresolved,
+        )),
+    }
+}
+
+fn dispatch_analysis_command(
+    command: Command,
+    scan_options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
+    match command {
+        Command::Check { path, format } => run_check(&path, format, scan_options, show_unresolved),
+        Command::Gate { save, path } => run_gate(&path, save, scan_options, show_unresolved),
+        Command::Compare { base, target, path, format } => {
+            run_compare(base, target, &path, format, scan_options.tracked_only)
+        }
+        Command::CompareReports { base, head, renames, format } => {
+            run_compare_reports(&base, &head, renames.as_deref(), format)
+        }
+        Command::Debt { path, limit, format } => {
+            run_debt(&path, limit, format, scan_options, show_unresolved)
+        }
+        Command::Diagnostics { path, limit, format } => {
+            run_diagnostics(&path, limit, format, scan_options, show_unresolved)
+        }
+        Command::FileDetail { path, file, format } => {
+            run_file_detail(&path, &file, format, scan_options, show_unresolved)
+        }
+        Command::WhatIf {
+            path,
+            remove_edge,
+            remove_file,
+            move_file,
+            break_cycle,
+            format,
+        } => run_what_if(
+            &path,
+            remove_edge,
+            remove_file,
+            move_file,
+            break_cycle,
+            format,
+            scan_options,
+            show_unresolved,
+        ),
+        _ => unreachable!("handled in dispatch_command"),
     }
 }
 
@@ -866,36 +898,43 @@ fn print_check_results(
 // Debt
 // ---------------------------------------------------------------------------
 
-/// Print advisory refactoring targets from the same scan data used by check/gate.
-/// Text output warns on coverage problems and still prints; JSON fails closed.
-fn run_debt(
+struct CliAdviceContext {
+    result: analysis::scanner::ScanResult,
+    health: metrics::HealthReport,
+    arch_report: metrics::arch::ArchReport,
+    report: metrics::advisor::AdviceReport,
+}
+
+fn load_optional_rules_for_cli(
+    path: &str,
+    format: OutputFormat,
+) -> Result<Option<metrics::rules::RulesConfig>, i32> {
+    match metrics::rules::RulesConfig::load_from_root(std::path::Path::new(path)) {
+        Ok(c) => Ok(Some(c)),
+        Err(metrics::rules::RulesLoadError::NotFound(_)) => Ok(None),
+        Err(e) => {
+            if format == OutputFormat::Json {
+                eprintln!("{e}");
+                return Err(2);
+            }
+            eprintln!("Warning: {e}");
+            Ok(None)
+        }
+    }
+}
+
+fn build_cli_advice_context(
     path: &str,
     limit: usize,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
-    show_unresolved: bool,
-) -> i32 {
+) -> Result<CliAdviceContext, i32> {
     let policy = match format {
         OutputFormat::Text => CoveragePolicy::WarnOnly,
         OutputFormat::Json => CoveragePolicy::StrictJson,
     };
-    let result = match scan_for_cli(path, options, policy) {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-
-    let rules_cfg = match metrics::rules::RulesConfig::load_from_root(std::path::Path::new(path)) {
-        Ok(c) => Some(c),
-        Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
-        Err(e) => {
-            if format == OutputFormat::Json {
-                eprintln!("{e}");
-                return 2;
-            }
-            eprintln!("Warning: {e}");
-            None
-        }
-    };
+    let result = scan_for_cli(path, options, policy)?;
+    let rules_cfg = load_optional_rules_for_cli(path, format)?;
     let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let rule_findings = rules_cfg
@@ -916,38 +955,68 @@ fn run_debt(
         result.excludes.clone(),
         rule_findings,
     );
+    Ok(CliAdviceContext {
+        result,
+        health,
+        arch_report,
+        report,
+    })
+}
+
+fn emit_versioned_json_report(
+    report: &metrics::advisor::AdviceReport,
+    coverage: &analysis::scanner::ScanCoverage,
+    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
+    base_exit_code: i32,
+) -> i32 {
+    let value = match serde_json::to_value(report) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Failed to render JSON: {e}");
+            return 1;
+        }
+    };
+    let (rendered, code) =
+        format_versioned_json_with_exit(value, coverage, unresolved, base_exit_code);
+    match rendered {
+        Ok(json) => {
+            println!("{json}");
+            code
+        }
+        Err(e) => {
+            eprintln!("Failed to render JSON: {e}");
+            1
+        }
+    }
+}
+
+/// Print advisory refactoring targets from the same scan data used by check/gate.
+/// Text output warns on coverage problems and still prints; JSON fails closed.
+fn run_debt(
+    path: &str,
+    limit: usize,
+    format: OutputFormat,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
+    let ctx = match build_cli_advice_context(path, limit, format, options) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
 
     match format {
         OutputFormat::Text => {
-            print_debt_report(&health, &arch_report, &result.coverage, limit.max(1));
+            print_debt_report(&ctx.health, &ctx.arch_report, &ctx.result.coverage, limit.max(1));
             if show_unresolved {
-                print_unresolved_internal(&result.unresolved_internal);
+                print_unresolved_internal(&ctx.result.unresolved_internal);
             }
+            0
         }
         OutputFormat::Json => {
-            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            let value = match serde_json::to_value(&report) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            };
-            let (rendered, code) =
-                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
-            match rendered {
-                Ok(json) => {
-                    println!("{json}");
-                    return code;
-                }
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            }
+            let unresolved = show_unresolved.then_some(ctx.result.unresolved_internal.as_slice());
+            emit_versioned_json_report(&ctx.report, &ctx.result.coverage, unresolved, 0)
         }
     }
-    0
 }
 
 fn print_debt_report(
@@ -1007,79 +1076,24 @@ fn run_diagnostics(
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let policy = match format {
-        OutputFormat::Text => CoveragePolicy::WarnOnly,
-        OutputFormat::Json => CoveragePolicy::StrictJson,
-    };
-    let result = match scan_for_cli(path, options, policy) {
-        Ok(r) => r,
+    let ctx = match build_cli_advice_context(path, limit, format, options) {
+        Ok(c) => c,
         Err(code) => return code,
     };
 
-    let rules_cfg = match metrics::rules::RulesConfig::load_from_root(std::path::Path::new(path)) {
-        Ok(c) => Some(c),
-        Err(metrics::rules::RulesLoadError::NotFound(_)) => None,
-        Err(e) => {
-            if format == OutputFormat::Json {
-                eprintln!("{e}");
-                return 2;
-            }
-            eprintln!("Warning: {e}");
-            None
-        }
-    };
-    let health = metrics::compute_health_with_rules(&result.snapshot, rules_cfg.as_ref());
-    let arch_report = metrics::arch::compute_arch(&result.snapshot);
-    let rule_findings = rules_cfg
-        .as_ref()
-        .map(|cfg| {
-            metrics::rules::build_rule_violation_findings(
-                cfg,
-                &health,
-                &arch_report,
-                &result.snapshot.import_graph,
-            )
-        })
-        .unwrap_or_default();
-    let report = metrics::advisor::build_advice_report_with_rules(
-        &health,
-        &arch_report,
-        limit.max(1),
-        result.excludes.clone(),
-        rule_findings,
-    );
-
     match format {
         OutputFormat::Text => {
-            print_diagnostics_report(&report, &result.coverage);
+            print_diagnostics_report(&ctx.report, &ctx.result.coverage);
             if show_unresolved {
-                print_unresolved_internal(&result.unresolved_internal);
+                print_unresolved_internal(&ctx.result.unresolved_internal);
             }
+            0
         }
         OutputFormat::Json => {
-            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            let value = match serde_json::to_value(&report) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            };
-            let (rendered, code) =
-                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
-            match rendered {
-                Ok(json) => {
-                    println!("{json}");
-                    return code;
-                }
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            }
+            let unresolved = show_unresolved.then_some(ctx.result.unresolved_internal.as_slice());
+            emit_versioned_json_report(&ctx.report, &ctx.result.coverage, unresolved, 0)
         }
     }
-    0
 }
 
 fn print_diagnostics_report(
@@ -1458,7 +1472,7 @@ fn run_compare(
         }
     };
 
-    let req = analysis::compare_git::GitCompareRequest {
+    let req = metrics::compare::GitCompareRequest {
         repo_path: std::path::PathBuf::from(path),
         base_ref,
         head_ref,
@@ -1466,7 +1480,7 @@ fn run_compare(
         limits: cli_scan_limits(),
     };
 
-    match analysis::compare_git::run_git_compare(&req) {
+    match metrics::compare::run_git_compare(&req) {
         Ok(report) => emit_compare_output(&report, format),
         Err(e) => {
             eprintln!("Error: {e}");
