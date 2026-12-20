@@ -4,7 +4,9 @@
 //! index, or branches. Materialized trees live in a private temporary directory
 //! protected by an RAII guard that removes all temporary files even after errors.
 //!
-//! Both sides are evaluated with head's `.sentrux/rules.toml` and exclude list.
+//! Both sides are evaluated with head's `.sentrux/rules.toml` and base's exclude
+//! list, so a change cannot hide its own files: an edit to the list counts from
+//! the next comparison on. A base without `.sentrux/` takes head's list.
 //! When a materialized commit copy is missing a generated `tsconfig.json` that a
 //! config extends, it is copied from the working tree when present there and
 //! reported in the output.
@@ -211,18 +213,17 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         Err(RulesLoadError::NotFound(_)) => None,
         Err(e) => return Err(e.to_string()),
     };
-    let head_excludes = load_project_excludes_canonical(&head_dir);
-
     let mut working_tree_tsconfigs = Vec::new();
     let mut notices = Vec::new();
+    let excludes = comparison_excludes(&base_dir, &head_dir, &targets, &mut notices)?;
     if let Some(ref wt_root) = targets.worktree_scan_root {
         copy_missing_tsconfigs_for_side(
-            "base", &targets.base_label, &base_dir, wt_root, &base_files, &head_excludes,
+            "base", &targets.base_label, &base_dir, wt_root, &base_files, &excludes,
             &mut working_tree_tsconfigs, &mut notices,
         );
         if let Some(ref head_files) = head_files_opt {
             copy_missing_tsconfigs_for_side(
-                "head", &targets.head_label, &head_dir, wt_root, head_files, &head_excludes,
+                "head", &targets.head_label, &head_dir, wt_root, head_files, &excludes,
                 &mut working_tree_tsconfigs, &mut notices,
             );
         }
@@ -234,14 +235,14 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         &req.limits,
         &ScanOptions {
             tracked_only: false,
-            exclude_overrides: Some(head_excludes.clone()),
+            exclude_overrides: Some(excludes.clone()),
             explicit_files: Some(base_files),
         },
         head_rules.as_ref(),
     )?;
     let head_scan_opts = ScanOptions {
         tracked_only: head_files_opt.is_none() && req.tracked_only,
-        exclude_overrides: Some(head_excludes),
+        exclude_overrides: Some(excludes),
         explicit_files: head_files_opt,
     };
     let head_report = scan_and_build_report(
@@ -263,6 +264,29 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     result.working_tree_tsconfigs = working_tree_tsconfigs;
     result.notices = notices;
     Ok(result)
+}
+
+/// The exclude list for both sides: base's, or head's when base has no `.sentrux/`.
+fn comparison_excludes(
+    base_dir: &Path,
+    head_dir: &Path,
+    targets: &ResolvedGitTargets,
+    notices: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    refuse_sentrux_symlinks(base_dir, &targets.base_label)?;
+    let head = load_project_excludes_canonical(head_dir);
+    if !base_dir.join(".sentrux").is_dir() {
+        return Ok(head);
+    }
+    let base = load_project_excludes_canonical(base_dir);
+    if base != head {
+        notices.push(format!(
+            "the exclude list differs between {base} and {head}: the list of {base} applies to both",
+            base = targets.base_label,
+            head = targets.head_label,
+        ));
+    }
+    Ok(base)
 }
 
 fn scan_and_build_report(

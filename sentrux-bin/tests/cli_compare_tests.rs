@@ -1248,3 +1248,31 @@ fn compare_sibling_callbacks_shifted_by_new_callback_match_as_group() {
         String::from_utf8_lossy(&better.stdout)
     );
 }
+
+#[test]
+fn compare_applies_base_exclude_list_so_a_change_cannot_hide_its_own_file() {
+    let repo = TempRepo::new("base-excludes");
+    repo.write(".sentrux/exclude", "generated/\n");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.init_git();
+
+    repo.write(".sentrux/exclude", "generated/\nsrc/hidden.ts\n");
+    repo.write("src/hidden.ts", &ts_complex_func("hidden", 20));
+    repo.commit_all("new complex file that excludes itself");
+
+    let args = ["compare", "HEAD~1..HEAD", "--format", "json"];
+    let out = run_sentrux(&args, Some(repo.path()), &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["excludes"], serde_json::json!(["generated/"]));
+    let notices = parsed["notices"].to_string();
+    assert!(notices.contains("exclude list differs"), "{notices}");
+
+    // The edit counts from the next change on.
+    repo.write("src/a.ts", "export const a = 2;\n");
+    repo.commit_all("next change");
+    let out = run_sentrux(&args, Some(repo.path()), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["excludes"], serde_json::json!(["generated/", "src/hidden.ts"]));
+}
