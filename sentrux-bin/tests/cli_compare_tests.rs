@@ -1368,3 +1368,74 @@ fn compare_says_when_a_shallow_history_limits_the_restore_search() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("the git history ends at"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn compare_accepts_a_worse_result_named_in_a_commit_message() {
+    let repo = TempRepo::new("accept");
+    repo.write(".sentrux/rules.toml", "[constraints]\nmax_cc = 15\n");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.init_git();
+    let compare = |message: &str, range: &str| {
+        repo.git(&["commit", "--allow-empty", "--amend", "-m", message]);
+        let out = run_sentrux(&["compare", range], Some(repo.path()), &[]);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    repo.write("src/big.ts", &ts_complex_func("big", 20));
+    repo.commit_all("add big");
+
+    let (code, text) = compare("add big", "HEAD~1..HEAD");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("Sentrux-Accept: <file>::<function> because <reason>"), "{text}");
+
+    // The function and the `max_cc` rule on it are one decision. The line may wrap.
+    let accept = "add big\n\nSentrux-Accept: src/big.ts::big because the input format\n  has 20 cases";
+    let (code, text) = compare(accept, "HEAD~1..HEAD");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Accepted on purpose (2):"), "{text}");
+    assert!(text.contains("the input format has 20 cases"), "{text}");
+
+    // A later commit of the same change keeps it, and so does the working tree.
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let tree = run_sentrux(&["compare", "--base", "HEAD~1"], Some(repo.path()), &[]);
+    assert_eq!(tree.status.code(), Some(0));
+    repo.commit_all("next step");
+    let range = run_sentrux(&["compare", "HEAD~2..HEAD"], Some(repo.path()), &[]);
+    assert_eq!(range.status.code(), Some(0));
+    repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+
+    for (message, notice) in [
+        ("add big\n\nSentrux-Accept: src/big.ts::big", "is ignored"),
+        ("add big\n\nSentrux-Accept: src/big.ts::bag because typo", "matches no failure"),
+        ("add big\n\nSentrux-Accept: src/big.ts because too broad", "matches no failure"),
+    ] {
+        let (code, text) = compare(message, "HEAD~1..HEAD");
+        assert_eq!(code, Some(1), "{message}: {text}");
+        assert!(text.contains(notice), "{message}: {text}");
+    }
+}
+
+#[test]
+fn compare_accepts_a_cycle_but_not_a_boundary_violation() {
+    let repo = TempRepo::new("accept-cycle");
+    repo.write(
+        ".sentrux/rules.toml",
+        "[[boundaries]]\nfrom = \"src/core/**\"\nto = \"src/ui/**\"\nreason = \"core stands alone\"\n",
+    );
+    repo.write("src/x.ts", "export const x = 1;\n");
+    repo.write("src/y.ts", "import { x } from './x';\nexport const y = x;\n");
+    repo.write("src/ui/view.ts", "export const view = 1;\n");
+    repo.write("src/core/api.ts", "export const api = 1;\n");
+    repo.init_git();
+    repo.write("src/x.ts", "import { y } from './y';\nexport const x = () => y;\n");
+    repo.commit_all("cycle\n\nSentrux-Accept: src/x.ts because both move next week");
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(repo.path()), &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+
+    repo.write("src/core/api.ts", "import { view } from '../ui/view';\nexport const api = view;\n");
+    repo.commit_all("cross\n\nSentrux-Accept: src/core/api.ts because quicker");
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(repo.path()), &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("matches no failure"), "{text}");
+}

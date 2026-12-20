@@ -41,4 +41,14 @@ The `--remove-edge` and `--move-file` flags use `left:right` pairs and are inten
 
 ## Repo Setup
 
-Use `.sentrux/exclude` for generated, archived, vendored, or retired paths. `sentrux compare` applies the exclude list of the base to both sides, so a change cannot hide its own files; an edit to the list counts from the next comparison on. A change that puts every file it touches back to one earlier commit of the last 30 days always passes, so a rollback is never blocked; the output names that commit and lists what is worse again. Use `.sentrux/rules.toml` for boundaries and baseline-oriented thresholds. Keep `sentrux gate` strict for regressions and keep `sentrux debt` advisory so existing debt remains visible without blocking every build.
+Use `.sentrux/exclude` for generated, archived, vendored, or retired paths. `sentrux compare` applies the exclude list of the base to both sides, so a change cannot hide its own files; an edit to the list counts from the next comparison on. A change that puts every file it touches back to one earlier commit of the last 30 days always passes, so a rollback is never blocked; the output names that commit and lists what is worse again.
+
+To accept a worse result on purpose, say so in the message of a commit in the compared range:
+
+```
+Sentrux-Accept: src/report.ts::renderRow because the split comes with the new table next week
+```
+
+Copy the target from the report: `file::function` for a function, or the file for a god file or an import cycle. A long line may continue on lines that start with a space. The report lists what was accepted, with the commit and the reason, so a reviewer sees it. An entry without a reason, or one that matches no failure, is reported and has no effect. Boundary and layer rules cannot be accepted this way; change `rules.toml` instead. A squash merge must keep the line if a later check compares the squashed commit.
+
+ Use `.sentrux/rules.toml` for boundaries and baseline-oriented thresholds. Keep `sentrux gate` strict for regressions and keep `sentrux debt` advisory so existing debt remains visible without blocking every build.
