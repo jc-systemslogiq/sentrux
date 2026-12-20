@@ -20,7 +20,7 @@ mod ast_import_test;
 
 use super::lang_registry;
 use self::captures::{
-    classify_captures, process_func_def, process_class_def, process_import,
+    classify_captures, collect_exported_names, process_func_def, process_class_def, process_import,
     ImportContext, ImportSink, MatchKind, ParseContext,
 };
 use crate::core::types::{FuncInfo, StructuralAnalysis};
@@ -258,13 +258,14 @@ impl ExtractionState {
         r: captures::CaptureResult<'_>,
         fallback_node: tree_sitter::Node<'_>,
         pctx: &ParseContext<'_>,
+        exported_names: &HashSet<String>,
     ) {
         match r.match_type {
             Some(MatchKind::FuncDef) => {
                 if let Some(name) = r.name_text {
                     process_func_def(
-                        name, r.match_node, r.name_node, fallback_node,
-                        pctx, &mut self.functions, &mut self.func_nodes,
+                        name, r.match_node, r.name_node, r.is_method_capture, fallback_node,
+                        pctx, exported_names, &mut self.functions, &mut self.func_nodes,
                     );
                 }
             }
@@ -334,6 +335,7 @@ pub(crate) fn extract_with_queries_detailed(
     let capture_names = query.capture_names();
     let mut state = ExtractionState::new();
     let pctx = ParseContext { content, lang };
+    let exported_names = collect_exported_names(tree.root_node(), content);
 
     while let Some(m) = matches.next() {
         if m.captures.is_empty() {
@@ -351,7 +353,7 @@ pub(crate) fn extract_with_queries_detailed(
                 &mut sink, &mut state.tags, &mut state.tag_set,
             )
         };
-        state.dispatch_match(r, m.captures[0].node, &pctx);
+        state.dispatch_match(r, m.captures[0].node, &pctx, &exported_names);
     }
 
     state.post_process_imports(content, lang);

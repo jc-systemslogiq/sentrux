@@ -718,4 +718,92 @@ class Worker:
         assert_eq!(assign_fns[0].n, "run");
     }
 
+    #[test]
+    fn exported_functions_and_class_methods_recognized() {
+        let code = br#"
+export function alpha() {
+    return 1;
+}
+export default function beta() {
+    return 2;
+}
+export const gamma = () => 3;
+export const delta = function() {
+    return 4;
+};
+function epsilon() {
+    return 5;
+}
+export { epsilon };
+function zeta() {
+    return 6;
+}
+export default zeta;
+
+export class Worker {
+    run() {
+        const innerHelper = () => 11;
+        return 7;
+    }
+    private step() {
+        return 8;
+    }
+}
+
+export function outer() {
+    function unusedInner() {
+        return 10;
+    }
+    return 1;
+}
+
+function privateUnused() {
+    return 9;
+}
+"#;
+        let sa = parse_bytes(code, "typescript").expect("ts parse failed");
+        let fns = sa.functions.as_ref().expect("no functions");
+        let by_name = |n: &str| fns.iter().find(|f| f.n == n).unwrap_or_else(|| panic!("missing {n}"));
+
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "outer"] {
+            let f = by_name(name);
+            assert!(f.is_public, "{name} should be is_public=true: {f:?}");
+            assert!(!f.is_method, "{name} should be is_method=false: {f:?}");
+        }
+
+        for name in ["run", "step"] {
+            let f = by_name(name);
+            assert!(f.is_method, "{name} should be is_method=true: {f:?}");
+        }
+
+        for name in ["privateUnused", "unusedInner", "innerHelper"] {
+            let f = by_name(name);
+            assert!(!f.is_public, "{name} should be is_public=false: {f:?}");
+            assert!(!f.is_method, "{name} should be is_method=false: {f:?}");
+        }
+
+        // End-to-end health check: only non-exported, non-method, uncalled functions count as dead.
+        let mut node = crate::metrics::test_helpers::file("src/module.ts");
+        node.lang = "typescript".into();
+        node.sa = Some(sa);
+        let snap = crate::metrics::test_helpers::snap_with_edges(vec![], vec![node]);
+        let health = crate::metrics::compute_health(&snap);
+        let dead_names: Vec<&str> = health.dead_functions.iter().map(|f| f.func.as_str()).collect();
+        assert!(
+            !dead_names.iter().any(|n| ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "outer", "run", "step"].contains(n)),
+            "exported functions and class methods must not be flagged as dead: {:?}",
+            dead_names
+        );
+        assert!(
+            dead_names.contains(&"privateUnused"),
+            "truly unused private function should still be flagged as dead: {:?}",
+            dead_names
+        );
+        assert!(
+            health.root_cause_raw.redundancy_ratio < 0.3,
+            "redundancy ratio should not count exported/method functions as unused, got {}",
+            health.root_cause_raw.redundancy_ratio
+        );
+    }
+
 }

@@ -309,31 +309,208 @@ fn compute_complexity(
     }
 }
 
-/// Detect whether a function is public via keyword prefix or method-parent-kind ancestry.
+/// Check whether `text` starts with `kw` followed by a non-identifier boundary.
+fn starts_with_keyword(text: &str, kw: &str) -> bool {
+    let Some(rest) = text.strip_prefix(kw) else {
+        return false;
+    };
+    rest.is_empty()
+        || !rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Collect identifiers exported at module top level via `export { foo }`,
+/// `export { foo as bar }`, `export default foo`, or `export = foo`.
+pub(super) fn collect_exported_names(root: tree_sitter::Node, content: &[u8]) -> HashSet<String> {
+    let mut exported = HashSet::new();
+    for i in 0..root.named_child_count() {
+        let Some(child) = root.named_child(i) else {
+            continue;
+        };
+        if child.kind() != "export_statement" {
+            continue;
+        }
+        // Re-exports (`export { x } from './other'`) do not export local functions.
+        if child.child_by_field_name("source").is_some() {
+            continue;
+        }
+        if let Some(val) = child.child_by_field_name("value") {
+            let inner = unwrap_transparent_expr(val);
+            if inner.kind() == "identifier" {
+                if let Ok(name) = inner.utf8_text(content) {
+                    exported.insert(name.trim().to_string());
+                }
+            }
+        }
+        for j in 0..child.named_child_count() {
+            let Some(sub) = child.named_child(j) else {
+                continue;
+            };
+            match sub.kind() {
+                "export_clause" => {
+                    for k in 0..sub.named_child_count() {
+                        if let Some(spec) = sub.named_child(k) {
+                            if spec.kind() == "export_specifier" {
+                                let name_node = spec
+                                    .child_by_field_name("name")
+                                    .or_else(|| spec.named_child(0));
+                                if let Some(nn) = name_node {
+                                    if let Ok(name) = nn.utf8_text(content) {
+                                        exported.insert(name.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "identifier" => {
+                    if let Ok(name) = sub.utf8_text(content) {
+                        exported.insert(name.trim().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    exported
+}
+
+fn unwrap_transparent_expr<'a>(mut node: tree_sitter::Node<'a>) -> tree_sitter::Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" | "non_null_expression" => {
+                if let Some(inner) = node.named_child(0) {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            "as_expression" | "satisfies_expression" => {
+                if let Some(inner) = node.named_child(0) {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+/// Detect whether a function is a class/impl/object method.
+/// Stops at any intervening function boundary so nested helpers inside a method
+/// are not misclassified as methods.
+fn detect_is_method(
+    node: tree_sitter::Node,
+    is_method_capture: bool,
+    profile: &crate::analysis::plugin::profile::LanguageProfile,
+) -> bool {
+    if is_method_capture {
+        return true;
+    }
+    if profile.semantics.method_parent_kinds.is_empty() {
+        return false;
+    }
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if profile
+            .semantics
+            .method_parent_kinds
+            .iter()
+            .any(|k| k == parent.kind())
+        {
+            return true;
+        }
+        if is_function_ast_kind(parent.kind()) {
+            break;
+        }
+        ancestor = parent.parent();
+    }
+    false
+}
+
+/// Check whether `node` is directly behind an `export` / `export default` wrapper
+/// or a CommonJS `exports.foo = ...` / `module.exports = ...` assignment.
+fn is_behind_export(
+    node: tree_sitter::Node,
+    raw_node: tree_sitter::Node,
+    content: &[u8],
+) -> bool {
+    if raw_node.kind() == "assignment_expression" {
+        if let Some(left) = raw_node.child_by_field_name("left") {
+            if let Ok(text) = left.utf8_text(content) {
+                let t = text.trim();
+                if t == "module.exports"
+                    || t.starts_with("module.exports.")
+                    || t.starts_with("exports.")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut cur = node.parent();
+    while let Some(parent) = cur {
+        match parent.kind() {
+            "export_statement" => return true,
+            "variable_declarator"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression" => {
+                cur = parent.parent();
+            }
+            "pair" => {
+                // `export default { fn: () => {} }`
+                if let Some(obj) = parent.parent() {
+                    if obj.kind() == "object"
+                        && obj
+                            .parent()
+                            .is_some_and(|gp| gp.kind() == "export_statement")
+                    {
+                        return true;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Detect whether a function is publicly visible or exported.
+#[allow(clippy::too_many_arguments)]
 fn detect_visibility(
     node: tree_sitter::Node,
+    raw_node: tree_sitter::Node,
     body: &str,
+    name: &str,
+    is_top_level: bool,
+    exported_names: &HashSet<String>,
+    content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
 ) -> bool {
     let keywords = &profile.semantics.public_keywords;
-    let mut is_public = if keywords.is_empty() {
-        false
-    } else {
+    if !keywords.is_empty() {
         let text = body.trim_start();
-        keywords.iter().any(|kw: &String| text.starts_with(kw.as_str()))
-    };
-    if !is_public && !profile.semantics.method_parent_kinds.is_empty() {
-        let mut ancestor = node.parent();
-        while let Some(parent) = ancestor {
-            if profile.semantics.method_parent_kinds.iter()
-                .any(|k| k == parent.kind()) {
-                is_public = true;
-                break;
-            }
-            ancestor = parent.parent();
+        if keywords
+            .iter()
+            .any(|kw: &String| starts_with_keyword(text, kw.as_str()))
+        {
+            return true;
         }
     }
-    is_public
+    if is_behind_export(node, raw_node, content) {
+        return true;
+    }
+    is_top_level && exported_names.contains(name)
 }
 
 /// Detect whether a function has test decorators (body text or preceding sibling).
@@ -618,19 +795,25 @@ pub(super) fn canonical_func_node<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn process_func_def(
     name: String,
     match_node: Option<tree_sitter::Node>,
     name_node: Option<tree_sitter::Node>,
+    is_method_capture: bool,
     fallback_node: tree_sitter::Node,
     pctx: &ParseContext<'_>,
+    exported_names: &HashSet<String>,
     functions: &mut Vec<FuncInfo>,
     func_nodes: &mut HashMap<usize, usize>,
 ) {
     let raw_node = match_node.unwrap_or(fallback_node);
     let node = canonical_func_node(raw_node, name_node);
     let node_id = node.id();
-    if func_nodes.contains_key(&node_id) {
+    if let Some(&existing_idx) = func_nodes.get(&node_id) {
+        if is_method_capture {
+            functions[existing_idx].is_method = true;
+        }
         return;
     }
     let idx = functions.len();
@@ -644,9 +827,20 @@ pub(super) fn process_func_def(
     let (cc, cog) = compute_complexity(node, pctx.content, profile);
     let pc = count_parameters(node, pctx.content, pctx.lang);
     let bh = hash_body(body, pctx.lang);
-    let is_public = detect_visibility(node, body, profile);
-    let is_test = detect_is_test(raw_node, body, pctx.content, profile);
     let qn = extract_qualified_name(node, &name, pctx.content);
+    let is_method = detect_is_method(node, is_method_capture, profile);
+    let is_top_level = qn.is_none() && !is_method;
+    let is_public = detect_visibility(
+        node,
+        raw_node,
+        body,
+        &name,
+        is_top_level,
+        exported_names,
+        pctx.content,
+        profile,
+    );
+    let is_test = detect_is_test(raw_node, body, pctx.content, profile);
     functions.push(FuncInfo {
         n: name, qn, sl, el, ln,
         cc: Some(cc),
@@ -655,7 +849,7 @@ pub(super) fn process_func_def(
         bh: if bh != 0 { Some(bh) } else { None },
         d: None, co: None,
         is_public: is_public || is_test,
-        is_method: false,
+        is_method,
     });
 }
 
