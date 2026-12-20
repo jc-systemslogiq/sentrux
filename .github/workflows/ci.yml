@@ -65,8 +65,9 @@ jobs:
           if [ "$DOWNLOADED" = false ]; then
             echo "Grammar download failed from all recent tags"
           fi
-          # Sync embedded plugin configs (TOML) without triggering grammar download
-          SENTRUX_SKIP_GRAMMAR_DOWNLOAD=1 cargo run -- --version || true
+
+      - name: Sync embedded plugin configs
+        run: cargo run -- plugin sync
 
       - name: Test
         run: cargo test

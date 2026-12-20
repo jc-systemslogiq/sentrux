@@ -265,6 +265,9 @@ enum PluginAction {
         /// Path to the plugin directory
         dir: String,
     },
+
+    /// Write embedded plugin configs (plugin.toml and queries/tags.scm) without network access
+    Sync,
 }
 
 // ---------------------------------------------------------------------------
@@ -280,7 +283,16 @@ pub fn run() -> eframe::Result<()> {
 
     // Sync embedded plugin configs locally without any network access.
     // Grammar binaries are never downloaded automatically at startup or during a scan.
-    sentrux_core::analysis::plugin::sync_embedded_plugins();
+    // Skip implicit sync for `plugin remove` and explicit `plugin sync`.
+    let skip_implicit_sync = matches!(
+        cli.command,
+        Some(Command::Plugin {
+            action: PluginAction::Remove { .. } | PluginAction::Sync
+        })
+    );
+    if !skip_implicit_sync {
+        sentrux_core::analysis::plugin::sync_embedded_plugins();
+    }
 
     // Hidden --mcp flag for backward compat with MCP client configs
     if cli.mcp_flag {
@@ -542,10 +554,21 @@ fn run_analytics(action: Option<AnalyticsAction>) {
 // Check
 // ---------------------------------------------------------------------------
 
-/// Scan a directory for CLI commands and enforce fail-closed coverage validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoveragePolicy {
+    /// `check` and `gate`: fail closed on parse errors, missing tsconfig extends, and 100k file cap.
+    StrictGate,
+    /// JSON reports: fail closed on parse/grammar/empty-source errors; warn on stderr for gate-only issues.
+    StrictJson,
+    /// Advisory text commands and `--unresolved-internal`: warn on stderr and still produce output.
+    WarnOnly,
+}
+
+/// Scan a directory for CLI commands and apply the command's coverage validation policy.
 fn scan_for_cli(
     path: &str,
     options: &analysis::scanner::ScanOptions,
+    policy: CoveragePolicy,
 ) -> Result<analysis::scanner::ScanResult, i32> {
     let root = std::path::Path::new(path);
     if !root.is_dir() {
@@ -569,9 +592,27 @@ fn scan_for_cli(
         }
     };
 
-    if let Err(err) = result.coverage.validate(path) {
-        eprintln!("{err}");
-        return Err(1);
+    match policy {
+        CoveragePolicy::StrictGate => {
+            if let Err(err) = result.coverage.validate_gate(path) {
+                eprintln!("{err}");
+                return Err(1);
+            }
+        }
+        CoveragePolicy::StrictJson => {
+            if let Err(err) = result.coverage.validate_parse(path) {
+                eprintln!("{err}");
+                return Err(1);
+            }
+            for warning in result.coverage.gate_warnings() {
+                eprintln!("{warning}");
+            }
+        }
+        CoveragePolicy::WarnOnly => {
+            for warning in result.coverage.warnings(path) {
+                eprintln!("{warning}");
+            }
+        }
     }
 
     Ok(result)
@@ -617,7 +658,7 @@ fn print_unresolved_internal(items: &[analysis::scanner::UnresolvedImport]) {
 }
 
 fn run_unresolved_internal(path: &str, options: &analysis::scanner::ScanOptions) -> i32 {
-    let result = match scan_for_cli(path, options) {
+    let result = match scan_for_cli(path, options, CoveragePolicy::WarnOnly) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -647,7 +688,7 @@ fn run_check(
         }
     };
 
-    let result = match scan_for_cli(path, options) {
+    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -699,7 +740,7 @@ fn print_check_results(
 // ---------------------------------------------------------------------------
 
 /// Print advisory refactoring targets from the same scan data used by check/gate.
-/// Fails non-zero when scan coverage validation fails (e.g. missing grammars).
+/// Text output warns on coverage problems and still prints; JSON fails closed.
 fn run_debt(
     path: &str,
     limit: usize,
@@ -707,7 +748,11 @@ fn run_debt(
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let result = match scan_for_cli(path, options) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -783,7 +828,11 @@ fn run_diagnostics(
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let result = match scan_for_cli(path, options) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -845,7 +894,11 @@ fn run_file_detail(
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let result = match scan_for_cli(path, options) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -975,7 +1028,11 @@ fn run_what_if(
             return 2;
         }
     };
-    let result = match scan_for_cli(path, options) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::WarnOnly,
+        OutputFormat::Json => CoveragePolicy::StrictJson,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -1093,7 +1150,7 @@ fn run_gate(
     let root = std::path::Path::new(path);
     let baseline_path = root.join(".sentrux").join("baseline.json");
 
-    let result = match scan_for_cli(path, options) {
+    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -1195,6 +1252,14 @@ fn run_plugin(action: PluginAction) {
         PluginAction::AddStandard => plugin_add_standard(),
         PluginAction::Add { name } => plugin_add(&name),
         PluginAction::Remove { name } => plugin_remove(&name),
+        PluginAction::Sync => plugin_sync(),
+    }
+}
+
+fn plugin_sync() {
+    sentrux_core::analysis::plugin::sync_embedded_plugins();
+    if let Some(dir) = sentrux_core::analysis::plugin::plugins_dir() {
+        println!("Synced embedded plugin configs to {}", dir.display());
     }
 }
 
@@ -1304,14 +1369,18 @@ fn plugin_add(name: &str) {
     let dir = sentrux_core::analysis::plugin::plugins_dir()
         .unwrap_or_else(|| { eprintln!("Cannot determine home directory"); std::process::exit(1); });
     let plugin_dir = dir.join(name);
-    if plugin_dir.exists() {
-        eprintln!("Plugin '{}' already installed at {}", name, plugin_dir.display());
+    let platform = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    let platform_key = platform.rsplit_once('.').map_or(platform, |(k, _)| k);
+    let grammar_path = plugin_dir.join("grammars").join(platform);
+    if grammar_path.is_file() {
+        eprintln!(
+            "Plugin '{}' grammar is already installed at {}",
+            name,
+            grammar_path.display()
+        );
         eprintln!("Remove it first: sentrux plugin remove {}", name);
         std::process::exit(1);
     }
-
-    let platform = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
-    let platform_key = platform.rsplit_once('.').map_or(platform, |(k, _)| k);
 
     let version = match sentrux_core::analysis::plugin::embedded::EMBEDDED_PLUGINS
         .iter()
@@ -1334,7 +1403,7 @@ fn plugin_add(name: &str) {
 
     std::fs::create_dir_all(&dir).unwrap();
     let tarball = dir.join(format!("{name}.tar.gz"));
-    download_and_extract_plugin(&dir, name, &tarball, &url, &plugin_dir);
+    download_and_extract_plugin(&dir, name, &tarball, &url, &plugin_dir, &grammar_path);
 }
 
 fn download_and_extract_plugin(
@@ -1343,6 +1412,7 @@ fn download_and_extract_plugin(
     tarball: &std::path::Path,
     url: &str,
     plugin_dir: &std::path::Path,
+    grammar_path: &std::path::Path,
 ) {
     let output = std::process::Command::new("curl")
         .args(["-fsSL", url, "-o"])
@@ -1358,6 +1428,15 @@ fn download_and_extract_plugin(
             let _ = std::fs::remove_file(tarball);
             match extract {
                 Ok(s) if s.success() => {
+                    // Keep embedded plugin.toml and queries/tags.scm current alongside the installed grammar.
+                    sentrux_core::analysis::plugin::sync_embedded_plugins();
+                    if !grammar_path.is_file() {
+                        eprintln!(
+                            "Archive extracted, but expected grammar binary was not found at {}",
+                            grammar_path.display()
+                        );
+                        std::process::exit(1);
+                    }
                     println!("Installed {} to {}", name, plugin_dir.display());
                 }
                 _ => {

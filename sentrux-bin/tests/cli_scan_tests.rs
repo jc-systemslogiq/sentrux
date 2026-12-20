@@ -170,9 +170,10 @@ fn repo_without_known_source_files_exits_nonzero_with_clear_message() {
 
 #[test]
 fn debug_output_on_stderr_appears_only_with_sentrux_debug_1() {
-    if !sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript") {
-        return;
-    }
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
 
     let repo = unique_dir("debug_stderr");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -211,9 +212,10 @@ fn debug_output_on_stderr_appears_only_with_sentrux_debug_1() {
 
 #[test]
 fn coverage_line_and_versioned_json_and_unresolved_internal_cli_end_to_end() {
-    if !sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript") {
-        return;
-    }
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
 
     let repo = unique_dir("e2e_ts");
     fs::create_dir_all(repo.join(".sentrux")).unwrap();
@@ -336,9 +338,10 @@ fn coverage_line_and_versioned_json_and_unresolved_internal_cli_end_to_end() {
 
 #[test]
 fn cli_tracked_only_toggles_untracked_git_files() {
-    if !sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript") {
-        return;
-    }
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
 
     let repo = unique_dir("cli_tracked_only");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -370,14 +373,15 @@ fn cli_tracked_only_toggles_untracked_git_files() {
 
 #[test]
 fn excluding_missing_grammar_files_in_sentrux_exclude_allows_scan_to_pass() {
-    let Some(real_plugins) = sentrux_core::analysis::plugin::plugins_dir() else {
-        return;
-    };
+    let real_plugins = sentrux_core::analysis::plugin::plugins_dir()
+        .expect("plugins_dir must resolve on test host");
     let rust_plugin_src = real_plugins.join("rust");
     let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
-    if !rust_plugin_src.join("grammars").join(grammar_file).is_file() {
-        return;
-    }
+    assert!(
+        rust_plugin_src.join("grammars").join(grammar_file).is_file(),
+        "rust grammar binary must be installed at {}",
+        rust_plugin_src.join("grammars").join(grammar_file).display()
+    );
 
     // Build an isolated plugins directory containing ONLY the rust grammar (no typescript).
     let partial_plugins = unique_dir("partial_plugins");
@@ -427,9 +431,10 @@ fn excluding_missing_grammar_files_in_sentrux_exclude_allows_scan_to_pass() {
 
 #[test]
 fn all_json_report_commands_include_schema_version_and_coverage() {
-    if !sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript") {
-        return;
-    }
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
 
     let repo = unique_dir("all_json_reports");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -460,6 +465,400 @@ fn all_json_report_commands_include_schema_version_and_coverage() {
         assert_eq!(json["coverage"]["files_parsed"], 3, "{:?}: {json}", args);
         assert_eq!(json["coverage"]["files_failed"], 0, "{:?}: {json}", args);
     }
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn advisory_text_commands_warn_and_output_while_gates_and_json_fail_closed() {
+    let repo = unique_dir("advisory_warn_repo");
+    let empty_plugins = unique_dir("advisory_empty_plugins");
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.ts"), "import { b } from './b';\nexport const a = b;\n").unwrap();
+    fs::write(repo.join("src/b.ts"), "export const b = 1;\n").unwrap();
+
+    let plugins_str = empty_plugins.to_string_lossy().to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+    let env = [("SENTRUX_PLUGINS_DIR", plugins_str.as_str())];
+
+    let text_cases: &[(&[&str], &str)] = &[
+        (&["debt", &repo_str], "sentrux debt"),
+        (&["diagnostics", &repo_str], "sentrux diagnostics"),
+        (&["file-detail", &repo_str, "src/a.ts"], "sentrux file-detail"),
+        (&["what-if", "--remove-file", "src/a.ts", &repo_str], "sentrux what-if"),
+        (&["--unresolved-internal", &repo_str], "Unresolved internal imports"),
+    ];
+
+    for (args, expected_stdout) in text_cases {
+        let out = run_sentrux(args, &env);
+        assert!(
+            out.status.success(),
+            "advisory text command {:?} should still succeed with warning; stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains(expected_stdout),
+            "{:?} stdout missing {:?}: {stdout}",
+            args,
+            expected_stdout
+        );
+        assert!(stdout.contains("Coverage:"), "{:?} stdout: {stdout}", args);
+        assert!(stderr.contains("Warning:"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("typescript"), "{:?} stderr: {stderr}", args);
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&empty_plugins);
+}
+
+#[test]
+fn custom_plugin_with_failed_grammar_still_fails_scan() {
+    let real_plugins = sentrux_core::analysis::plugin::plugins_dir()
+        .expect("plugins_dir must resolve on test host");
+    let rust_plugin_src = real_plugins.join("rust");
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    assert!(
+        rust_plugin_src.join("grammars").join(grammar_file).is_file(),
+        "rust grammar binary must be installed"
+    );
+
+    let custom_plugins = unique_dir("custom_failed_plugins");
+    // Copy a working rust grammar so the repo has at least one parsed language too.
+    fs::create_dir_all(custom_plugins.join("rust/grammars")).unwrap();
+    fs::copy(
+        rust_plugin_src.join("grammars").join(grammar_file),
+        custom_plugins.join("rust/grammars").join(grammar_file),
+    )
+    .unwrap();
+
+    // Install a custom plugin whose grammar file is corrupt and fails to load.
+    let toy_dir = custom_plugins.join("toyscript");
+    fs::create_dir_all(toy_dir.join("grammars")).unwrap();
+    fs::create_dir_all(toy_dir.join("queries")).unwrap();
+    fs::write(
+        toy_dir.join("plugin.toml"),
+        r#"[plugin]
+name = "toyscript"
+display_name = "ToyScript"
+version = "0.1.0"
+extensions = ["toy"]
+min_sentrux_version = "0.1.3"
+
+[grammar]
+source = "https://example.invalid/tree-sitter-toyscript"
+ref = "main"
+abi_version = 14
+
+[queries]
+capabilities = ["functions", "imports"]
+"#,
+    )
+    .unwrap();
+    fs::write(toy_dir.join("queries/tags.scm"), "").unwrap();
+    fs::write(toy_dir.join("grammars").join(grammar_file), b"not-a-valid-shared-library").unwrap();
+
+    let repo = unique_dir("custom_failed_repo");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join(".sentrux/rules.toml"), "[constraints]\nmax_cycles = 0\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+    fs::write(repo.join("src/demo.toy"), "fn demo() { 42 }\n").unwrap();
+
+    let plugins_str = custom_plugins.to_string_lossy().to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+    let env = [("SENTRUX_PLUGINS_DIR", plugins_str.as_str())];
+
+    for args in [
+        vec!["check", repo_str.as_str()],
+        vec!["gate", "--save", repo_str.as_str()],
+        vec!["debt", "--format", "json", repo_str.as_str()],
+    ] {
+        let out = run_sentrux(&args, &env);
+        assert!(
+            !out.status.success(),
+            "{:?} must fail when custom plugin grammar fails to load; stdout={}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("toyscript"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("1 file"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains(&plugins_str), "{:?} stderr: {stderr}", args);
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&custom_plugins);
+}
+
+#[test]
+fn missing_tsconfig_extends_fails_check_and_gate_and_reports_in_coverage_and_json() {
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
+
+    let repo = unique_dir("missing_extends_cli");
+    fs::create_dir_all(repo.join(".sentrux")).unwrap();
+    fs::create_dir_all(repo.join("frontend/src")).unwrap();
+    fs::write(repo.join(".sentrux/rules.toml"), "[constraints]\nmax_cycles = 0\n").unwrap();
+    fs::write(
+        repo.join(".sentrux/baseline.json"),
+        r#"{"quality_signal":1.0,"coupling":0.0,"cycles":0,"god_files":0,"hotspot_count":0,"max_depth":0}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/tsconfig.json"),
+        r#"{ "extends": "./.generated/tsconfig.json" }"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/src/local.ts"),
+        "export const localVal = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/src/main.ts"),
+        "import { localVal } from './local';\nimport { api } from 'boot/api';\nimport { ref } from 'framework';\nexport const run = () => [localVal, api, ref];\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+
+    // `check` and `gate` must fail with "generate it or fix the path" and name the missing file & config.
+    for args in [
+        vec!["check", repo_str.as_str()],
+        vec!["gate", repo_str.as_str()],
+        vec!["gate", "--save", repo_str.as_str()],
+    ] {
+        let out = run_sentrux(&args, &[]);
+        assert!(
+            !out.status.success(),
+            "{:?} must fail on missing tsconfig extends; stdout={}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("frontend/.generated/tsconfig.json"), "{:?}: {stderr}", args);
+        assert!(stderr.contains("frontend/tsconfig.json"), "{:?}: {stderr}", args);
+        assert!(stderr.contains("2 bare imports"), "{:?}: {stderr}", args);
+        assert!(stderr.contains("generate it or fix the path"), "{:?}: {stderr}", args);
+    }
+
+    // `debt --format json` includes missing_tsconfig_extends in coverage JSON.
+    let json_out = run_sentrux(&["debt", "--format", "json", &repo_str], &[]);
+    assert!(
+        json_out.status.success(),
+        "debt json stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    let missing = json["coverage"]["missing_tsconfig_extends"]
+        .as_array()
+        .expect("missing_tsconfig_extends array");
+    assert_eq!(missing.len(), 1, "got {json}");
+    assert_eq!(missing[0]["missing_path"], "frontend/.generated/tsconfig.json");
+    assert_eq!(missing[0]["needed_by"], serde_json::json!(["frontend/tsconfig.json"]));
+    assert_eq!(missing[0]["unresolved_bare_imports"], 2);
+
+    // Text `debt` prints the missing extends in the coverage line and warns on stderr.
+    let text_out = run_sentrux(&["debt", &repo_str], &[]);
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(stdout.contains("frontend/.generated/tsconfig.json"), "{stdout}");
+    assert!(stdout.contains("frontend/tsconfig.json"), "{stdout}");
+    assert!(stdout.contains("2 unresolved bare imports"), "{stdout}");
+    assert!(stderr.contains("Warning:"), "{stderr}");
+    assert!(stderr.contains("generate it or fix the path"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn plugin_add_succeeds_when_plugin_folder_already_exists_without_grammar() {
+    let plugins_dir = unique_dir("plugin_add_existing");
+    let archive_stage = unique_dir("plugin_add_stage");
+    let fake_bin = unique_dir("plugin_add_fake_bin");
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+
+    // Build a minimal valid plugin tarball containing `rust/grammars/<platform>`.
+    fs::create_dir_all(archive_stage.join("rust/grammars")).unwrap();
+    fs::write(
+        archive_stage.join("rust/grammars").join(grammar_file),
+        b"dummy-grammar-payload",
+    )
+    .unwrap();
+    let fake_tarball = archive_stage.join("rust.tar.gz");
+    let tar_status = Command::new("tar")
+        .args(["czf"])
+        .arg(&fake_tarball)
+        .args(["-C"])
+        .arg(&archive_stage)
+        .arg("rust")
+        .status()
+        .expect("tar should run");
+    assert!(tar_status.success());
+
+    // Fake `curl` copies the local tarball to the `-o <dest>` argument.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_curl = fake_bin.join("curl");
+        fs::write(
+            &fake_curl,
+            format!(
+                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\ncp '{}' \"$out\"\n",
+                fake_tarball.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_curl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_curl, perms).unwrap();
+    }
+
+    let plugins_str = plugins_dir.to_string_lossy().to_string();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", fake_bin.display(), orig_path);
+    let env = [
+        ("SENTRUX_PLUGINS_DIR", plugins_str.as_str()),
+        ("PATH", new_path.as_str()),
+    ];
+
+    // 1. Pre-create plugin directories via `plugin sync` (exact state after first run / scan).
+    let sync_out = run_sentrux(&["plugin", "sync"], &env);
+    assert!(sync_out.status.success(), "stderr={}", String::from_utf8_lossy(&sync_out.stderr));
+    assert!(plugins_dir.join("rust/plugin.toml").is_file());
+    assert!(!plugins_dir.join("rust/grammars").join(grammar_file).is_file());
+
+    // 2. `sentrux plugin add rust` MUST succeed even though `plugins_dir/rust/` already exists.
+    let add_out = run_sentrux(&["plugin", "add", "rust"], &env);
+    assert!(
+        add_out.status.success(),
+        "plugin add failed when plugin folder already existed: stdout={} stderr={}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert!(plugins_dir.join("rust/grammars").join(grammar_file).is_file());
+    assert!(plugins_dir.join("rust/plugin.toml").is_file());
+
+    // 3. Running `sentrux plugin add rust` again once grammar exists fails cleanly.
+    let second_out = run_sentrux(&["plugin", "add", "rust"], &env);
+    assert!(!second_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&second_out.stderr).contains("already installed"),
+        "stderr={}",
+        String::from_utf8_lossy(&second_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+    let _ = fs::remove_dir_all(&archive_stage);
+    let _ = fs::remove_dir_all(&fake_bin);
+}
+
+#[test]
+fn plugin_sync_writes_embedded_configs_without_network_and_version_does_not() {
+    let version_plugins = unique_dir("version_no_sync");
+    let sync_plugins = unique_dir("explicit_sync");
+    let fake_bin = unique_dir("sync_fake_bin");
+    let curl_marker = fake_bin.join("curl_called");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_curl = fake_bin.join("curl");
+        fs::write(
+            &fake_curl,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", curl_marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_curl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_curl, perms).unwrap();
+    }
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", fake_bin.display(), orig_path);
+
+    // `--version` must not write plugin files.
+    let v_str = version_plugins.to_string_lossy().to_string();
+    let v_out = run_sentrux(
+        &["--version"],
+        &[("SENTRUX_PLUGINS_DIR", v_str.as_str()), ("PATH", new_path.as_str())],
+    );
+    assert!(v_out.status.success());
+    assert!(!version_plugins.join("typescript/plugin.toml").exists());
+
+    // `plugin sync` writes embedded configs without invoking curl.
+    let s_str = sync_plugins.to_string_lossy().to_string();
+    let s_out = run_sentrux(
+        &["plugin", "sync"],
+        &[("SENTRUX_PLUGINS_DIR", s_str.as_str()), ("PATH", new_path.as_str())],
+    );
+    assert!(
+        s_out.status.success(),
+        "plugin sync failed: {}",
+        String::from_utf8_lossy(&s_out.stderr)
+    );
+    assert!(sync_plugins.join("typescript/plugin.toml").is_file());
+    assert!(sync_plugins.join("typescript/queries/tags.scm").is_file());
+    assert!(!curl_marker.exists(), "plugin sync must not call curl");
+
+    let _ = fs::remove_dir_all(&version_plugins);
+    let _ = fs::remove_dir_all(&sync_plugins);
+    let _ = fs::remove_dir_all(&fake_bin);
+}
+
+#[test]
+fn oversized_files_appear_in_cli_json_and_coverage_line() {
+    assert!(
+        sentrux_core::analysis::lang_registry::is_grammar_loaded("typescript"),
+        "typescript grammar must be loaded"
+    );
+
+    let repo = unique_dir("cli_oversized");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/ok.ts"), "export const ok = 1;\n").unwrap();
+    // > 512 KB (exceeds default max_parse_size_kb)
+    fs::write(
+        repo.join("src/large_parse.ts"),
+        format!("export const s = '{}';\n", "x".repeat(550 * 1024)),
+    )
+    .unwrap();
+    // > 2048 KB (exceeds default max_file_size_kb)
+    fs::write(
+        repo.join("src/huge_file.ts"),
+        format!("export const h = '{}';\n", "y".repeat(2100 * 1024)),
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let json_out = run_sentrux(&["debt", "--format", "json", &repo_str], &[]);
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(json["coverage"]["files_found"], 3);
+    assert_eq!(json["coverage"]["files_parsed"], 1);
+    assert_eq!(json["coverage"]["files_skipped"], 2);
+    assert_eq!(
+        json["coverage"]["skipped_large_files"],
+        serde_json::json!(["src/huge_file.ts", "src/large_parse.ts"])
+    );
+
+    let text_out = run_sentrux(&["debt", &repo_str], &[]);
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("2 skipped (size limit)"), "{stdout}");
+    assert!(stdout.contains("src/huge_file.ts"), "{stdout}");
+    assert!(stdout.contains("src/large_parse.ts"), "{stdout}");
 
     let _ = fs::remove_dir_all(&repo);
 }
