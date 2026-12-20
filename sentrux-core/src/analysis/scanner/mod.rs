@@ -596,7 +596,7 @@ struct BuildContext<'a> {
 fn build_tree_and_graphs(
     files: Vec<FileNode>,
     coverage: ScanCoverage,
-    _import_sites: &HashMap<String, Vec<(String, u32)>>,
+    import_sites: &HashMap<String, Vec<(String, u32)>>,
     bctx: &BuildContext<'_>,
 ) -> ScanResult {
     // Use u64 to prevent overflow when summing line counts across many files. [ref:4e8f1175]
@@ -640,8 +640,12 @@ fn build_tree_and_graphs(
         85,
     );
     let flat_files = crate::core::snapshot::flatten_files_ref(&tree);
-    let gr =
-        crate::analysis::graph::build_graphs(&flat_files, Some(bctx.root), bctx.max_call_targets);
+    let gr = crate::analysis::graph::build_graphs_with_sites(
+        &flat_files,
+        Some(bctx.root),
+        bctx.max_call_targets,
+        Some(import_sites),
+    );
 
     crate::debug_log!(
         "[scan] build_graphs done at: {:.1}ms | {} import, {} call, {} inherit edges",
@@ -665,7 +669,7 @@ fn build_tree_and_graphs(
             exec_depth: gr.exec_depth,
         },
         coverage,
-        unresolved_internal: Vec::new(),
+        unresolved_internal: gr.unresolved_internal,
     }
 }
 

@@ -78,6 +78,10 @@ struct Cli {
     /// In a git repository, scan only git-tracked files (skip untracked files)
     #[arg(long, global = true)]
     tracked_only: bool,
+
+    /// List relative, alias, and workspace imports that resolved to nothing (with file and line)
+    #[arg(long, global = true)]
+    unresolved_internal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -287,22 +291,23 @@ pub fn run() -> eframe::Result<()> {
     let scan_options = analysis::scanner::ScanOptions {
         tracked_only: cli.tracked_only,
     };
+    let show_unresolved = cli.unresolved_internal;
 
     match cli.command {
         Some(Command::Check { path }) => {
-            std::process::exit(run_check(&path, &scan_options));
+            std::process::exit(run_check(&path, &scan_options, show_unresolved));
         }
         Some(Command::Gate { save, path }) => {
-            std::process::exit(run_gate(&path, save, &scan_options));
+            std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
         }
         Some(Command::Debt { path, limit, format }) => {
-            std::process::exit(run_debt(&path, limit, format, &scan_options));
+            std::process::exit(run_debt(&path, limit, format, &scan_options, show_unresolved));
         }
         Some(Command::Diagnostics { path, limit, format }) => {
-            std::process::exit(run_diagnostics(&path, limit, format, &scan_options));
+            std::process::exit(run_diagnostics(&path, limit, format, &scan_options, show_unresolved));
         }
         Some(Command::FileDetail { path, file, format }) => {
-            std::process::exit(run_file_detail(&path, &file, format, &scan_options));
+            std::process::exit(run_file_detail(&path, &file, format, &scan_options, show_unresolved));
         }
         Some(Command::WhatIf { path, remove_edge, remove_file, move_file, break_cycle, format }) => {
             std::process::exit(run_what_if(
@@ -313,6 +318,7 @@ pub fn run() -> eframe::Result<()> {
                 break_cycle,
                 format,
                 &scan_options,
+                show_unresolved,
             ));
         }
         Some(Command::Mcp) => {
@@ -336,9 +342,15 @@ pub fn run() -> eframe::Result<()> {
             Ok(())
         }
         Some(Command::Scan { path }) => {
+            if show_unresolved {
+                std::process::exit(run_unresolved_internal(path.as_deref().unwrap_or("."), &scan_options));
+            }
             run_gui(path)
         }
         None => {
+            if show_unresolved {
+                std::process::exit(run_unresolved_internal(cli.path.as_deref().unwrap_or("."), &scan_options));
+            }
             run_gui(cli.path)
         }
     }
@@ -565,10 +577,11 @@ fn scan_for_cli(
     Ok(result)
 }
 
-/// Inject `schema_version` and `coverage` into a serialized JSON report object.
+/// Inject `schema_version`, `coverage`, and optionally `unresolved_internal` into a JSON report.
 fn render_versioned_json(
     mut value: serde_json::Value,
     coverage: &analysis::scanner::ScanCoverage,
+    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
 ) -> Result<String, serde_json::Error> {
     if let serde_json::Value::Object(ref mut map) = value {
         map.insert(
@@ -576,12 +589,49 @@ fn render_versioned_json(
             serde_json::json!(sentrux_core::REPORT_SCHEMA_VERSION),
         );
         map.insert("coverage".to_string(), serde_json::to_value(coverage)?);
+        if let Some(items) = unresolved {
+            map.insert(
+                "unresolved_internal".to_string(),
+                serde_json::to_value(items)?,
+            );
+        }
     }
     serde_json::to_string_pretty(&value)
 }
 
+fn print_unresolved_internal(items: &[analysis::scanner::UnresolvedImport]) {
+    println!("\nUnresolved internal imports ({})", items.len());
+    if items.is_empty() {
+        println!("  none");
+        return;
+    }
+    for item in items {
+        println!(
+            "  {}:{}  {} ({})",
+            item.file,
+            item.line,
+            item.specifier,
+            item.kind.as_str()
+        );
+    }
+}
+
+fn run_unresolved_internal(path: &str, options: &analysis::scanner::ScanOptions) -> i32 {
+    let result = match scan_for_cli(path, options) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    println!("{}", result.coverage.summary_line());
+    print_unresolved_internal(&result.unresolved_internal);
+    0
+}
+
 /// Run architectural rules check from CLI. Returns exit code.
-fn run_check(path: &str, options: &analysis::scanner::ScanOptions) -> i32 {
+fn run_check(
+    path: &str,
+    options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
+) -> i32 {
     let root = std::path::Path::new(path);
     if !root.is_dir() {
         eprintln!("Error: not a directory: {path}");
@@ -606,7 +656,11 @@ fn run_check(path: &str, options: &analysis::scanner::ScanOptions) -> i32 {
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let check = metrics::rules::check_rules(&config, &health, &arch_report, &result.snapshot.import_graph);
 
-    print_check_results(&check, &health, &arch_report, &result.coverage)
+    let code = print_check_results(&check, &health, &arch_report, &result.coverage);
+    if show_unresolved {
+        print_unresolved_internal(&result.unresolved_internal);
+    }
+    code
 }
 
 /// Print check results and return exit code (0 = pass, 1 = violations).
@@ -651,6 +705,7 @@ fn run_debt(
     limit: usize,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let result = match scan_for_cli(path, options) {
         Ok(r) => r,
@@ -662,16 +717,24 @@ fn run_debt(
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
     match format {
-        OutputFormat::Text => print_debt_report(&health, &arch_report, &result.coverage, limit.max(1)),
-        OutputFormat::Json => match serde_json::to_value(&report)
-            .and_then(|v| render_versioned_json(v, &result.coverage))
-        {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_debt_report(&health, &arch_report, &result.coverage, limit.max(1));
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            match serde_json::to_value(&report)
+                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
+            {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
@@ -718,6 +781,7 @@ fn run_diagnostics(
     limit: usize,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let result = match scan_for_cli(path, options) {
         Ok(r) => r,
@@ -729,16 +793,24 @@ fn run_diagnostics(
     let report = metrics::advisor::build_advice_report(&health, &arch_report, limit.max(1));
 
     match format {
-        OutputFormat::Text => print_diagnostics_report(&report, &result.coverage),
-        OutputFormat::Json => match serde_json::to_value(&report)
-            .and_then(|v| render_versioned_json(v, &result.coverage))
-        {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_diagnostics_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            match serde_json::to_value(&report)
+                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
+            {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
@@ -771,6 +843,7 @@ fn run_file_detail(
     file: &str,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let result = match scan_for_cli(path, options) {
         Ok(r) => r,
@@ -785,16 +858,24 @@ fn run_file_detail(
     );
 
     match format {
-        OutputFormat::Text => print_file_detail_report(&report, &result.coverage),
-        OutputFormat::Json => match serde_json::to_value(&report)
-            .and_then(|v| render_versioned_json(v, &result.coverage))
-        {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_file_detail_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            match serde_json::to_value(&report)
+                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
+            {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     if report.found { 0 } else { 1 }
 }
@@ -885,6 +966,7 @@ fn run_what_if(
     break_cycle: Option<String>,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let action = match parse_what_if_action(remove_edge, remove_file, move_file, break_cycle) {
         Ok(action) => action,
@@ -904,16 +986,24 @@ fn run_what_if(
     );
 
     match format {
-        OutputFormat::Text => print_what_if_report(&report, &result.coverage),
-        OutputFormat::Json => match serde_json::to_value(&report)
-            .and_then(|v| render_versioned_json(v, &result.coverage))
-        {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 1;
+        OutputFormat::Text => {
+            print_what_if_report(&report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
             }
-        },
+        }
+        OutputFormat::Json => {
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            match serde_json::to_value(&report)
+                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
+            {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+        }
     }
     0
 }
@@ -998,6 +1088,7 @@ fn run_gate(
     path: &str,
     save_mode: bool,
     options: &analysis::scanner::ScanOptions,
+    show_unresolved: bool,
 ) -> i32 {
     let root = std::path::Path::new(path);
     let baseline_path = root.join(".sentrux").join("baseline.json");
@@ -1010,11 +1101,15 @@ fn run_gate(
     let health = metrics::compute_health(&result.snapshot);
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
 
-    if save_mode {
+    let code = if save_mode {
         gate_save(&baseline_path, &health, &arch_report, &result.coverage)
     } else {
         gate_compare(&baseline_path, &health, &arch_report, &result.coverage)
+    };
+    if show_unresolved {
+        print_unresolved_internal(&result.unresolved_internal);
     }
+    code
 }
 
 fn gate_save(

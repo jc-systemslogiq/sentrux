@@ -5,7 +5,8 @@
 //! Import resolution uses oxc_resolver for JS/TS and suffix-index for others.
 
 use super::entry_points::{compute_exec_depth, detect_entry_points};
-use super::resolver::suffix::resolve_path_imports_ref;
+use super::resolver::suffix::resolve_path_imports_detailed;
+use crate::analysis::scanner::common::UnresolvedImport;
 use crate::core::types::{CallEdge, EntryPoint, FileNode, ImportEdge, InheritEdge};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -31,14 +32,12 @@ pub struct GraphResult {
     pub entry_points: Vec<EntryPoint>,
     /// BFS distance from entry points (0 = entry point, higher = deeper)
     pub exec_depth: HashMap<String, u32>,
+    /// Internal imports (relative, alias, workspace) that resolved to nothing
+    pub unresolved_internal: Vec<UnresolvedImport>,
 }
 
 /// Build cross-file graphs from a flat list of file references with structural analysis.
 /// Zero-copy: accepts `&[&FileNode]` from `flatten_files_ref` to avoid cloning the tree.
-///
-/// Import edges come from two tiers:
-///   Tier 1: oxc_resolver for JS/TS (sync, <100ms)
-///   Tier 2: suffix-index + file-path join for everything else (sync, <10ms)
 ///
 /// `scan_root` enables path resolution. Without it, no import edges are produced.
 pub fn build_graphs(
@@ -46,12 +45,24 @@ pub fn build_graphs(
     scan_root: Option<&Path>,
     max_call_targets: usize,
 ) -> GraphResult {
+    build_graphs_with_sites(files, scan_root, max_call_targets, None)
+}
+
+/// Build cross-file graphs using per-file `(specifier, line)` import sites when available.
+pub fn build_graphs_with_sites(
+    files: &[&FileNode],
+    scan_root: Option<&Path>,
+    max_call_targets: usize,
+    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+) -> GraphResult {
     let t0 = std::time::Instant::now();
 
     let (lang_map, func_map, class_map) = build_lookup_maps(files);
     let t_maps = t0.elapsed();
 
-    let mut import_edges = resolve_path_imports_ref(files, scan_root);
+    let resolved = resolve_path_imports_detailed(files, scan_root, import_sites);
+    let mut import_edges = resolved.edges;
+    let unresolved_internal = resolved.unresolved_internal;
     let t_imports = t0.elapsed();
 
     // Dedup BEFORE building target index to avoid wasted allocations
@@ -65,7 +76,14 @@ pub fn build_graphs(
 
     log_build_graphs_timing(files.len(), &t0, t_maps, t_imports, &import_edges, &call_edges, &inherit_edges);
 
-    GraphResult { import_edges, call_edges, inherit_edges, entry_points, exec_depth }
+    GraphResult {
+        import_edges,
+        call_edges,
+        inherit_edges,
+        entry_points,
+        exec_depth,
+        unresolved_internal,
+    }
 }
 
 /// Build lookup maps for language, functions, and classes from file nodes.
