@@ -199,7 +199,8 @@ fn resolve_qualified_func_name(
     let mut enclosing: Vec<(u32, u32, &str)> = all_funcs
         .iter()
         .filter(|other| {
-            other.sl > 0
+            !other.is_anonymous
+                && other.sl > 0
                 && other.el > 0
                 && other.sl <= f.sl
                 && other.el >= f.el

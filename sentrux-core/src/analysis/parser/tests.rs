@@ -1327,6 +1327,9 @@ function trulyUnused() {
             let f = by_name(name);
             assert!(f.is_public, "{name} wrapped in exported call must be is_public=true: {f:?}");
         }
+        // Wrapped anonymous component must not double-prefix its own variable name (`MemoArrow::MemoArrow`).
+        assert_eq!(by_name("MemoArrow").qn, None, "wrapped MemoArrow should not double-prefix qn");
+        assert_eq!(by_name("Combined").qn, None, "wrapped Combined should not double-prefix qn");
         assert!(
             !by_name("internalHelper").is_public,
             "nested helper inside PanelImpl must remain private"
@@ -1541,6 +1544,48 @@ export function trigger() {
             g.call_edges.is_empty(),
             "call must never resolve to an anonymous callback by name: {:?}",
             g.call_edges
+        );
+
+        // Chained builder calls (e.g. `z.object({}).superRefine(...)`) stay anonymous callbacks,
+        // and named helpers inside `describe`/`it` callbacks keep clean qualified names in metrics.
+        let builder_and_suite = br#"export const Schema = builder.object({}).superRefine((val, ctx) => {
+  if (val) {
+    return ctx;
+  }
+});
+describe('suite', () => {
+  it('case', () => {
+    function helper(a, b, c, d, e) {
+      return a + b + c + d + e;
+    }
+    return helper(1, 2, 3, 4, 5);
+  });
+});
+"#;
+        let bsa = parse_bytes(builder_and_suite, "javascript").expect("js parse failed");
+        let bfns = bsa.functions.as_ref().expect("expected functions");
+        assert!(
+            bfns.iter().any(|f| f.n == "<module> > superRefine" && f.is_anonymous),
+            "chained builder callback must stay anonymous: {:?}",
+            bfns
+        );
+        assert!(
+            !bfns.iter().any(|f| f.n == "Schema"),
+            "chained builder variable must not be treated as a wrapped component: {:?}",
+            bfns
+        );
+        let mut bnode = crate::metrics::test_helpers::file("src/suite.js");
+        bnode.lang = "javascript".into();
+        bnode.sa = Some(bsa);
+        let bhealth = crate::metrics::compute_health(&crate::metrics::test_helpers::snap_with_edges(vec![], vec![bnode]));
+        let hp = bhealth
+            .high_param_functions
+            .iter()
+            .find(|m| m.func == "helper")
+            .expect("missing helper high_param metric");
+        assert_eq!(
+            hp.qualified_func, "helper",
+            "named helper inside anonymous describe/it must not be prefixed by anonymous spans"
         );
     }
 

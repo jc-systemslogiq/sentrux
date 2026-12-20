@@ -731,7 +731,16 @@ fn extract_qualified_name(
     let mut cur = node.parent();
     let mut direct_parent = true;
     while let Some(anc) = cur {
-        if anc.kind() == "parenthesized_expression" {
+        if matches!(
+            anc.kind(),
+            "parenthesized_expression"
+                | "as_expression"
+                | "satisfies_expression"
+                | "type_assertion"
+                | "non_null_expression"
+                | "arguments"
+                | "call_expression"
+        ) {
             cur = anc.parent();
             continue;
         }
@@ -1171,12 +1180,20 @@ fn has_direct_unnamed_child(node: tree_sitter::Node, token: &str) -> bool {
     false
 }
 
-fn is_collection_or_event_method(call_node: tree_sitter::Node, content: &[u8]) -> bool {
+fn is_non_wrapper_member_call(call_node: tree_sitter::Node, content: &[u8]) -> bool {
     let Some(func) = call_node.child_by_field_name("function") else {
         return false;
     };
     if func.kind() != "member_expression" {
         return false;
+    }
+    // Chained builder calls like `z.object({...}).superRefine((v, ctx) => ...)` are not
+    // component/function wrappers; only simple namespace calls like `React.memo(...)` are.
+    if !func
+        .child_by_field_name("object")
+        .is_some_and(|obj| obj.kind() == "identifier")
+    {
+        return true;
     }
     let Some(prop) = func.child_by_field_name("property") else {
         return false;
@@ -1210,6 +1227,9 @@ fn is_collection_or_event_method(call_node: tree_sitter::Node, content: &[u8]) -
             | "on"
             | "once"
             | "off"
+            | "refine"
+            | "superRefine"
+            | "transform"
     )
 }
 
@@ -1228,7 +1248,7 @@ fn unwrap_exported_call_func<'a>(
     if is_anonymous_js_func_kind(inner.kind()) {
         return Some(inner);
     }
-    if inner.kind() != "call_expression" || is_collection_or_event_method(inner, content) {
+    if inner.kind() != "call_expression" || is_non_wrapper_member_call(inner, content) {
         return None;
     }
     let args = inner.child_by_field_name("arguments")?;
