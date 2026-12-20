@@ -10,7 +10,7 @@ use super::imports::{
     extract_base_classes,
     lang_uses_dot_separator, normalize_module_path,
 };
-use crate::core::types::{ClassInfo, FuncInfo};
+use crate::core::types::{ClassInfo, FuncInfo, ImportKind, ImportSite};
 use std::collections::{HashMap, HashSet};
 
 /// Match classification for two-pass capture processing.
@@ -31,25 +31,30 @@ pub(super) struct CaptureResult<'a> {
     pub(super) class_kind: Option<&'a str>,
     pub(super) import_module_text: Option<String>,
     pub(super) import_node: Option<tree_sitter::Node<'a>>,
+    pub(super) import_kind: Option<ImportKind>,
     pub(super) import_line: u32,
     pub(super) call_line: u32,
 }
 
-/// Mutable sink for extracted import specifiers and their 1-based source lines.
+/// Mutable sink for extracted import specifiers, their 1-based source lines, and kinds.
 pub(super) struct ImportSink<'a> {
     pub imports: &'a mut Vec<String>,
     pub import_set: &'a mut HashSet<String>,
-    pub import_sites: &'a mut Vec<(String, u32)>,
-    pub import_site_set: &'a mut HashSet<(String, u32)>,
+    pub import_sites: &'a mut Vec<ImportSite>,
+    pub import_site_set: &'a mut HashSet<(String, u32, ImportKind)>,
 }
 
 impl<'a> ImportSink<'a> {
-    pub(super) fn push(&mut self, module: String, line: u32) {
+    pub(super) fn push(&mut self, module: String, line: u32, kind: ImportKind) {
         if module.is_empty() {
             return;
         }
-        if self.import_site_set.insert((module.clone(), line)) {
-            self.import_sites.push((module.clone(), line));
+        if self.import_site_set.insert((module.clone(), line, kind)) {
+            self.import_sites.push(ImportSite {
+                module: module.clone(),
+                line,
+                kind,
+            });
         }
         if self.import_set.insert(module.clone()) {
             self.imports.push(module);
@@ -76,7 +81,7 @@ fn process_scoped_path(
             // Scoped paths (Rust ::) always use false for dots, empty namespace_sep
             let normalized = normalize_module_path(module_part, false, "");
             let line = node.start_position().row as u32 + 1;
-            sink.push(normalized, line);
+            sink.push(normalized, line, ImportKind::Runtime);
         }
     }
 }
@@ -107,17 +112,15 @@ fn handle_definition_capture<'a>(
             if r.class_kind.is_none() { r.class_kind = Some("class"); }
             true
         }
-        "reference.call" | "reference.class" | "reference.send" | "reference.type" | "call" => {
+        "reference.call" | "reference.class" | "reference.send" | "call" => {
             if r.match_type.is_none() {
                 r.match_type = Some(MatchKind::Call);
                 r.call_line = cap.node.start_position().row as u32 + 1;
             }
-            // For reference.type, the captured node IS the name (e.g., "FEMScaffold")
-            if cname == "reference.type" {
-                r.name_text = cap.node.utf8_text(content).ok().map(|s| s.to_string());
-            }
             true
         }
+        // Type references (`reference.type`) are not runtime calls.
+        "reference.type" => true,
         "name" | "func.name" | "class.name" | "call.name" | "mod.name" => {
             r.name_text = cap.node.utf8_text(content).ok().map(|s| s.to_string());
             r.name_node = Some(cap.node);
@@ -139,10 +142,17 @@ fn handle_import_capture<'a>(
     tag_set: &mut HashSet<String>,
 ) {
     match cname {
-        "import" => {
+        "import" | "import.runtime" | "import.type_only" | "import.dynamic" | "import.re_export" => {
             if !is_test_mod(cap.node, content, lang) {
                 r.match_type = Some(MatchKind::Import);
                 r.import_node = Some(cap.node);
+                r.import_kind = match cname {
+                    "import.runtime" => Some(ImportKind::Runtime),
+                    "import.type_only" => Some(ImportKind::TypeOnly),
+                    "import.dynamic" => Some(ImportKind::Dynamic),
+                    "import.re_export" => Some(ImportKind::ReExport),
+                    _ => r.import_kind,
+                };
                 if r.import_line == 0 {
                     r.import_line = cap.node.start_position().row as u32 + 1;
                 }
@@ -199,6 +209,7 @@ pub(super) fn classify_captures<'a>(
         class_kind: None,
         import_module_text: None,
         import_node: None,
+        import_kind: None,
         import_line: 0,
         call_line: 0,
     };
@@ -912,16 +923,95 @@ fn apply_module_transform(module: &str, transform: &str) -> String {
     }
 }
 
+/// Check whether `node` has a direct unnamed child token equal to `token`.
+fn has_direct_unnamed_child(node: tree_sitter::Node, token: &str) -> bool {
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            if !child.is_named() && child.kind() == token {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classify an import AST node into `Runtime`, `TypeOnly`, `Dynamic`, or `ReExport`.
+///
+/// For TypeScript inline `type` modifiers (`import { type A } from './a'` without
+/// a statement-level `import type`), this follows TypeScript's `verbatimModuleSyntax`:
+/// - `import type ...` and `export type ... from '...'` are completely erased -> `TypeOnly`.
+/// - `import { type A }` (and `import { type A, b }`) still emit `import {} from '...'`
+///   / `import { b } from '...'` at runtime -> `Runtime`.
+/// - `export { type A } from './a'` still emits `export {} from './a'` -> `ReExport`.
+fn classify_import_kind(
+    node: Option<tree_sitter::Node>,
+    content: &[u8],
+    explicit: Option<ImportKind>,
+) -> ImportKind {
+    if let Some(kind) = explicit {
+        return kind;
+    }
+    let Some(node) = node else {
+        return ImportKind::Runtime;
+    };
+    match node.kind() {
+        "import_statement" => {
+            if has_direct_unnamed_child(node, "type") || has_direct_unnamed_child(node, "typeof") {
+                ImportKind::TypeOnly
+            } else {
+                ImportKind::Runtime
+            }
+        }
+        "export_statement" => {
+            if has_direct_unnamed_child(node, "type")
+                || has_direct_unnamed_child(node, "typeof")
+                || has_export_type_prefix(node, content)
+            {
+                ImportKind::TypeOnly
+            } else {
+                ImportKind::ReExport
+            }
+        }
+        "call_expression" => {
+            if node
+                .child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "import")
+            {
+                ImportKind::Dynamic
+            } else {
+                ImportKind::Runtime
+            }
+        }
+        _ => ImportKind::Runtime,
+    }
+}
+
+/// Fallback for `export type * from '...'` / `export type * as ns from '...'`
+/// where tree-sitter-typescript may place the `type` token inside an error child
+/// between `export` and `*`.
+fn has_export_type_prefix(node: tree_sitter::Node, content: &[u8]) -> bool {
+    let Ok(text) = node.utf8_text(content) else {
+        return false;
+    };
+    let Some(after_export) = text.trim_start().strip_prefix("export") else {
+        return false;
+    };
+    let trimmed = after_export.trim_start();
+    after_export.len() != trimmed.len()
+        && (starts_with_keyword(trimmed, "type") || starts_with_keyword(trimmed, "typeof"))
+}
+
 /// Insert a normalized module path into imports if non-empty and not seen.
 fn insert_normalized(
     raw: &str,
     line: u32,
+    kind: ImportKind,
     dots_are_seps: bool,
     namespace_sep: &str,
     sink: &mut ImportSink<'_>,
 ) {
     let module = normalize_module_path(raw, dots_are_seps, namespace_sep);
-    sink.push(module, line);
+    sink.push(module, line, kind);
 }
 
 /// Context for processing a single import match — groups the captured fields
@@ -931,13 +1021,16 @@ pub(super) struct ImportContext<'a> {
     pub name_text: Option<String>,
     pub import_node: Option<tree_sitter::Node<'a>>,
     pub match_node: Option<tree_sitter::Node<'a>>,
+    pub import_kind: Option<ImportKind>,
     pub import_line: u32,
 }
 
 /// Try brace expansion and AST-based extraction from an import node.
+#[allow(clippy::too_many_arguments)]
 fn resolve_import_from_node(
     node: tree_sitter::Node,
     line: u32,
+    kind: ImportKind,
     content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
     transform: &str,
@@ -952,7 +1045,7 @@ fn resolve_import_from_node(
             if !expanded.is_empty() {
                 for raw in &expanded {
                     let module = apply_module_transform(raw, transform);
-                    insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
+                    insert_normalized(&module, line, kind, dots_are_seps, namespace_sep, sink);
                 }
                 return;
             }
@@ -963,7 +1056,7 @@ fn resolve_import_from_node(
             node, content, &profile.semantics.import_ast,
         );
         for raw in paths {
-            insert_normalized(&raw, line, dots_are_seps, namespace_sep, sink);
+            insert_normalized(&raw, line, kind, dots_are_seps, namespace_sep, sink);
         }
     }
 }
@@ -978,20 +1071,20 @@ pub(super) fn process_import(
     let dots_are_seps = lang_uses_dot_separator(lang);
     let namespace_sep = profile.semantics.resolver.namespace_separator.as_str();
     let transform = &profile.semantics.import_ast.module_name_transform;
+    let node = ictx.import_node.or(ictx.match_node);
+    let kind = classify_import_kind(node, content, ictx.import_kind);
     let line = if ictx.import_line > 0 {
         ictx.import_line
     } else {
-        ictx.import_node
-            .or(ictx.match_node)
-            .map_or(0, |n| n.start_position().row as u32 + 1)
+        node.map_or(0, |n| n.start_position().row as u32 + 1)
     };
     if let Some(module) = &ictx.import_module_text {
         let module = apply_module_transform(module, transform);
-        insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
+        insert_normalized(&module, line, kind, dots_are_seps, namespace_sep, sink);
     } else if let Some(module) = &ictx.name_text {
         let module = apply_module_transform(module, transform);
-        insert_normalized(&module, line, dots_are_seps, namespace_sep, sink);
-    } else if let Some(node) = ictx.import_node.or(ictx.match_node) {
-        resolve_import_from_node(node, line, content, profile, transform, dots_are_seps, namespace_sep, sink);
+        insert_normalized(&module, line, kind, dots_are_seps, namespace_sep, sink);
+    } else if let Some(node) = node {
+        resolve_import_from_node(node, line, kind, content, profile, transform, dots_are_seps, namespace_sep, sink);
     }
 }

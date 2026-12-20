@@ -550,7 +550,7 @@ except_from = "web/mock/**"
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -626,7 +626,7 @@ max_cc = 25
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -750,7 +750,7 @@ order = 2
                 imp: None,
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };

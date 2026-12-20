@@ -24,7 +24,7 @@ use self::captures::{
     process_class_def, process_import, ImportContext, ImportSink, MatchKind, ParseContext,
     PendingFunc,
 };
-use crate::core::types::{FuncInfo, StructuralAnalysis};
+use crate::core::types::{FuncInfo, ImportKind, ImportSite, StructuralAnalysis};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -33,11 +33,11 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 const CACHE_CAP: usize = 2000;
 
-/// Parsed structural analysis together with 1-based import line numbers.
+/// Parsed structural analysis together with 1-based import line numbers and kinds.
 #[derive(Debug, Clone)]
 pub(crate) struct DetailedParseResult {
     pub analysis: StructuralAnalysis,
-    pub import_sites: Vec<(String, u32)>,
+    pub import_sites: Vec<ImportSite>,
 }
 
 /// Explicit outcome of attempting to parse a file with tree-sitter.
@@ -230,8 +230,8 @@ struct ExtractionState<'a> {
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
     import_set: HashSet<String>,
-    import_sites: Vec<(String, u32)>,
-    import_site_set: HashSet<(String, u32)>,
+    import_sites: Vec<ImportSite>,
+    import_site_set: HashSet<(String, u32, ImportKind)>,
     calls_raw: Vec<(String, u32)>,
     tags: Vec<String>,
     tag_set: HashSet<String>,
@@ -281,6 +281,7 @@ impl<'a> ExtractionState<'a> {
                     name_text: r.name_text,
                     import_node: r.import_node,
                     match_node: r.match_node,
+                    import_kind: r.import_kind,
                     import_line: r.import_line,
                 };
                 let mut sink = ImportSink {
@@ -320,6 +321,7 @@ impl<'a> ExtractionState<'a> {
             co: if module_calls.is_empty() { None } else { Some(module_calls) },
             tags: if self.tags.is_empty() { None } else { Some(self.tags) },
             comment_lines: None, // Filled later by parse_file_from_content_detailed
+            imp_sites: self.import_sites.clone(),
         };
         DetailedParseResult {
             analysis,

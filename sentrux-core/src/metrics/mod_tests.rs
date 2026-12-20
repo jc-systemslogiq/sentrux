@@ -292,7 +292,7 @@ mod tests {
                 cls: None,
                 imp: None,
                 co: None,
-                tags: None, comment_lines: None,
+                tags: None, comment_lines: None, imp_sites: Vec::new(),
             }),
             children: None,
         };
@@ -319,6 +319,210 @@ mod tests {
         );
         let report = compute_health(&snap);
         assert_eq!(report.entropy, 0.0);
+    }
+
+    #[test]
+    fn type_only_edges_excluded_from_runtime_metrics_but_checked_by_boundaries() {
+        use crate::core::types::ImportKind;
+        use crate::metrics::test_helpers::edge_with_kind;
+
+        // 1. Pure runtime cycle (r1 <-> r2), pure type-only cycle (t1 <-> t2),
+        //    and mixed pair (m1 --runtime--> m2 --type_only--> m1).
+        let mut edges = vec![
+            edge_with_kind("src/r1.ts", "src/r2.ts", ImportKind::Runtime),
+            edge_with_kind("src/r2.ts", "src/r1.ts", ImportKind::Runtime),
+            edge_with_kind("src/t1.ts", "src/t2.ts", ImportKind::TypeOnly),
+            edge_with_kind("src/t2.ts", "src/t1.ts", ImportKind::TypeOnly),
+            edge_with_kind("src/m1.ts", "src/m2.ts", ImportKind::Runtime),
+            edge_with_kind("src/m2.ts", "src/m1.ts", ImportKind::TypeOnly),
+        ];
+
+        // 2. God-file fan-out: `type_heavy.ts` has 18 type_only imports (NOT a god file);
+        //    `runtime_heavy.ts` has 16 runtime/dynamic/re_export imports (IS a god file).
+        let mut files = vec![
+            file("src/r1.ts"),
+            file("src/r2.ts"),
+            file("src/t1.ts"),
+            file("src/t2.ts"),
+            file("src/m1.ts"),
+            file("src/m2.ts"),
+            file("src/type_heavy.ts"),
+            file("src/runtime_heavy.ts"),
+            file("src/stable_hub.ts"),
+            file("src/domain/a.ts"),
+            file("src/ui/b.ts"),
+        ];
+        for i in 0..18 {
+            let target = format!("src/dep_{i}.ts");
+            files.push(file(&target));
+            edges.push(edge_with_kind("src/type_heavy.ts", &target, ImportKind::TypeOnly));
+            if i < 16 {
+                let kind = match i % 3 {
+                    0 => ImportKind::Runtime,
+                    1 => ImportKind::Dynamic,
+                    _ => ImportKind::ReExport,
+                };
+                edges.push(edge_with_kind("src/runtime_heavy.ts", &target, kind));
+            }
+        }
+
+        // 3. Hotspot instability: `stable_hub.ts` has 25 runtime importers and 10 type_only
+        //    outgoing imports -> runtime instability = 0.0 (< 0.15) -> NOT a hotspot.
+        for i in 0..25 {
+            let caller = format!("src/caller_{i}.ts");
+            files.push(file(&caller));
+            edges.push(edge_with_kind(&caller, "src/stable_hub.ts", ImportKind::Runtime));
+        }
+        for i in 0..10 {
+            let target = format!("src/dep_{i}.ts");
+            edges.push(edge_with_kind("src/stable_hub.ts", &target, ImportKind::TypeOnly));
+        }
+
+        // 4. Boundary violation via type-only import: domain -> ui.
+        edges.push(edge_with_kind("src/domain/a.ts", "src/ui/b.ts", ImportKind::TypeOnly));
+
+        let snap = snap_with_edges(edges, files);
+        let health = compute_health(&snap);
+        let arch = crate::metrics::arch::compute_arch(&snap);
+
+        // Only r1 <-> r2 is a runtime cycle
+        assert_eq!(health.circular_dep_count, 1, "cycles: {:?}", health.cycles);
+        assert_eq!(health.cycles[0].members, vec!["src/r1.ts", "src/r2.ts"]);
+
+        // Pure type-only cycle is listed apart in type_cycles
+        assert_eq!(health.type_cycles.len(), 1, "type_cycles: {:?}", health.type_cycles);
+        assert_eq!(health.type_cycles[0].members, vec!["src/t1.ts", "src/t2.ts"]);
+
+        // God-file fan-out ignores type-only imports
+        assert!(
+            !health.god_files.iter().any(|g| g.path == "src/type_heavy.ts"),
+            "type-only imports must not make a god file: {:?}",
+            health.god_files
+        );
+        assert!(
+            health.god_files.iter().any(|g| g.path == "src/runtime_heavy.ts"),
+            "runtime/dynamic/re_export imports should still count for god files: {:?}",
+            health.god_files
+        );
+
+        // Hotspot instability ignores type-only outgoing imports
+        assert!(
+            !health.hotspot_files.iter().any(|h| h.path == "src/stable_hub.ts"),
+            "type-only outgoing imports must not inflate hotspot instability: {:?}",
+            health.hotspot_files
+        );
+
+        // Advice report exposes type_cycles apart from cycles and findings
+        let advice = crate::metrics::advisor::build_advice_report(&health, &arch, 10);
+        assert_eq!(advice.cycles.len(), 1);
+        assert_eq!(advice.type_cycles.len(), 1);
+        assert_eq!(advice.type_cycles[0].members, vec!["src/t1.ts", "src/t2.ts"]);
+
+        // Boundary rules in rules.toml keep checking type-only imports, while max_cycles
+        // only counts runtime cycles.
+        let rules = crate::metrics::rules::RulesConfig::parse(
+            r#"
+[constraints]
+max_cycles = 1
+
+[[boundaries]]
+from = "src/domain/**"
+to = "src/ui/**"
+reason = "domain must not depend on ui"
+"#,
+        )
+        .unwrap();
+        let check = crate::metrics::rules::check_rules(&rules, &health, &arch, &snap.import_graph);
+        assert!(!check.passed, "type-only boundary violation must fail check");
+        assert!(
+            check.violations.iter().any(|v| v.rule == "boundary" && v.files.contains(&"src/domain/a.ts".to_string())),
+            "expected boundary violation for type-only import: {:?}",
+            check.violations
+        );
+        assert!(
+            !check.violations.iter().any(|v| v.rule == "max_cycles"),
+            "type_cycles must not trigger max_cycles: {:?}",
+            check.violations
+        );
+    }
+
+    #[test]
+    fn import_edge_dedup_promotes_runtime_over_type_only_and_skips_type_only_calls() {
+        use crate::core::types::ImportKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sentrux_import_kind_graph_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/a.ts"),
+            "import type { Model } from './b';\nimport { live } from './b';\nexport function useBoth(m: Model) { return live(m); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/c.ts"),
+            "import type { Model } from './b';\nexport function onlyType(m: Model): Model { return m; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/b.ts"),
+            "export interface Model { id: string }\nexport function live(m: Model) { return m.id; }\n",
+        )
+        .unwrap();
+
+        let limits = crate::analysis::scanner::common::ScanLimits {
+            max_file_size_kb: 1024,
+            max_parse_size_kb: 1024,
+            max_call_targets: 5,
+        };
+        let res = crate::analysis::scanner::scan_directory(
+            dir.to_str().unwrap(),
+            None,
+            None,
+            &limits,
+            None,
+        )
+        .unwrap();
+
+        let ab = res
+            .snapshot
+            .import_graph
+            .iter()
+            .find(|e| e.from_file == "src/a.ts" && e.to_file == "src/b.ts")
+            .expect("missing a -> b edge");
+        assert_eq!(
+            ab.kind,
+            ImportKind::Runtime,
+            "runtime import must dominate earlier type-only import to same file"
+        );
+
+        let cb = res
+            .snapshot
+            .import_graph
+            .iter()
+            .find(|e| e.from_file == "src/c.ts" && e.to_file == "src/b.ts")
+            .expect("missing c -> b edge");
+        assert_eq!(cb.kind, ImportKind::TypeOnly);
+
+        // `c.ts` only has a type-only import and type reference to `Model` -> zero call edges from c.ts
+        assert!(
+            !res.snapshot.call_graph.iter().any(|e| e.from_file == "src/c.ts"),
+            "type-only import + reference.type must not produce call edges: {:?}",
+            res.snapshot.call_graph
+        );
+        // `a.ts` calls `live` over a runtime import -> call edge exists
+        assert!(
+            res.snapshot
+                .call_graph
+                .iter()
+                .any(|e| e.from_file == "src/a.ts" && e.to_file == "src/b.ts" && e.to_func == "live"),
+            "expected runtime call edge a -> b::live: {:?}",
+            res.snapshot.call_graph
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

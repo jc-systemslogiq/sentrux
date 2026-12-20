@@ -85,6 +85,7 @@ pub struct AdviceReport {
     pub summary: AdviceSummary,
     pub targets: Vec<AdviceTarget>,
     pub cycles: Vec<Vec<String>>,
+    pub type_cycles: Vec<CycleDetail>,
     pub findings: Vec<Finding>,
 }
 
@@ -122,6 +123,7 @@ pub struct AdviceParts {
     pub high_param_functions: Vec<FuncMetric>,
     pub cycles: Vec<Vec<String>>,
     pub cycle_details: Vec<CycleDetail>,
+    pub type_cycles: Vec<CycleDetail>,
     pub limit: usize,
 }
 
@@ -150,6 +152,7 @@ pub fn build_advice_report(
         high_param_functions: health.high_param_functions.clone(),
         cycles: cycle_paths,
         cycle_details: health.cycles.clone(),
+        type_cycles: health.type_cycles.clone(),
         limit,
     })
     .with_main_sequence_distance(if arch.distance_metrics.is_empty() {
@@ -270,6 +273,7 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
         },
         targets,
         cycles,
+        type_cycles: parts.type_cycles,
         findings,
     }
 }
@@ -710,7 +714,7 @@ mod tests {
             imp: None,
             co: None,
             tags: None,
-            comment_lines: None,
+            comment_lines: None, imp_sites: Vec::new(),
         });
         let edges = vec![
             crate::metrics::test_helpers::edge("src/target.rs", "src/dep.rs"),

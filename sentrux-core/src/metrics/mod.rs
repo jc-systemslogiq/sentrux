@@ -645,9 +645,19 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         .filter(|e| !is_mod_declaration_edge(e))
         .cloned()
         .collect();
+    // Runtime dependency edges exclude compile-time type-only imports.
+    let runtime_edges: Vec<ImportEdge> = dep_edges.iter()
+        .filter(|e| !e.kind.is_type_only())
+        .cloned()
+        .collect();
+    let type_only_edges: Vec<ImportEdge> = dep_edges.iter()
+        .filter(|e| e.kind.is_type_only())
+        .cloned()
+        .collect();
+    let type_cycles = cycles::detect_cycles_detailed(&type_only_edges);
 
-    let fm = compute_file_metrics(&files, &dep_edges, &snapshot.call_graph, &snapshot.entry_points);
-    let mm = compute_module_metrics(&files, &dep_edges, &snapshot.call_graph, &snapshot.entry_points);
+    let fm = compute_file_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points);
+    let mm = compute_module_metrics(&files, &runtime_edges, &snapshot.call_graph, &snapshot.entry_points);
 
     // Raw unfiltered data for rules engine (user thresholds may be stricter than hardcoded ones)
     let all_function_ccs = collect_all_function_ccs(&files);
@@ -655,7 +665,7 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
     let all_file_lines = collect_all_file_lines(&files);
 
     // ── Root cause metrics (6 fundamental structural properties) ──
-    let modularity_q = root_causes::compute_modularity_q(&dep_edges, &snapshot.call_graph, &files);
+    let modularity_q = root_causes::compute_modularity_q(&runtime_edges, &snapshot.call_graph, &files);
     let complexity_gini = root_causes::compute_complexity_gini(&files);
     let dup_func_count: usize = fm.duplicate_groups.iter().map(|g| g.instances.len()).sum();
     let total_funcs = count_total_funcs(&files);
@@ -677,7 +687,8 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         circular_dep_count: mm.circular_dep_count,
         circular_dep_files: mm.circular_dep_files,
         cycles: mm.cycles,
-        total_import_edges: dep_edges.len(),
+        type_cycles,
+        total_import_edges: runtime_edges.len(),
         cross_module_edges: mm.cross_module_edges,
         entropy: mm.entropy,
         entropy_bits: mm.entropy_bits,

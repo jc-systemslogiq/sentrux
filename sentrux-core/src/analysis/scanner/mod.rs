@@ -17,8 +17,7 @@ use self::tree::build_tree;
 use crate::analysis::lang_registry;
 use crate::analysis::parser::ParseOutcome;
 use crate::core::snapshot::{ScanProgress, Snapshot};
-use crate::core::types::AppError;
-use crate::core::types::FileNode;
+use crate::core::types::{AppError, FileNode, ImportSite};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -369,7 +368,7 @@ enum FileCoverageKind {
 struct ScannedFile {
     node: FileNode,
     coverage_kind: FileCoverageKind,
-    import_sites: Vec<(String, u32)>,
+    import_sites: Vec<ImportSite>,
 }
 
 /// Scan + parse a single file in one pass: read once, count lines, tree-sitter parse.
@@ -637,7 +636,7 @@ fn walk_and_scan_files(
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<(String, u32)>>) {
+) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<ImportSite>>) {
     emit("Collecting files\u{2026}", 5);
     let collected_out = collect_paths_with_cap(root, max_file_size * 1024, tracked_only, max_files);
     let total_files = collected_out.files.len();
@@ -673,7 +672,7 @@ fn walk_and_scan_files(
         collected_out.file_cap_reached,
     );
     let mut files = Vec::with_capacity(scanned.len());
-    let mut import_sites_by_file: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    let mut import_sites_by_file: HashMap<String, Vec<ImportSite>> = HashMap::new();
     for item in scanned {
         if !item.import_sites.is_empty() {
             import_sites_by_file.insert(item.node.path.clone(), item.import_sites);
@@ -727,7 +726,7 @@ struct BuildContext<'a> {
 fn build_tree_and_graphs(
     files: Vec<FileNode>,
     mut coverage: ScanCoverage,
-    import_sites: &HashMap<String, Vec<(String, u32)>>,
+    import_sites: &HashMap<String, Vec<ImportSite>>,
     bctx: &BuildContext<'_>,
 ) -> ScanResult {
     // Use u64 to prevent overflow when summing line counts across many files. [ref:4e8f1175]

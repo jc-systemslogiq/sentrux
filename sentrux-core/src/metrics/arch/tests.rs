@@ -176,6 +176,7 @@ fn baseline_detects_degradation() {
         circular_dep_count: 2,
         circular_dep_files: vec![vec!["a.rs".into(), "b.rs".into()]],
         cycles: vec![],
+        type_cycles: vec![],
         total_import_edges: 20,
         cross_module_edges: 9,
         entropy: 0.5,

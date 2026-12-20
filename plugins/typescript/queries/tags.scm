@@ -130,6 +130,11 @@
 (import_statement
   source: (string) @import.module) @import
 
+; TypeScript import = require()
+(import_statement
+  (import_require_clause
+    source: (string) @import.module)) @import
+
 ; CommonJS require()
 (call_expression
   function: (identifier) @_fn

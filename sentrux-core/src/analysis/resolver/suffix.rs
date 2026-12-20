@@ -4,8 +4,7 @@
 //! file paths. Handles relative imports, path aliases (from plugin-declared
 //! config files like tsconfig.json), and monorepo project boundaries.
 
-use crate::core::types::ImportEdge;
-use crate::core::types::FileNode;
+use crate::core::types::{FileNode, ImportEdge, ImportKind, ImportSite};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -93,12 +92,12 @@ pub(crate) fn resolve_path_imports_ref(files: &[&FileNode], scan_root: Option<&P
     resolve_path_imports_detailed(files, scan_root, None).edges
 }
 
-/// Resolve imports with optional per-file `(specifier, 1-based line)` sites,
+/// Resolve imports with optional per-file `ImportSite`s,
 /// returning both resolved `ImportEdge`s and unresolved internal imports.
 pub(crate) fn resolve_path_imports_detailed(
     files: &[&FileNode],
     scan_root: Option<&Path>,
-    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+    import_sites: Option<&HashMap<String, Vec<ImportSite>>>,
 ) -> ImportResolveOutput {
     let t0 = std::time::Instant::now();
     let scan_root = match scan_root {
@@ -170,6 +169,7 @@ pub(crate) fn resolve_path_imports_detailed(
 /// Returns Some(ImportEdge) if resolved within the same project, None otherwise.
 fn resolve_single_specifier(
     src: &SourceContext<'_>,
+    kind: ImportKind,
     _idx: &ResolutionIndex<'_>,
     env: &ResolveEnv<'_>,
     stats: &ResolutionStats,
@@ -184,7 +184,11 @@ fn resolve_single_specifier(
             // everything in it is their project. Cross-sub-project imports are
             // real dependencies that the tool should show, not hide.
             stats.resolved_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(ImportEdge { from_file: src.file.path.clone(), to_file: target })
+            Some(ImportEdge {
+                from_file: src.file.path.clone(),
+                to_file: target,
+                kind,
+            })
         }
         None => {
             stats.unresolved_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -205,7 +209,7 @@ fn resolve_all_imports(
     exts: &[&str],
     path_aliases: &HashMap<String, Vec<PathAlias>>,
     ts_js_resolver: Option<&TsJsResolver>,
-    import_sites: Option<&HashMap<String, Vec<(String, u32)>>>,
+    import_sites: Option<&HashMap<String, Vec<ImportSite>>>,
 ) -> ImportResolveOutput {
     let stats = ResolutionStats::new();
     let idx = ResolutionIndex { known_files, project_map, suffix_index };
@@ -223,12 +227,23 @@ fn resolve_all_imports(
                 let mut file_unresolved = Vec::new();
                 let mut file_missing_bare: HashMap<String, usize> = HashMap::new();
 
-                if let Some(sites) = import_sites.and_then(|m| m.get(&file.path)) {
-                    for (specifier, line) in sites {
+                let sites_opt = import_sites
+                    .and_then(|m| m.get(&file.path))
+                    .map(|v| v.as_slice())
+                    .or_else(|| {
+                        file.sa
+                            .as_ref()
+                            .filter(|sa| !sa.imp_sites.is_empty())
+                            .map(|sa| sa.imp_sites.as_slice())
+                    });
+
+                if let Some(sites) = sites_opt {
+                    for site in sites {
                         handle_ts_js_specifier(
                             resolver,
-                            specifier,
-                            *line,
+                            &site.module,
+                            site.line,
+                            site.kind,
                             file,
                             file_dir,
                             known_files,
@@ -244,6 +259,7 @@ fn resolve_all_imports(
                             resolver,
                             specifier,
                             0,
+                            ImportKind::Runtime,
                             file,
                             file_dir,
                             known_files,
@@ -289,14 +305,14 @@ fn resolve_all_imports(
                     for aliased in &alias_specs {
                         if let Some(ref spec) = aliased {
                             let src = SourceContext { specifier: spec, file, file_dir, src_project };
-                            if let Some(edge) = resolve_single_specifier(&src, &idx, &env, &stats) {
+                            if let Some(edge) = resolve_single_specifier(&src, ImportKind::Runtime, &idx, &env, &stats) {
                                 return Some(edge);
                             }
                         }
                     }
                     // Fall back to original specifier
                     let src = SourceContext { specifier, file, file_dir, src_project };
-                    resolve_single_specifier(&src, &idx, &env, &stats)
+                    resolve_single_specifier(&src, ImportKind::Runtime, &idx, &env, &stats)
                 })
                 .collect();
             (file_edges, Vec::new(), HashMap::new())
@@ -341,6 +357,7 @@ fn handle_ts_js_specifier(
     resolver: &TsJsResolver,
     specifier: &str,
     line: u32,
+    kind: ImportKind,
     file: &FileNode,
     file_dir: &Path,
     known_files: &HashSet<&str>,
@@ -357,6 +374,7 @@ fn handle_ts_js_specifier(
             file_edges.push(ImportEdge {
                 from_file: file.path.clone(),
                 to_file: target,
+                kind,
             });
         }
         TsJsResolution::SelfImport => {}

@@ -40,9 +40,55 @@ pub struct FileNode {
     pub children: Option<Vec<FileNode>>,
 }
 
+/// Classification of an import/re-export edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    /// Static runtime import (ES `import`, CommonJS `require`, etc.)
+    #[default]
+    Runtime,
+    /// Compile-time type-only import (`import type`, `export type ... from`)
+    TypeOnly,
+    /// Dynamic import (`import('./mod')`)
+    Dynamic,
+    /// Runtime re-export (`export { x } from './mod'`, `export * from './mod'`)
+    ReExport,
+}
+
+impl ImportKind {
+    /// True for compile-time-only imports that do not execute at runtime.
+    pub fn is_type_only(self) -> bool {
+        matches!(self, ImportKind::TypeOnly)
+    }
+
+    /// Combine two import kinds between the same `(from_file, to_file)` pair.
+    /// Any runtime-executing import dominates `TypeOnly`; static runtime
+    /// dominates re-export and dynamic.
+    pub fn merge(self, other: Self) -> Self {
+        fn rank(k: ImportKind) -> u8 {
+            match k {
+                ImportKind::Runtime => 3,
+                ImportKind::ReExport => 2,
+                ImportKind::Dynamic => 1,
+                ImportKind::TypeOnly => 0,
+            }
+        }
+        if rank(self) >= rank(other) { self } else { other }
+    }
+}
+
+/// An import specifier together with its 1-based source line and import kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImportSite {
+    pub module: String,
+    pub line: u32,
+    #[serde(default)]
+    pub kind: ImportKind,
+}
+
 /// Structural analysis results for a single file.
 /// Populated by the tree-sitter parser when the file is small enough to parse.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StructuralAnalysis {
     /// Detected functions with line ranges and complexity
     #[serde(rename = "fn", skip_serializing_if = "Option::is_none")]
@@ -63,6 +109,9 @@ pub struct StructuralAnalysis {
     /// Computed during parse to replace tokei dependency.
     #[serde(skip)]
     pub comment_lines: Option<u32>,
+    /// Detailed import sites (specifier, 1-based line, kind). Internal use only.
+    #[serde(skip)]
+    pub imp_sites: Vec<ImportSite>,
 }
 
 /// Information about a single function or method.
@@ -178,12 +227,15 @@ pub struct CallEdge {
 
 /// A file-to-file import/require edge.
 /// The primary graph used for coupling, levelization, and cycle detection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportEdge {
     /// File that contains the import statement
     pub from_file: String,
     /// File being imported
     pub to_file: String,
+    /// Kind of import (`runtime`, `type_only`, `dynamic`, or `re_export`)
+    #[serde(default)]
+    pub kind: ImportKind,
 }
 
 /// An inheritance/implementation edge between two classes across files.

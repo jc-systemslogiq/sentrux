@@ -28,6 +28,7 @@ fn baseline_stable_no_degradation() {
         circular_dep_count: 1,
         circular_dep_files: vec![],
         cycles: vec![],
+        type_cycles: vec![],
         total_import_edges: 15,
         cross_module_edges: 4,
         entropy: 0.3,
@@ -120,7 +121,7 @@ fn make_file_with_classes(path: &str, classes: Vec<ClassInfo>) -> FileNode {
             cls: Some(classes),
             imp: None,
             co: None,
-            tags: None, comment_lines: None,
+            tags: None, comment_lines: None, imp_sites: Vec::new(),
         }),
         children: None,
     }

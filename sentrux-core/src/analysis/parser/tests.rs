@@ -926,4 +926,81 @@ function privateUnused() {
         }
     }
 
+    #[test]
+    fn ts_import_kinds_and_verbatim_module_syntax() {
+        use crate::core::types::ImportKind;
+        let code = br#"
+import { val } from './rt';
+import type { A } from './ty-named';
+import type DefaultType from './ty-default';
+import type * as NsType from './ty-ns';
+import { type OnlyInline } from './inline-only';
+import { type InlineType, liveVal } from './mixed';
+import req = require('./ts-req');
+import type treq = require('./ts-req-type');
+const cjs = require('./cjs');
+async function load() {
+  return import('./dyn');
+}
+export { x } from './reexp-named';
+export * from './reexp-star';
+export { type ReInline } from './reexp-inline';
+export type { ReType } from './reexp-type';
+export type * from './reexp-type-star';
+"#;
+        let sa = parse_bytes(code, "typescript").expect("ts parse failed");
+        let kind_of = |m: &str| -> ImportKind {
+            sa.imp_sites
+                .iter()
+                .find(|s| s.module == m)
+                .unwrap_or_else(|| panic!("missing import site for {m}: {:?}", sa.imp_sites))
+                .kind
+        };
+
+        assert_eq!(kind_of("./rt"), ImportKind::Runtime);
+        assert_eq!(kind_of("./ty-named"), ImportKind::TypeOnly);
+        assert_eq!(kind_of("./ty-default"), ImportKind::TypeOnly);
+        assert_eq!(kind_of("./ty-ns"), ImportKind::TypeOnly);
+        // Under TypeScript verbatimModuleSyntax, `import { type A }` emits `import {} from '...'` (runtime).
+        assert_eq!(kind_of("./inline-only"), ImportKind::Runtime);
+        assert_eq!(kind_of("./mixed"), ImportKind::Runtime);
+        assert_eq!(kind_of("./ts-req"), ImportKind::Runtime);
+        assert_eq!(kind_of("./ts-req-type"), ImportKind::TypeOnly);
+        assert_eq!(kind_of("./cjs"), ImportKind::Runtime);
+        assert_eq!(kind_of("./dyn"), ImportKind::Dynamic);
+        assert_eq!(kind_of("./reexp-named"), ImportKind::ReExport);
+        assert_eq!(kind_of("./reexp-star"), ImportKind::ReExport);
+        // Under verbatimModuleSyntax, `export { type T } from '...'` emits `export {} from '...'` (re_export).
+        assert_eq!(kind_of("./reexp-inline"), ImportKind::ReExport);
+        assert_eq!(kind_of("./reexp-type"), ImportKind::TypeOnly);
+        assert_eq!(kind_of("./reexp-type-star"), ImportKind::TypeOnly);
+    }
+
+    #[test]
+    fn type_references_are_not_calls() {
+        let code = br#"
+import type { WidgetConfig, OutputModel } from './types';
+export function process(input: WidgetConfig): OutputModel {
+  const value: OutputModel = helper(input);
+  return value;
+}
+"#;
+        let sa = parse_bytes(code, "typescript").expect("ts parse failed");
+        let fns = sa.functions.as_ref().expect("no functions");
+        let process_fn = fns.iter().find(|f| f.n == "process").expect("missing process");
+        let calls: Vec<&str> = process_fn
+            .co
+            .iter()
+            .flatten()
+            .chain(sa.co.iter().flatten())
+            .map(String::as_str)
+            .collect();
+        assert!(calls.contains(&"helper"), "expected runtime call helper, got {:?}", calls);
+        assert!(
+            !calls.contains(&"WidgetConfig") && !calls.contains(&"OutputModel"),
+            "type references must not be recorded as calls, got {:?}",
+            calls
+        );
+    }
+
 }

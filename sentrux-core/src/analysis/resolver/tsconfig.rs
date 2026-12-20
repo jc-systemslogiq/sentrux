@@ -2165,7 +2165,7 @@ mod tests {
                 },
                 co: None,
                 tags: None,
-                comment_lines: None,
+                comment_lines: None, imp_sites: Vec::new(),
             }),
         )
     }
@@ -2639,13 +2639,13 @@ mod tests {
         sites.insert(
             "apps/web/src/entry.ts".to_string(),
             vec![
-                ("@acme/core".to_string(), 1),
-                ("@acme/core/math".to_string(), 2),
-                ("@app/present".to_string(), 3),
-                ("./missing-rel".to_string(), 5),
-                ("@app/missing-alias".to_string(), 8),
-                ("@acme/core/missing-subpath".to_string(), 11),
-                ("react".to_string(), 14),
+                crate::core::types::ImportSite { module: "@acme/core".to_string(), line: 1, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@acme/core/math".to_string(), line: 2, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@app/present".to_string(), line: 3, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "./missing-rel".to_string(), line: 5, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@app/missing-alias".to_string(), line: 8, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "@acme/core/missing-subpath".to_string(), line: 11, kind: crate::core::types::ImportKind::Runtime },
+                crate::core::types::ImportSite { module: "react".to_string(), line: 14, kind: crate::core::types::ImportKind::Runtime },
             ],
         );
 
