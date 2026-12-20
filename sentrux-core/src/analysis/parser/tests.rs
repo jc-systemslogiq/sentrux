@@ -1589,4 +1589,158 @@ describe('suite', () => {
         );
     }
 
+    #[test]
+    fn wrapped_export_allowlist_governs_both_capture_and_visibility_with_deep_access_and_comments() {
+        let code = br#"export const DeepMemo = UI.React.memo(/* wrapped */ () => {
+  return <div />;
+});
+
+export const DeepNamed = UI.React.memo(
+  /* outer comment */
+  UI.React.forwardRef(
+    /* inner comment */
+    function DeepImpl(props: any, ref: any) {
+      return <span />;
+    }
+  )
+);
+
+export const Store = ns.pinia.defineStore(
+  'main',
+  /* setup comment */
+  () => {
+    if (true) {
+      return 1;
+    }
+    return 0;
+  }
+);
+
+export const Selector = App.createSelector(/* c */ () => {
+  if (true) {
+    return 1;
+  }
+  return 0;
+});
+
+export const Guarded = UI.hoc.withAuth(/* c */ () => <section />);
+export const Observed = mobx.observer(/* c */ () => <p />);
+export const LazyView = UI.React.lazy(/* c */ () => {
+  if (true) {
+    return load();
+  }
+  return fallback();
+});
+
+export const PanelWithEq = UI.React.memo(
+  function PanelBody() {
+    return <div />;
+  },
+  function arePropsEqual(a: any, b: any) {
+    return a === b;
+  }
+);
+
+export const timerAnon = setInterval(() => {
+  if (true) {
+    poll();
+  }
+}, 1000);
+
+export const timerNamed = setInterval(function tick() {
+  return 1;
+}, 1000);
+
+const tickSelf = setInterval(function tickSelf() {
+  return 1;
+}, 1000);
+export { tickSelf };
+
+export const sortedAnon = items.sort((a: number, b: number) => {
+  if (a > b) {
+    return 1;
+  }
+  return -1;
+});
+
+export const sortedNamed = items.sort(function compareNums(a: number, b: number) {
+  return a - b;
+});
+
+export const schemaAnon = z.object({}).superRefine((val: any, ctx: any) => {
+  if (!val) {
+    ctx.addIssue();
+  }
+});
+
+export const schemaNamed = z.object({}).superRefine(function checkSchema(val: any, ctx: any) {
+  return val;
+});
+
+export const registered = register(() => {
+  if (true) {
+    run();
+  }
+});
+"#;
+        let sa = parse_bytes(code, "tsx").expect("tsx parse failed");
+        let fns = sa.functions.as_ref().expect("expected functions");
+        let by_name = |n: &str| {
+            fns.iter()
+                .find(|f| f.n == n)
+                .unwrap_or_else(|| panic!("missing {n} in {fns:?}"))
+        };
+
+        // Allowed wrapper calls (deep member access + comments between args) are captured & public.
+        for name in [
+            "DeepMemo",
+            "DeepImpl",
+            "Store",
+            "Selector",
+            "Guarded",
+            "Observed",
+            "LazyView",
+            "PanelBody",
+        ] {
+            let f = by_name(name);
+            assert!(f.is_public, "{name} must be public: {f:?}");
+            assert!(!f.is_anonymous, "{name} must not be anonymous: {f:?}");
+        }
+        assert_eq!(by_name("DeepMemo").qn, None);
+        assert_eq!(by_name("Store").qn, None);
+
+        // Second argument comparator in memo() is not the wrapped component.
+        assert!(
+            !by_name("arePropsEqual").is_public,
+            "memo comparator must not be public"
+        );
+
+        // Non-wrapper calls take callbacks: anonymous callbacks get anonymous names and are not public.
+        for forbidden_binding in ["timerAnon", "sortedAnon", "schemaAnon", "registered"] {
+            assert!(
+                !fns.iter().any(|f| f.n == forbidden_binding),
+                "non-wrapper binding {forbidden_binding} must not be captured as exported function: {fns:?}"
+            );
+        }
+        for anon_name in [
+            "<module> > setInterval",
+            "<module> > sort",
+            "<module> > superRefine",
+            "<module> > register",
+        ] {
+            let f = by_name(anon_name);
+            assert!(f.is_anonymous, "{anon_name} must be anonymous: {f:?}");
+            assert!(!f.is_public, "{anon_name} must not be public: {f:?}");
+        }
+
+        // Named functions passed to non-wrapper calls are also NOT public.
+        for private_cb in ["tick", "tickSelf", "compareNums", "checkSchema"] {
+            let f = by_name(private_cb);
+            assert!(
+                !f.is_public,
+                "named callback {private_cb} inside non-wrapper call must not be public: {f:?}"
+            );
+        }
+    }
+
 }

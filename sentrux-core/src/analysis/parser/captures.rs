@@ -390,18 +390,20 @@ pub(super) fn collect_exported_names(root: tree_sitter::Node, content: &[u8]) ->
     exported
 }
 
+fn first_non_comment_named_child<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
+    (0..node.named_child_count())
+        .filter_map(|i| node.named_child(i))
+        .find(|n| n.kind() != "comment")
+}
+
 fn unwrap_transparent_expr<'a>(mut node: tree_sitter::Node<'a>) -> tree_sitter::Node<'a> {
     loop {
         match node.kind() {
-            "parenthesized_expression" | "non_null_expression" => {
-                if let Some(inner) = node.named_child(0) {
-                    node = inner;
-                } else {
-                    break;
-                }
-            }
-            "as_expression" | "satisfies_expression" => {
-                if let Some(inner) = node.named_child(0) {
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression" => {
+                if let Some(inner) = first_non_comment_named_child(node) {
                     node = inner;
                 } else {
                     break;
@@ -482,9 +484,12 @@ fn enclosing_export_binding(
         match parent.kind() {
             "export_statement" => return Some(ExportBinding::Direct),
             "arguments" => {
-                // Only continue upward when `arguments` belongs to a `call_expression`
-                // (e.g. `export const Panel = memo(function PanelImpl() {})`).
-                if parent.parent().is_some_and(|gp| gp.kind() == "call_expression") {
+                // Only continue upward when `arguments` belongs to a wrapper `call_expression`
+                // (e.g. `export const Panel = UI.React.memo(function PanelImpl() {})`).
+                if parent
+                    .parent()
+                    .is_some_and(|gp| is_function_wrapper_call(gp, content))
+                {
                     prev = parent;
                     cur = parent.parent();
                 } else {
@@ -492,11 +497,14 @@ fn enclosing_export_binding(
                 }
             }
             "call_expression" => {
-                // Only walk out through a call if we came from its `arguments`
-                // (not from an IIFE callee `(() => {})()`).
+                // Use the exact same wrapper decision as capture: walk out through a call
+                // only when we came from its `arguments` and `unwrap_exported_call_func`
+                // resolves this call to `node`.
                 if parent
                     .child_by_field_name("arguments")
                     .is_some_and(|args| args.id() == prev.id())
+                    && unwrap_exported_call_func(parent, content)
+                        .is_some_and(|found| found.id() == node.id())
                 {
                     prev = parent;
                     cur = parent.parent();
@@ -583,7 +591,12 @@ fn detect_visibility(
         }
         None => {}
     }
-    is_top_level && exported_names.contains(name)
+    is_top_level
+        && matches!(
+            node.parent().map(|p| p.kind()),
+            Some("program" | "ambient_declaration")
+        )
+        && exported_names.contains(name)
 }
 
 /// Detect whether a function has test decorators (body text or preceding sibling).
@@ -731,18 +744,28 @@ fn extract_qualified_name(
     let mut cur = node.parent();
     let mut direct_parent = true;
     while let Some(anc) = cur {
-        if matches!(
-            anc.kind(),
+        match anc.kind() {
             "parenthesized_expression"
-                | "as_expression"
-                | "satisfies_expression"
-                | "type_assertion"
-                | "non_null_expression"
-                | "arguments"
-                | "call_expression"
-        ) {
-            cur = anc.parent();
-            continue;
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression" => {
+                cur = anc.parent();
+                continue;
+            }
+            "arguments"
+                if anc
+                    .parent()
+                    .is_some_and(|gp| is_function_wrapper_call(gp, content)) =>
+            {
+                cur = anc.parent();
+                continue;
+            }
+            "call_expression" if is_function_wrapper_call(anc, content) => {
+                cur = anc.parent();
+                continue;
+            }
+            _ => {}
         }
         if let Some(scope) = container_scope_name(anc, content) {
             let is_own_wrapper = direct_parent
@@ -1180,66 +1203,69 @@ fn has_direct_unnamed_child(node: tree_sitter::Node, token: &str) -> bool {
     false
 }
 
-fn is_non_wrapper_member_call(call_node: tree_sitter::Node, content: &[u8]) -> bool {
-    let Some(func) = call_node.child_by_field_name("function") else {
-        return false;
-    };
-    if func.kind() != "member_expression" {
+fn is_member_path(node: tree_sitter::Node) -> bool {
+    let node = unwrap_transparent_expr(node);
+    match node.kind() {
+        "identifier" | "this" | "super" => true,
+        "member_expression" => node
+            .child_by_field_name("object")
+            .is_some_and(is_member_path),
+        _ => false,
+    }
+}
+
+fn wrapper_callee_last_segment<'a>(
+    callee: tree_sitter::Node<'a>,
+    content: &'a [u8],
+) -> Option<&'a str> {
+    let callee = unwrap_transparent_expr(callee);
+    match callee.kind() {
+        "identifier" => callee.utf8_text(content).ok().map(str::trim),
+        "member_expression" => {
+            if !callee
+                .child_by_field_name("object")
+                .is_some_and(is_member_path)
+            {
+                return None;
+            }
+            callee
+                .child_by_field_name("property")
+                .and_then(|p| p.utf8_text(content).ok())
+                .map(str::trim)
+        }
+        _ => None,
+    }
+}
+
+/// Single source of truth for whether a call wraps a function/component definition
+/// (used for both capture and export visibility).
+///
+/// Matches when the last segment of the callee name (across any depth of member access,
+/// e.g. `UI.React.memo`) is `memo`, `forwardRef`, `observer`, or `lazy`, or starts with
+/// `define`, `create`, or `with`. Every other call takes a callback.
+fn is_function_wrapper_call(call_node: tree_sitter::Node, content: &[u8]) -> bool {
+    if call_node.kind() != "call_expression" {
         return false;
     }
-    // Chained builder calls like `z.object({...}).superRefine((v, ctx) => ...)` are not
-    // component/function wrappers; only simple namespace calls like `React.memo(...)` are.
-    if !func
-        .child_by_field_name("object")
-        .is_some_and(|obj| obj.kind() == "identifier")
-    {
-        return true;
-    }
-    let Some(prop) = func.child_by_field_name("property") else {
+    let Some(callee) = call_node.child_by_field_name("function") else {
         return false;
     };
-    let Ok(name) = prop.utf8_text(content) else {
+    let Some(last_name) = wrapper_callee_last_segment(callee, content) else {
         return false;
     };
-    matches!(
-        name.trim(),
-        "map"
-            | "flatMap"
-            | "filter"
-            | "reduce"
-            | "reduceRight"
-            | "forEach"
-            | "find"
-            | "findIndex"
-            | "findLast"
-            | "findLastIndex"
-            | "some"
-            | "every"
-            | "sort"
-            | "toSorted"
-            | "then"
-            | "catch"
-            | "finally"
-            | "replace"
-            | "replaceAll"
-            | "addEventListener"
-            | "removeEventListener"
-            | "on"
-            | "once"
-            | "off"
-            | "refine"
-            | "superRefine"
-            | "transform"
-    )
+    matches!(last_name, "memo" | "forwardRef" | "observer" | "lazy")
+        || last_name.starts_with("define")
+        || last_name.starts_with("create")
+        || last_name.starts_with("with")
 }
 
 fn is_anonymous_js_func_kind(kind: &str) -> bool {
     matches!(kind, "arrow_function" | "function_expression" | "generator_function")
 }
 
-/// Unwrap an exported call wrapper (such as `memo(() => ...)` or
+/// Unwrap an exported call wrapper (such as `UI.React.memo(() => ...)` or
 /// `memo(forwardRef((p, r) => ...))` or `defineStore('id', () => ...)`) to find
-/// its primary wrapped function AST node.
+/// its primary wrapped function AST node, skipping comments between arguments.
 fn unwrap_exported_call_func<'a>(
     expr: tree_sitter::Node<'a>,
     content: &[u8],
@@ -1248,7 +1274,7 @@ fn unwrap_exported_call_func<'a>(
     if is_anonymous_js_func_kind(inner.kind()) {
         return Some(inner);
     }
-    if inner.kind() != "call_expression" || is_non_wrapper_member_call(inner, content) {
+    if !is_function_wrapper_call(inner, content) {
         return None;
     }
     let args = inner.child_by_field_name("arguments")?;
@@ -1256,6 +1282,9 @@ fn unwrap_exported_call_func<'a>(
         let Some(arg) = args.named_child(i) else {
             continue;
         };
+        if arg.kind() == "comment" {
+            continue;
+        }
         let unwrapped = unwrap_transparent_expr(arg);
         if is_anonymous_js_func_kind(unwrapped.kind()) {
             return Some(unwrapped);
@@ -1306,7 +1335,7 @@ pub(super) fn collect_exported_js_ts_functions<'a>(
                     let val = child.child_by_field_name("value").or_else(|| {
                         (0..child.named_child_count())
                             .filter_map(|j| child.named_child(j))
-                            .find(|n| n.kind() != "decorator")
+                            .find(|n| n.kind() != "decorator" && n.kind() != "comment")
                     });
                     if let Some(expr) = val {
                         if let Some(fn_node) = unwrap_exported_call_func(expr, content) {
