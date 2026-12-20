@@ -1276,3 +1276,95 @@ fn compare_applies_base_exclude_list_so_a_change_cannot_hide_its_own_file() {
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["excludes"], serde_json::json!(["generated/", "src/hidden.ts"]));
 }
+
+#[test]
+fn compare_passes_an_exact_restore_of_an_earlier_commit() {
+    let repo = TempRepo::new("exact-restore");
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.write("src/b.ts", "export const b = 1;\n");
+    repo.init_git();
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.write("src/new.ts", "export const added = 1;\n");
+    repo.commit_all("simplify");
+    repo.write("src/b.ts", "export const b = 2;\n");
+    repo.commit_all("unrelated");
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let base = String::from_utf8(base.stdout).unwrap().trim().to_string();
+
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.remove("src/new.ts");
+    let compare = |range: &str, repo: &TempRepo| {
+        let out = run_sentrux(&["compare", range, "--format", "json"], Some(repo.path()), &[]);
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.code(), json)
+    };
+
+    // Not committed yet: the change fails and the output says what to do.
+    let out = run_sentrux(&["compare", "--base", &base], Some(repo.path()), &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("commit the change first"));
+
+    repo.commit_all("roll back");
+    let range = format!("{base}..HEAD");
+    let (code, json) = compare(&range, &repo);
+    assert_eq!(code, Some(0), "{json}");
+    let first = repo.git(&["rev-parse", "HEAD~3"]);
+    let first = String::from_utf8(first.stdout).unwrap();
+    assert!(first.starts_with(json["restores"].as_str().unwrap()), "{json}");
+    assert_eq!(json["failure_count"], 1);
+    let text = run_sentrux(&["compare", &range], Some(repo.path()), &[]);
+    let text = String::from_utf8_lossy(&text.stdout).to_string();
+    assert!(text.contains("exactly. Worse again (1):"), "{text}");
+
+    // One more edit in the same change: no longer a restore.
+    repo.write("src/b.ts", "export const b = 3;\n");
+    repo.commit_all("extra edit");
+    let (code, json) = compare(&range, &repo);
+    assert_eq!(code, Some(1), "{json}");
+    assert!(json.get("restores").is_none());
+}
+
+#[test]
+fn compare_does_not_accept_a_restore_older_than_30_days() {
+    let repo = TempRepo::new("old-restore");
+    let commit_at = |date: &str| {
+        repo.git(&["add", "-A"]);
+        let out = Command::new("git")
+            .args(["-c", "user.name=Test Author", "-c", "user.email=author@example.com"])
+            .args(["commit", "-q", "-m", "step", "--date", date])
+            .env("GIT_COMMITTER_DATE", date)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.git(&["init", "-b", "main"]);
+    commit_at("2026-01-01T00:00:00Z");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    commit_at("2026-02-15T00:00:00Z");
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    commit_at("2026-02-16T00:00:00Z");
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(repo.path()), &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn compare_says_when_a_shallow_history_limits_the_restore_search() {
+    let repo = TempRepo::new("shallow-origin");
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.init_git();
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.commit_all("simplify");
+    repo.write("src/a.ts", &ts_complex_func("a", 20));
+    repo.commit_all("roll back");
+    let clone = TempRepo::new("shallow-clone");
+    let url = format!("file://{}", repo.path().display());
+    clone.git(&["clone", "-q", "--depth", "2", &url, "c"]);
+    let dir = clone.path().join("c");
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(&dir), &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("the git history ends at"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
