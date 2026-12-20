@@ -1269,3 +1269,495 @@ fn expand_root_workspace_dirs(scan_root: &Path) -> Vec<String> {
     }
     dirs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::graph::build_graphs_with_sites;
+    use crate::analysis::scanner::common::UnresolvedImportKind;
+    use crate::analysis::test_helpers::make_file;
+    use crate::core::types::StructuralAnalysis;
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sentrux_ts_test_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ts_file(path: &str, imports: &[&str]) -> FileNode {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let lang = if path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+            "javascript"
+        } else {
+            "typescript"
+        };
+        make_file(
+            name,
+            path,
+            lang,
+            Some(StructuralAnalysis {
+                functions: None,
+                cls: None,
+                imp: if imports.is_empty() {
+                    None
+                } else {
+                    Some(imports.iter().map(|s| s.to_string()).collect())
+                },
+                co: None,
+                tags: None,
+                comment_lines: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn strip_jsonc_handles_comments_trailing_commas_and_wildcard_strings() {
+        let raw = "\u{FEFF}{\n  // line comment\n  /* block\n     comment */\n  \"compilerOptions\": {\n    \"baseUrl\": \".\", // inline\n    \"paths\": {\n      \"@/*\": [\"./src/*\",],\n      \"@url/*\": [\"http://keep//slashes/*ok*/\"],\n    },\n  },\n}\n";
+        let stripped = strip_jsonc(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&stripped).expect("valid JSON");
+        assert_eq!(parsed["compilerOptions"]["paths"]["@/*"][0], "./src/*");
+        assert_eq!(
+            parsed["compilerOptions"]["paths"]["@url/*"][0],
+            "http://keep//slashes/*ok*/"
+        );
+    }
+
+    #[test]
+    fn tsconfig_paths_anchor_to_config_dir_not_importing_file_dir() {
+        let tmp = unique_tmp("anchor");
+        std::fs::create_dir_all(tmp.join("apps/mobile/src/deep")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/shared")).unwrap();
+        std::fs::write(
+            tmp.join("apps/mobile/tsconfig.json"),
+            r#"{
+              // JSONC comment and trailing comma
+              "compilerOptions": {
+                "paths": {
+                  "@shared/*": ["../../packages/shared/*",],
+                },
+              },
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/mobile/src/deep/caller.ts", &["@shared/auth.ts"]),
+            ts_file("apps/mobile/src/deep/auth.ts", &[]), // same-dir decoy!
+            ts_file("packages/shared/auth.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1, "edges: {:?}", gr.import_edges);
+        assert_eq!(gr.import_edges[0].from_file, "apps/mobile/src/deep/caller.ts");
+        assert_eq!(gr.import_edges[0].to_file, "packages/shared/auth.ts");
+        assert!(gr.unresolved_internal.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_base_url_resolves_relative_to_config_dir() {
+        let tmp = unique_tmp("baseurl");
+        std::fs::create_dir_all(tmp.join("web/src/pages")).unwrap();
+        std::fs::create_dir_all(tmp.join("web/src/utils")).unwrap();
+        std::fs::write(
+            tmp.join("web/tsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": "./src" } }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("web/src/pages/home.ts", &["utils/format", "external-lib"]),
+            ts_file("web/src/utils/format.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1);
+        assert_eq!(gr.import_edges[0].to_file, "web/src/utils/format.ts");
+        assert!(gr.unresolved_internal.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_extends_string_list_and_workspace_package() {
+        let tmp = unique_tmp("extends");
+        std::fs::create_dir_all(tmp.join("packages/tsconfig")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/shared/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/override/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{ "name": "mono-root", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/tsconfig/package.json"),
+            r#"{ "name": "@acme/tsconfig" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/tsconfig/base.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@ws/*": ["../shared/src/*"],
+                  "@win/*": ["../shared/src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.extra.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@win/*": ["../../packages/override/src/*"],
+                  "@local/*": ["./src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{
+              "extends": ["@acme/tsconfig/base", "./tsconfig.extra"],
+              "compilerOptions": {
+                "strict": true
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/web/src/main.ts", &["@ws/a", "@win/b", "@local/c"]),
+            ts_file("packages/shared/src/a.ts", &[]),
+            ts_file("packages/shared/src/b.ts", &[]),
+            ts_file("packages/override/src/b.ts", &[]),
+            ts_file("apps/web/src/c.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let targets: HashSet<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets.len(), 3, "got {:?}", targets);
+        assert!(targets.contains("packages/shared/src/a.ts"));
+        assert!(targets.contains("packages/override/src/b.ts"));
+        assert!(targets.contains("apps/web/src/c.ts"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_tries_every_replacement_in_order() {
+        let tmp = unique_tmp("multi_repl");
+        std::fs::create_dir_all(tmp.join("src/first")).unwrap();
+        std::fs::create_dir_all(tmp.join("src/second")).unwrap();
+        std::fs::create_dir_all(tmp.join("src/third")).unwrap();
+        std::fs::write(
+            tmp.join("tsconfig.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@kit/*": ["./src/first/*", "./src/second/*", "./src/third/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("src/app.ts", &["@kit/widget"]),
+            ts_file("src/second/widget.ts", &[]),
+            ts_file("src/third/widget.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1);
+        assert_eq!(gr.import_edges[0].to_file, "src/second/widget.ts");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_solution_style_references_govern_included_files() {
+        let tmp = unique_tmp("refs");
+        std::fs::create_dir_all(tmp.join("app/src/components")).unwrap();
+        std::fs::write(
+            tmp.join("app/tsconfig.json"),
+            r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("app/tsconfig.app.json"),
+            r#"{
+              "compilerOptions": {
+                /* Bundler mode */
+                "paths": { "@/*": ["./src/*"] }
+              },
+              "include": ["src"]
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("app/src/main.ts", &["@/components/Button"]),
+            ts_file("app/src/components/Button.tsx", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1);
+        assert_eq!(gr.import_edges[0].to_file, "app/src/components/Button.tsx");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extensionless_and_js_imports_use_fixed_source_order_and_never_land_on_css() {
+        let tmp = unique_tmp("ext_order");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let files = vec![
+            ts_file(
+                "src/App.tsx",
+                &[
+                    "./Panel.js",
+                    "./Panel",
+                    "./OnlyStyle",
+                    "./OnlyStyle.js",
+                    "./OnlyStyle.css",
+                    "./user.service",
+                    "./user.service.js",
+                    "./both",
+                ],
+            ),
+            make_file("Panel.css", "src/Panel.css", "css", None),
+            ts_file("src/Panel.tsx", &[]),
+            make_file("OnlyStyle.css", "src/OnlyStyle.css", "css", None),
+            ts_file("src/user.service.ts", &[]),
+            ts_file("src/both.ts", &[]),
+            ts_file("src/both.js", &[]),
+            ts_file("src/js_caller.js", &["./both"]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        let app_targets: Vec<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "src/App.tsx")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert!(app_targets.contains(&"src/Panel.tsx"), "got {:?}", app_targets);
+        assert!(!app_targets.contains(&"src/Panel.css"), "must never land on Panel.css");
+        assert!(app_targets.contains(&"src/OnlyStyle.css"), "explicit .css import should match");
+        assert!(app_targets.contains(&"src/user.service.ts"));
+        assert!(app_targets.contains(&"src/both.ts"), "TS prefers .ts over .js");
+        assert!(!app_targets.contains(&"src/both.js"));
+
+        let js_targets: Vec<&str> = gr
+            .import_edges
+            .iter()
+            .filter(|e| e.from_file == "src/js_caller.js")
+            .map(|e| e.to_file.as_str())
+            .collect();
+        assert_eq!(js_targets, vec!["src/both.js"], "JS prefers .js over .ts");
+
+        // `./OnlyStyle` and `./OnlyStyle.js` must NOT land on OnlyStyle.css — they stay unresolved.
+        let unresolved_specs: Vec<&str> = gr
+            .unresolved_internal
+            .iter()
+            .map(|u| u.specifier.as_str())
+            .collect();
+        assert!(unresolved_specs.contains(&"./OnlyStyle"));
+        assert!(unresolved_specs.contains(&"./OnlyStyle.js"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bare_external_specifier_never_hijacks_local_file_by_suffix_or_folder() {
+        let tmp = unique_tmp("bare_external");
+        std::fs::create_dir_all(tmp.join("src/boot")).unwrap();
+
+        let files = vec![
+            ts_file(
+                "src/app.ts",
+                &[
+                    "@vendor/query-kit", // must NOT suffix-match src/boot/query-kit.ts
+                    "helper",            // must NOT same-folder-match src/helper.ts
+                    "lodash/merge",      // must NOT suffix-match src/boot/merge.ts
+                ],
+            ),
+            ts_file("src/boot/query-kit.ts", &[]),
+            ts_file("src/helper.ts", &[]),
+            ts_file("src/boot/merge.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert!(
+            gr.import_edges.is_empty(),
+            "external bare specifiers must create 0 edges, got {:?}",
+            gr.import_edges
+        );
+        assert!(
+            gr.unresolved_internal.is_empty(),
+            "external bare specifiers must not appear in unresolved_internal, got {:?}",
+            gr.unresolved_internal
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_packages_resolve_and_unresolved_internal_reports_kind_and_line() {
+        let tmp = unique_tmp("workspace_and_unresolved");
+        std::fs::create_dir_all(tmp.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{ "name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/core/package.json"),
+            r#"{ "name": "@acme/core" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/*"] } } }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/web/src/entry.ts", &[]),
+            ts_file("apps/web/src/present.ts", &[]),
+            ts_file("packages/core/src/index.ts", &[]),
+            ts_file("packages/core/src/math.ts", &[]),
+        ];
+        let mut sites = HashMap::new();
+        sites.insert(
+            "apps/web/src/entry.ts".to_string(),
+            vec![
+                ("@acme/core".to_string(), 1),
+                ("@acme/core/math".to_string(), 2),
+                ("@app/present".to_string(), 3),
+                ("./missing-rel".to_string(), 5),
+                ("@app/missing-alias".to_string(), 8),
+                ("@acme/core/missing-subpath".to_string(), 11),
+                ("react".to_string(), 14),
+            ],
+        );
+
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, Some(&sites));
+
+        let targets: HashSet<&str> = gr.import_edges.iter().map(|e| e.to_file.as_str()).collect();
+        assert_eq!(targets.len(), 3, "got {:?}", targets);
+        assert!(targets.contains("packages/core/src/index.ts"));
+        assert!(targets.contains("packages/core/src/math.ts"));
+        assert!(targets.contains("apps/web/src/present.ts"));
+
+        assert_eq!(gr.unresolved_internal.len(), 3, "got {:?}", gr.unresolved_internal);
+        assert_eq!(gr.unresolved_internal[0].line, 5);
+        assert_eq!(gr.unresolved_internal[0].specifier, "./missing-rel");
+        assert_eq!(gr.unresolved_internal[0].kind, UnresolvedImportKind::Relative);
+
+        assert_eq!(gr.unresolved_internal[1].line, 8);
+        assert_eq!(gr.unresolved_internal[1].specifier, "@app/missing-alias");
+        assert_eq!(gr.unresolved_internal[1].kind, UnresolvedImportKind::Alias);
+
+        assert_eq!(gr.unresolved_internal[2].line, 11);
+        assert_eq!(gr.unresolved_internal[2].specifier, "@acme/core/missing-subpath");
+        assert_eq!(gr.unresolved_internal[2].kind, UnresolvedImportKind::Workspace);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_extends_cycle_does_not_infinite_loop() {
+        let tmp = unique_tmp("cycle");
+        std::fs::write(tmp.join("tsconfig.json"), r#"{ "extends": "./tsconfig.b.json" }"#).unwrap();
+        std::fs::write(tmp.join("tsconfig.b.json"), r#"{ "extends": "./tsconfig.json" }"#).unwrap();
+
+        let files = vec![ts_file("src/a.ts", &["external-pkg"])];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+        assert!(gr.import_edges.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn directory_index_resolution_is_deterministic_by_language_order() {
+        let tmp = unique_tmp("index_determinism");
+        std::fs::create_dir_all(tmp.join("src/utils")).unwrap();
+
+        let files = vec![
+            ts_file("src/a.ts", &["./utils"]),
+            ts_file("src/b.js", &["./utils"]),
+            ts_file("src/utils/index.ts", &[]),
+            ts_file("src/utils/index.js", &[]),
+            make_file("index.css", "src/utils/index.css", "css", None),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+
+        for _ in 0..10 {
+            let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+            let ts_edge = gr.import_edges.iter().find(|e| e.from_file == "src/a.ts").unwrap();
+            let js_edge = gr.import_edges.iter().find(|e| e.from_file == "src/b.js").unwrap();
+            assert_eq!(ts_edge.to_file, "src/utils/index.ts");
+            assert_eq!(js_edge.to_file, "src/utils/index.js");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_single_string_extends_and_config_dir_variable() {
+        let tmp = unique_tmp("string_extends_configdir");
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+        std::fs::write(
+            tmp.join("tsconfig.base.json"),
+            r#"{
+              "compilerOptions": {
+                "paths": {
+                  "@/*": ["${configDir}/src/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{ "extends": "../../tsconfig.base" }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/web/src/main.ts", &["@/util"]),
+            ts_file("apps/web/src/util.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1);
+        assert_eq!(gr.import_edges[0].to_file, "apps/web/src/util.ts");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

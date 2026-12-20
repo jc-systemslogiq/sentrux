@@ -754,3 +754,246 @@ pub use self::common::{
     FailedParseFile, LanguageCoverage, MissingGrammar, ScanCoverage, ScanCoverageError,
     ScanOptions, ScanResult, UnresolvedImport, UnresolvedImportKind,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::snapshot::flatten_files_ref;
+    use std::process::Command;
+
+    fn default_limits() -> ScanLimits {
+        ScanLimits {
+            max_file_size_kb: 2048,
+            max_parse_size_kb: 512,
+            max_call_targets: 5,
+        }
+    }
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sentrux_scan_test_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git command should run");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn git_scan_includes_untracked_skips_ignored_and_handles_deleted_files() {
+        let tmp = unique_tmp("git_untracked_deleted");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join(".gitignore"), "ignored.ts\n").unwrap();
+        fs::write(tmp.join("src/tracked.ts"), "export function alpha() { return 1; }\n").unwrap();
+        fs::write(tmp.join("src/deleted.ts"), "export function gone() { return 2; }\n").unwrap();
+
+        git(&tmp, &["init", "-q"]);
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-q", "-m", "initial"]);
+
+        // Add untracked file (not ignored), add gitignored file, and delete tracked file on disk.
+        fs::write(
+            tmp.join("src/untracked.ts"),
+            "import { alpha } from './tracked';\nexport const beta = alpha();\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("ignored.ts"), "export const secret = 42;\n").unwrap();
+        fs::remove_file(tmp.join("src/deleted.ts")).unwrap();
+
+        // Default scan: includes tracked + untracked, excludes gitignored, survives deleted file.
+        let default_res = scan_directory_with_options(
+            tmp.to_str().unwrap(),
+            None,
+            None,
+            &default_limits(),
+            &ScanOptions { tracked_only: false },
+            None,
+        )
+        .expect("default git scan succeeds");
+        let default_paths: Vec<String> = flatten_files_ref(&default_res.snapshot.root)
+            .into_iter()
+            .map(|f| f.path.clone())
+            .collect();
+        assert!(default_paths.contains(&"src/tracked.ts".to_string()));
+        assert!(default_paths.contains(&"src/untracked.ts".to_string()));
+        assert!(!default_paths.contains(&"ignored.ts".to_string()));
+        assert!(!default_paths.contains(&"src/deleted.ts".to_string()));
+
+        // --tracked-only scan: excludes untracked, still survives deleted file.
+        let tracked_res = scan_directory_with_options(
+            tmp.to_str().unwrap(),
+            None,
+            None,
+            &default_limits(),
+            &ScanOptions { tracked_only: true },
+            None,
+        )
+        .expect("tracked-only git scan succeeds");
+        let tracked_paths: Vec<String> = flatten_files_ref(&tracked_res.snapshot.root)
+            .into_iter()
+            .map(|f| f.path.clone())
+            .collect();
+        assert!(tracked_paths.contains(&"src/tracked.ts".to_string()));
+        assert!(!tracked_paths.contains(&"src/untracked.ts".to_string()));
+        assert!(!tracked_paths.contains(&"src/deleted.ts".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_git_scan_scopes_ignored_dirs_per_language_preserving_lib() {
+        let tmp = unique_tmp("per_lang_ignored_dirs");
+        fs::create_dir_all(tmp.join("web/src/lib")).unwrap();
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(tmp.join("dist")).unwrap();
+
+        fs::write(tmp.join("web/src/lib/util.ts"), "export const x = 1;\n").unwrap();
+        fs::write(tmp.join("lib/shard.cr"), "def shard_fn\n  1\nend\n").unwrap();
+        fs::write(tmp.join("node_modules/pkg/index.ts"), "export const y = 2;\n").unwrap();
+        fs::write(tmp.join("dist/bundle.js"), "export const z = 3;\n").unwrap();
+        fs::write(tmp.join("dist/helper.py"), "def helper():\n    return 4\n").unwrap();
+
+        let res = scan_directory(
+            tmp.to_str().unwrap(),
+            None,
+            None,
+            &default_limits(),
+            None,
+        )
+        .expect("non-git scan succeeds");
+
+        let paths: Vec<String> = flatten_files_ref(&res.snapshot.root)
+            .into_iter()
+            .map(|f| f.path.clone())
+            .collect();
+
+        // Crystal/Pascal ignoring `lib` must NOT hide TypeScript files under `web/src/lib/`.
+        assert!(
+            paths.contains(&"web/src/lib/util.ts".to_string()),
+            "TS file under lib/ must be kept, got {:?}",
+            paths
+        );
+        // JS ignoring `dist` must NOT hide Python files under `dist/`.
+        assert!(
+            paths.contains(&"dist/helper.py".to_string()),
+            "Python file under dist/ must be kept, got {:?}",
+            paths
+        );
+        // Each language's own ignored_dirs still applies to files of that language.
+        assert!(!paths.contains(&"lib/shard.cr".to_string()));
+        assert!(!paths.contains(&"node_modules/pkg/index.ts".to_string()));
+        assert!(!paths.contains(&"dist/bundle.js".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn coverage_validation_distinguishes_missing_grammar_parse_failure_and_empty_repo() {
+        // 1. Missing grammar error names language, count, path, and both resolutions.
+        let mut cov = ScanCoverage {
+            files_found: 3,
+            files_parsed: 0,
+            files_skipped: 3,
+            files_failed: 0,
+            source_files_found: 3,
+            languages: BTreeMap::new(),
+            missing_grammars: vec![MissingGrammar {
+                language: "typescript".into(),
+                file_count: 3,
+                expected_path: "/opt/plugins/typescript/grammars/linux-x86_64.so".into(),
+                load_error: None,
+            }],
+            failed_files: vec![],
+        };
+        let err = cov.validate("/repo").unwrap_err().to_string();
+        assert!(err.contains("typescript"), "{err}");
+        assert!(err.contains("3 files"), "{err}");
+        assert!(err.contains("/opt/plugins/typescript/grammars/linux-x86_64.so"), "{err}");
+        assert!(err.contains("Install the grammar"), "{err}");
+        assert!(err.contains(".sentrux/exclude"), "{err}");
+
+        // 2. Parser returning no tree is reported as a failure.
+        cov.missing_grammars.clear();
+        cov.files_failed = 1;
+        cov.files_parsed = 2;
+        cov.failed_files.push(FailedParseFile {
+            path: "src/unparseable.ts".into(),
+            language: "typescript".into(),
+        });
+        let err = cov.validate("/repo").unwrap_err().to_string();
+        assert!(err.contains("no syntax tree"), "{err}");
+        assert!(err.contains("src/unparseable.ts"), "{err}");
+
+        // 3. No source files of a known language gets its own clear message.
+        let empty = ScanCoverage {
+            files_found: 2,
+            files_parsed: 0,
+            files_skipped: 2,
+            files_failed: 0,
+            source_files_found: 0,
+            languages: BTreeMap::new(),
+            missing_grammars: vec![],
+            failed_files: vec![],
+        };
+        let err = empty.validate("/docs-only").unwrap_err().to_string();
+        assert!(err.contains("no source files of a known language"), "{err}");
+
+        // 4. Known source files found, grammars loaded, yet 0 parsed (e.g. all oversized).
+        let none_parsed = ScanCoverage {
+            files_found: 2,
+            files_parsed: 0,
+            files_skipped: 2,
+            files_failed: 0,
+            source_files_found: 2,
+            languages: BTreeMap::new(),
+            missing_grammars: vec![],
+            failed_files: vec![],
+        };
+        let err = none_parsed.validate("/huge").unwrap_err().to_string();
+        assert!(err.contains("no files could be parsed"), "{err}");
+    }
+
+    #[test]
+    fn syntax_error_file_that_produces_tree_is_not_a_parse_failure() {
+        let tmp = unique_tmp("syntax_err");
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        // Deliberate syntax error — tree-sitter still produces a tree with ERROR nodes.
+        fs::write(
+            tmp.join("src/broken.ts"),
+            "export function broken( {\n  return 1 + ;\n",
+        )
+        .unwrap();
+
+        let res = scan_directory(
+            tmp.to_str().unwrap(),
+            None,
+            None,
+            &default_limits(),
+            None,
+        )
+        .expect("scan succeeds");
+
+        if lang_registry::is_grammar_loaded("typescript") {
+            assert_eq!(res.coverage.files_parsed, 1);
+            assert_eq!(res.coverage.files_failed, 0);
+            assert!(res.coverage.validate(tmp.to_str().unwrap()).is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

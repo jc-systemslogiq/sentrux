@@ -553,3 +553,33 @@ pub(crate) fn parse_bytes(content: &[u8], lang: &str) -> Option<StructuralAnalys
     })?;
     Some(extract_with_queries(&tree, content, query, lang))
 }
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn parse_outcome_distinguishes_missing_grammar_and_syntax_error_tree() {
+        assert!(matches!(
+            parse_file_from_content_detailed(b"fn x() {}", "nonexistent_language_xyz"),
+            ParseOutcome::MissingGrammar
+        ));
+
+        if lang_registry::is_grammar_loaded("typescript") {
+            let outcome = parse_file_from_content_detailed(
+                b"export function broken( {\n  return 1 + ;\n",
+                "typescript",
+            );
+            assert!(
+                matches!(outcome, ParseOutcome::Parsed(_)),
+                "syntax errors that still produce a tree must not be a ParseFailed outcome"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_without_language_returns_none_representing_no_tree() {
+        let mut parser = Parser::new();
+        assert!(parser.parse(b"export const x = 1;", None).is_none());
+    }
+}
