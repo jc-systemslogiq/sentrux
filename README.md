@@ -81,7 +81,7 @@ sentrux diagnostics . --format json  # machine-readable agent diagnostics
 sentrux file-detail . src/main.rs --format json  # focused file metrics
 ```
 
-For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md).
+For CLI-first agent workflows, see [CLI Advisor](docs/cli-advisor.md). In JSON output (`sentrux debt --format json` and `sentrux diagnostics --format json`), the `findings` list includes every un-merged finding across `cycle`, `god_file`, `hotspot`, `large_file`, `complex_function`, `long_function`, `cog_complex_function`, and `high_param_function`; dead functions and duplicate groups are intentionally omitted from `findings`.
 
 **Connect to your AI agent (optional)**
 
@@ -215,30 +215,34 @@ Define architectural constraints. Enforce them in CI. Let the agent know the bou
 ```toml
 [constraints]
 max_cycles = 0
-max_coupling = "B"
+max_coupling_score = 0.35
 max_cc = 25
 no_god_files = true
+
+# Lower order = outer/top layer; layers may only import equal or higher order.
+[[layers]]
+name = "app"
+paths = ["src/app/*"]
+order = 0
 
 [[layers]]
 name = "core"
 paths = ["src/core/*"]
-order = 0
-
-[[layers]]
-name = "app"
-paths = ["src/app/*"]
 order = 2
 
 [[boundaries]]
-from = "src/app/*"
-to = "src/core/internal/*"
+from = "src/app/**"
+to = "src/core/internal/**"
 reason = "App must not depend on core internals"
 ```
 
 ```bash
 sentrux check .
 # ✓ All rules pass — Quality: 7342
+sentrux check . --format json
 ```
+
+Rule patterns use segment-wise glob matching (`*` within a path segment, `**` across segments, `?` for one character). Like `.gitignore`, a rule pattern without a `/` (such as `*.ts`) matches the file name at any depth, while patterns containing a `/` (such as `dir/*.ts`, `src/util/**`, or `/root.ts`) are anchored to the repository root. Patterns in `.sentrux/exclude` remain anchored to the repository root.
 
 ## Supported languages
 

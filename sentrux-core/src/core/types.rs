@@ -71,6 +71,9 @@ pub struct StructuralAnalysis {
 pub struct FuncInfo {
     /// Function name
     pub n: String,
+    /// Qualified symbol name including enclosing scopes (e.g., "MyClass::method"), if nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qn: Option<String>,
     /// Start line (1-based)
     pub sl: u32,
     /// End line (1-based)

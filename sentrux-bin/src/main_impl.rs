@@ -97,6 +97,10 @@ enum Command {
         /// Directory to check
         #[arg(default_value = ".")]
         path: String,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Structural regression gate — compare against a saved baseline
@@ -306,8 +310,8 @@ pub fn run() -> eframe::Result<()> {
     let show_unresolved = cli.unresolved_internal;
 
     match cli.command {
-        Some(Command::Check { path }) => {
-            std::process::exit(run_check(&path, &scan_options, show_unresolved));
+        Some(Command::Check { path, format }) => {
+            std::process::exit(run_check(&path, format, &scan_options, show_unresolved));
         }
         Some(Command::Gate { save, path }) => {
             std::process::exit(run_gate(&path, save, &scan_options, show_unresolved));
@@ -562,6 +566,9 @@ enum CoveragePolicy {
     StrictJson,
     /// Advisory text commands and `--unresolved-internal`: warn on stderr and still produce output.
     WarnOnly,
+    /// Caller validates coverage after rendering (used by `check --format json` so it emits JSON
+    /// including `coverage` even when coverage fails, then exits non-zero).
+    Deferred,
 }
 
 /// Scan a directory for CLI commands and apply the command's coverage validation policy.
@@ -613,6 +620,7 @@ fn scan_for_cli(
                 eprintln!("{warning}");
             }
         }
+        CoveragePolicy::Deferred => {}
     }
 
     Ok(result)
@@ -689,6 +697,7 @@ fn run_unresolved_internal(path: &str, options: &analysis::scanner::ScanOptions)
 /// Run architectural rules check from CLI. Returns exit code.
 fn run_check(
     path: &str,
+    format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
@@ -698,16 +707,26 @@ fn run_check(
         return 1;
     }
 
-    let config = match metrics::rules::RulesConfig::try_load(root) {
-        Some(c) => c,
-        None => {
+    let config = match metrics::rules::RulesConfig::load_from_root(root) {
+        Ok(c) => c,
+        Err(metrics::rules::RulesLoadError::NotFound(_)) => {
             eprintln!("No .sentrux/rules.toml found in {path}");
             eprintln!("Create one to define architectural constraints.");
             return 1;
         }
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
     };
 
-    let result = match scan_for_cli(path, options, CoveragePolicy::StrictGate) {
+    let policy = match format {
+        OutputFormat::Text => CoveragePolicy::StrictGate,
+        // For JSON output, still emit the report (including `coverage`) on coverage
+        // failures and then exit non-zero.
+        OutputFormat::Json => CoveragePolicy::Deferred,
+    };
+    let result = match scan_for_cli(path, options, policy) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -716,14 +735,49 @@ fn run_check(
     let arch_report = metrics::arch::compute_arch(&result.snapshot);
     let check = metrics::rules::check_rules(&config, &health, &arch_report, &result.snapshot.import_graph);
 
-    let code = print_check_results(&check, &health, &arch_report, &result.coverage);
-    if show_unresolved {
-        print_unresolved_internal(&result.unresolved_internal);
+    match format {
+        OutputFormat::Text => {
+            let code = print_check_results(&check, &health, &arch_report, &result.coverage);
+            if show_unresolved {
+                print_unresolved_internal(&result.unresolved_internal);
+            }
+            code
+        }
+        OutputFormat::Json => {
+            let mut coverage_failed = false;
+            if let Err(err) = result.coverage.validate_parse(path) {
+                eprintln!("{err}");
+                coverage_failed = true;
+            }
+            for err in result.coverage.gate_errors() {
+                eprintln!("{err}");
+                coverage_failed = true;
+            }
+            let mut report = metrics::rules::build_check_report(&check, &health);
+            if coverage_failed {
+                report.passed = false;
+            }
+            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            match render_versioned_json(value, &result.coverage, unresolved) {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            }
+            if report.passed { 0 } else { 1 }
+        }
     }
-    code
 }
 
-/// Print check results and return exit code (0 = pass, 1 = violations).
+/// Print check results and return exit code (0 = pass, 1 = error violations).
 fn print_check_results(
     check: &metrics::rules::RuleCheckResult,
     health: &metrics::HealthReport,
@@ -739,18 +793,29 @@ fn print_check_results(
         println!("✓ All rules pass");
         0
     } else {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
         for v in &check.violations {
             let icon = match v.severity {
-                metrics::rules::Severity::Error => "✗",
-                metrics::rules::Severity::Warning => "⚠",
+                metrics::rules::Severity::Error => { errors += 1; "✗" }
+                metrics::rules::Severity::Warning => { warnings += 1; "⚠" }
             };
             println!("{icon} [{:?}] {}: {}", v.severity, v.rule, v.message);
-            for f in &v.files {
+            let preview_limit = if v.rule == "max_upward_violations" { 5 } else { v.files.len() };
+            for f in v.files.iter().take(preview_limit) {
                 println!("    {f}");
             }
         }
-        println!("\n✗ {} violation(s) found", check.violations.len());
-        1
+        if check.passed {
+            println!("\n✓ All rules pass ({warnings} warning(s))");
+            0
+        } else if warnings == 0 {
+            println!("\n✗ {} violation(s) found", errors);
+            1
+        } else {
+            println!("\n✗ {errors} error(s), {warnings} warning(s) found");
+            1
+        }
     }
 }
 
@@ -835,7 +900,7 @@ fn print_debt_report(
 
     print_file_metric_section("God files by fan-out", &health.god_files, "fan-out", limit);
     print_file_metric_section("Hotspots by fan-in", &health.hotspot_files, "fan-in", limit);
-    print_cycles(&health.circular_dep_files, limit);
+    print_cycles(&health.cycles, limit);
     print_func_metric_section(
         "Complex functions by cyclomatic complexity",
         &health.complex_functions,
@@ -1177,7 +1242,7 @@ fn print_func_metric_section(
     print_more_count(metrics.len(), limit);
 }
 
-fn print_cycles(cycles: &[Vec<String>], limit: usize) {
+fn print_cycles(cycles: &[metrics::CycleDetail], limit: usize) {
     println!("\nCycles");
     if cycles.is_empty() {
         println!("  none");
@@ -1185,7 +1250,14 @@ fn print_cycles(cycles: &[Vec<String>], limit: usize) {
     }
 
     for (index, cycle) in cycles.iter().take(limit).enumerate() {
-        println!("  {}. {}", index + 1, cycle.join(" -> "));
+        println!("  {}. {}", index + 1, cycle.path.join(" -> "));
+        println!("     members ({}): {}", cycle.members.len(), cycle.members.join(", "));
+        let cut: Vec<String> = cycle
+            .cut_edges
+            .iter()
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect();
+        println!("     a cut ({}): {}", cut.len(), cut.join(", "));
     }
     print_more_count(cycles.len(), limit);
 }
@@ -1773,6 +1845,18 @@ fn download_standard_grammars() {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn parses_check_json_format() {
+        let cli = Cli::try_parse_from(["sentrux", "check", ".", "--format", "json"]).unwrap();
+        match cli.command {
+            Some(Command::Check { path, format }) => {
+                assert_eq!(path, ".");
+                assert_eq!(format, OutputFormat::Json);
+            }
+            _ => panic!("expected check command"),
+        }
+    }
 
     #[test]
     fn parses_debt_json_format() {

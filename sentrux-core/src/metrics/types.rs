@@ -22,8 +22,10 @@ pub struct HealthReport {
     pub coupling_score: f64,
     /// Number of strongly connected components (circular dependency cycles)
     pub circular_dep_count: usize,
-    /// Files involved in each circular dependency cycle
+    /// Files involved in each circular dependency cycle (sorted members per SCC)
     pub circular_dep_files: Vec<Vec<String>>,
+    /// Detailed circular dependencies: real shortest directed path, all members, and a cut
+    pub cycles: Vec<super::cycles::CycleDetail>,
     /// Total import edges in the dependency graph
     pub total_import_edges: usize,
     /// Import edges that cross module boundaries
@@ -109,24 +111,34 @@ pub struct HealthReport {
 
 }
 
-/// A file-level metric: path + numeric value (e.g., fan-out count, line count).
+/// A file-level metric: path + numeric value + threshold (e.g., fan-out count, line count).
 #[derive(Debug, Clone)]
 pub struct FileMetric {
     /// Relative file path
     pub path: String,
     /// Metric value (fan-out, fan-in, line count, etc.)
     pub value: usize,
+    /// Threshold that triggered this finding (0 for unfiltered collections)
+    pub threshold: usize,
 }
 
-/// A function-level metric: file + function name + numeric value.
+/// A function-level metric: file + function name + location + numeric value + threshold.
 #[derive(Debug, Clone)]
 pub struct FuncMetric {
     /// File containing the function
     pub file: String,
     /// Function name
     pub func: String,
-    /// Metric value (cyclomatic complexity or line count)
+    /// Qualified symbol name including enclosing scopes (or `func` if top-level)
+    pub qualified_func: String,
+    /// Start line (1-based; 0 if unavailable)
+    pub start_line: u32,
+    /// End line (1-based; 0 if unavailable)
+    pub end_line: u32,
+    /// Metric value (cyclomatic complexity, line count, cognitive complexity, or param count)
     pub value: u32,
+    /// Threshold that triggered this finding (0 for unfiltered collections)
+    pub threshold: u32,
 }
 
 /// Robert C. Martin's Instability metric: I = Ce / (Ca + Ce)
@@ -195,6 +207,7 @@ pub(crate) struct ModuleMetrics {
     pub(crate) avg_cohesion: Option<f64>,
     pub(crate) max_depth: u32,
     pub(crate) circular_dep_files: Vec<Vec<String>>,
+    pub(crate) cycles: Vec<super::cycles::CycleDetail>,
     pub(crate) circular_dep_count: usize,
 }
 

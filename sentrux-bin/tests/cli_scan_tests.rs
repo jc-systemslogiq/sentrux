@@ -922,3 +922,53 @@ fn plugin_sync_reports_write_error_and_exits_nonzero() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn startup_plugin_sync_continues_after_write_error_while_explicit_sync_collects_all_errors() {
+    let base = unique_dir("sync_continue_vs_explicit");
+
+    // 1. Startup sync: block the first embedded plugin (`bash`) with a conflicting directory.
+    //    Startup command must still succeed and still sync later plugins (e.g. `typescript`).
+    let startup_plugins = base.join("startup_plugins");
+    fs::create_dir_all(startup_plugins.join("bash/plugin.toml")).unwrap();
+    let startup_str = startup_plugins.to_string_lossy().to_string();
+
+    let list_out = run_sentrux(
+        &["plugin", "list"],
+        &[("SENTRUX_PLUGINS_DIR", startup_str.as_str())],
+    );
+    assert!(
+        list_out.status.success(),
+        "startup sync must not fail command on a single plugin write error: stderr={}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    assert!(
+        startup_plugins.join("typescript/plugin.toml").is_file(),
+        "startup sync must continue syncing subsequent plugins after a write error"
+    );
+
+    // 2. Explicit `plugin sync`: block two plugins (`bash` and `rust`).
+    //    It must collect BOTH errors, report them, still sync other plugins, and exit non-zero.
+    let explicit_plugins = base.join("explicit_plugins");
+    fs::create_dir_all(explicit_plugins.join("bash/plugin.toml")).unwrap();
+    fs::create_dir_all(explicit_plugins.join("rust/plugin.toml")).unwrap();
+    let explicit_str = explicit_plugins.to_string_lossy().to_string();
+
+    let sync_out = run_sentrux(
+        &["plugin", "sync"],
+        &[("SENTRUX_PLUGINS_DIR", explicit_str.as_str())],
+    );
+    assert!(
+        !sync_out.status.success(),
+        "explicit plugin sync must exit non-zero when write errors occur"
+    );
+    let stderr = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(stderr.contains("bash"), "stderr must report bash error: {stderr}");
+    assert!(stderr.contains("rust"), "stderr must report rust error: {stderr}");
+    assert!(
+        explicit_plugins.join("typescript/plugin.toml").is_file(),
+        "explicit plugin sync should still write unaffected plugins while collecting errors"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -501,4 +501,185 @@ main "$@"
         assert!(sa.imp.is_none() || sa.imp.as_ref().unwrap().is_empty(), "should have no imports");
     }
 
+    #[test]
+    fn qualified_symbols_capture_enclosing_scopes() {
+        // TypeScript: class methods + nested arrow helper + top-level function
+        let ts_code = br#"
+export class AlphaService {
+    run() {
+        const helper = () => 1;
+        return helper();
+    }
+}
+export class BetaService {
+    run() {
+        return 2;
+    }
+}
+export function topLevel() {
+    return 3;
+}
+"#;
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let ts_qns: Vec<(&str, Option<&str>)> = ts_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            ts_qns.contains(&("run", Some("AlphaService::run"))),
+            "missing AlphaService::run, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("helper", Some("AlphaService::run::helper"))),
+            "missing AlphaService::run::helper, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("run", Some("BetaService::run"))),
+            "missing BetaService::run, got {:?}",
+            ts_qns
+        );
+        assert!(
+            ts_qns.contains(&("topLevel", None)),
+            "topLevel should not have enclosing qualifier, got {:?}",
+            ts_qns
+        );
+
+        // Rust: impl methods, trait impl methods, and nested functions
+        let rs_code = br#"
+mod inner {
+    struct Engine;
+    impl Engine {
+        fn start(&self) {
+            fn step() {}
+            step();
+        }
+    }
+    impl Default for Engine {
+        fn default() -> Self { Engine }
+    }
+}
+"#;
+        let rs_sa = parse_bytes(rs_code, "rust").expect("rust parse failed");
+        let rs_fns = rs_sa.functions.as_ref().expect("no rust functions");
+        let rs_qns: Vec<(&str, Option<&str>)> = rs_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            rs_qns.contains(&("start", Some("inner::Engine::start"))),
+            "missing inner::Engine::start, got {:?}",
+            rs_qns
+        );
+        assert!(
+            rs_qns.contains(&("step", Some("inner::Engine::start::step"))),
+            "missing inner::Engine::start::step, got {:?}",
+            rs_qns
+        );
+        assert!(
+            rs_qns.contains(&("default", Some("inner::Engine::Default::default"))),
+            "missing inner::Engine::Default::default, got {:?}",
+            rs_qns
+        );
+
+        // Python: class method and nested function
+        let py_code = br#"
+class Worker:
+    def process(self):
+        def check():
+            return True
+        return check()
+"#;
+        let py_sa = parse_bytes(py_code, "python").expect("python parse failed");
+        let py_fns = py_sa.functions.as_ref().expect("no python functions");
+        let py_qns: Vec<(&str, Option<&str>)> = py_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert!(
+            py_qns.contains(&("process", Some("Worker::process"))),
+            "missing Worker::process, got {:?}",
+            py_qns
+        );
+        assert!(
+            py_qns.contains(&("check", Some("Worker::process::check"))),
+            "missing Worker::process::check, got {:?}",
+            py_qns
+        );
+    }
+
+    #[test]
+    fn same_line_comma_separated_arrow_functions_keep_both() {
+        let multi_code = b"const start = () => 1, stop = () => 2;\n";
+        let multi_sa = parse_bytes(multi_code, "typescript").expect("ts parse failed");
+        let multi_fns = multi_sa.functions.as_ref().expect("no ts functions");
+        let multi_names: Vec<&str> = multi_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(multi_fns.len(), 2, "expected 2 functions, got {:?}", multi_names);
+        assert!(multi_names.contains(&"start"), "got {:?}", multi_names);
+        assert!(multi_names.contains(&"stop"), "got {:?}", multi_names);
+    }
+
+    #[test]
+    fn same_line_named_function_expression_deduplicates_nested_span() {
+        let named_expr = b"const run = function run() {};\n";
+        let named_sa = parse_bytes(named_expr, "typescript").expect("ts parse failed");
+        let named_fns = named_sa.functions.as_ref().expect("no ts functions");
+        let named_names: Vec<&str> = named_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(named_fns.len(), 1, "expected 1 function, got {:?}", named_names);
+        assert_eq!(named_names, vec!["run"]);
+    }
+
+    #[test]
+    fn same_line_two_classes_with_same_method_name_keep_both() {
+        let ts_code = b"class First { run() { return 1; } } class Second { run() { return 2; } }\n";
+        let ts_sa = parse_bytes(ts_code, "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let ts_qns: Vec<(&str, Option<&str>)> = ts_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert_eq!(ts_fns.len(), 2, "expected both same-line methods, got {:?}", ts_qns);
+        assert!(ts_qns.contains(&("run", Some("First::run"))), "got {:?}", ts_qns);
+        assert!(ts_qns.contains(&("run", Some("Second::run"))), "got {:?}", ts_qns);
+
+        let rs_code = b"mod a { fn f() {} } mod b { fn f() {} }\n";
+        let rs_sa = parse_bytes(rs_code, "rust").expect("rust parse failed");
+        let rs_fns = rs_sa.functions.as_ref().expect("no rust functions");
+        let rs_qns: Vec<(&str, Option<&str>)> = rs_fns
+            .iter()
+            .map(|f| (f.n.as_str(), f.qn.as_deref()))
+            .collect();
+        assert_eq!(rs_fns.len(), 2, "expected both same-line rust fns, got {:?}", rs_qns);
+        assert!(rs_qns.contains(&("f", Some("a::f"))), "got {:?}", rs_qns);
+        assert!(rs_qns.contains(&("f", Some("b::f"))), "got {:?}", rs_qns);
+    }
+
+    #[test]
+    fn lua_table_with_two_methods_keeps_both() {
+        let lua_code = b"local M = {\n  first = function() return 1 end,\n  second = function() return 2 end,\n}\n";
+        let lua_sa = parse_bytes(lua_code, "lua").expect("lua parse failed");
+        let lua_fns = lua_sa.functions.as_ref().expect("no lua functions");
+        let lua_names: Vec<&str> = lua_fns.iter().map(|f| f.n.as_str()).collect();
+        assert_eq!(lua_fns.len(), 2, "expected 2 lua table methods, got {:?}", lua_names);
+        assert!(lua_names.contains(&"first"), "got {:?}", lua_names);
+        assert!(lua_names.contains(&"second"), "got {:?}", lua_names);
+    }
+
+    #[test]
+    fn long_enclosing_name_over_120_bytes_is_preserved() {
+        let long_class = format!("VeryLongServiceName{}", "Segment".repeat(20));
+        assert!(long_class.len() > 120);
+        let ts_code = format!("export class {long_class} {{\n  handle() {{ return 1; }}\n}}\n");
+        let ts_sa = parse_bytes(ts_code.as_bytes(), "typescript").expect("ts parse failed");
+        let ts_fns = ts_sa.functions.as_ref().expect("no ts functions");
+        let expected = format!("{long_class}::handle");
+        assert_eq!(
+            ts_fns[0].qn.as_deref(),
+            Some(expected.as_str()),
+            "enclosing name longer than 120 bytes must not be dropped"
+        );
+    }
+
 }

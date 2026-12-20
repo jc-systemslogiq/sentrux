@@ -15,6 +15,7 @@ pub mod rules;    // rules/mod.rs + checks.rs
 
 // ── Flat modules (remain at metrics root) ──
 pub mod cross_validation; // FREE: compression-based quality cross-check
+pub mod cycles;
 pub mod dsm;
 pub mod root_causes;
 pub mod stability;
@@ -22,6 +23,7 @@ pub mod testgap;
 pub mod types;
 pub mod whatif;
 
+pub use cycles::{CycleDetail, CycleEdge};
 pub use types::*;
 
 // ── Re-exports for backward compatibility ──
@@ -104,15 +106,19 @@ fn detect_god_files(
         .collect();
     let mut v: Vec<FileMetric> = fan_out
         .iter()
-        .filter(|(path, &count)| {
+        .filter_map(|(path, &count)| {
             let threshold = fan_out_threshold_for_path(path);
-            count > threshold
+            if count > threshold
                 && !entry_file_set.contains(path.as_str())
                 && !is_package_index_for_path(path)
+            {
+                Some(FileMetric { path: path.clone(), value: count, threshold })
+            } else {
+                None
+            }
         })
-        .map(|(path, &count)| FileMetric { path: path.clone(), value: count })
         .collect();
-    v.sort_unstable_by(|a, b| b.value.cmp(&a.value));
+    v.sort_unstable_by(|a, b| b.value.cmp(&a.value).then_with(|| a.path.cmp(&b.path)));
     v
 }
 
@@ -123,21 +129,24 @@ fn detect_god_files(
 fn detect_hotspot_files(fan_in: &HashMap<String, usize>, fan_out: &HashMap<String, usize>) -> Vec<FileMetric> {
     let mut v: Vec<FileMetric> = fan_in
         .iter()
-        .filter(|(path, &count)| {
+        .filter_map(|(path, &count)| {
             let threshold = fan_in_threshold_for_path(path);
-            if count <= threshold { return false; }
+            if count <= threshold { return None; }
             // Exclude package-index / barrel files — their high fan-in is an
             // artifact of re-exporting, not a design flaw.
-            if is_package_index_for_path(path) { return false; }
+            if is_package_index_for_path(path) { return None; }
             // Exclude stable foundations (I < 0.15): high fan-in + low fan-out
             // is GOOD architecture (Martin's SDP). Only flag unstable hotspots.
             let fo = *fan_out.get(path.as_str()).unwrap_or(&0);
             let instability = fo as f64 / (count + fo) as f64;
-            instability >= 0.15
+            if instability >= 0.15 {
+                Some(FileMetric { path: path.clone(), value: count, threshold })
+            } else {
+                None
+            }
         })
-        .map(|(path, &count)| FileMetric { path: path.clone(), value: count })
         .collect();
-    v.sort_unstable_by(|a, b| b.value.cmp(&a.value));
+    v.sort_unstable_by(|a, b| b.value.cmp(&a.value).then_with(|| a.path.cmp(&b.path)));
     v
 }
 
@@ -174,12 +183,45 @@ fn compute_instability(
     v
 }
 
+/// Resolve a qualified symbol name for a function within its file.
+/// Uses AST-captured `qn` when present; otherwise falls back to strictly enclosing
+/// function line spans in the same file, or the bare name `f.n` for top-level functions.
+fn resolve_qualified_func_name(
+    f: &crate::core::types::FuncInfo,
+    all_funcs: &[crate::core::types::FuncInfo],
+) -> String {
+    if let Some(ref qn) = f.qn {
+        return qn.clone();
+    }
+    if f.sl == 0 || f.el == 0 {
+        return f.n.clone();
+    }
+    let mut enclosing: Vec<(u32, u32, &str)> = all_funcs
+        .iter()
+        .filter(|other| {
+            other.sl > 0
+                && other.el > 0
+                && other.sl <= f.sl
+                && other.el >= f.el
+                && (other.sl < f.sl || other.el > f.el)
+        })
+        .map(|other| (other.sl, other.el, other.n.as_str()))
+        .collect();
+    if enclosing.is_empty() {
+        return f.n.clone();
+    }
+    enclosing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut parts: Vec<&str> = enclosing.into_iter().map(|(_, _, name)| name).collect();
+    parts.push(&f.n);
+    parts.join("::")
+}
+
 /// Collect functions exceeding a threshold on a given metric.
 /// `extract_value` receives the file (for language-aware thresholds) and each function.
-/// Returns Some(value) if the function exceeds the threshold.
+/// Returns `Some((value, threshold))` if the function should be collected.
 fn collect_functions_exceeding(
     files: &[&FileNode],
-    extract_value: impl Fn(&FileNode, &crate::core::types::FuncInfo) -> Option<u32>,
+    extract_value: impl Fn(&FileNode, &crate::core::types::FuncInfo) -> Option<(u32, u32)>,
 ) -> Vec<FuncMetric> {
     let mut result = Vec::new();
     for file in files {
@@ -188,16 +230,27 @@ fn collect_functions_exceeding(
             None => continue,
         };
         for f in funcs {
-            if let Some(value) = extract_value(file, f) {
+            if let Some((value, threshold)) = extract_value(file, f) {
                 result.push(FuncMetric {
                     file: file.path.clone(),
                     func: f.n.clone(),
+                    qualified_func: resolve_qualified_func_name(f, funcs),
+                    start_line: f.sl,
+                    end_line: f.el,
                     value,
+                    threshold,
                 });
             }
         }
     }
-    result.sort_unstable_by(|a, b| b.value.cmp(&a.value));
+    result.sort_unstable_by(|a, b| {
+        b.value
+            .cmp(&a.value)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.end_line.cmp(&b.end_line))
+            .then_with(|| a.qualified_func.cmp(&b.qualified_func))
+    });
     result
 }
 
@@ -208,31 +261,34 @@ fn collect_per_function_metrics(
 ) -> (Vec<FuncMetric>, Vec<FuncMetric>) {
     let complex_functions = collect_functions_exceeding(files, |file, f| {
         let threshold = crate::analysis::lang_registry::profile(&file.lang).thresholds.cc_high;
-        f.cc.filter(|&cc| cc > threshold)
+        f.cc.filter(|&cc| cc > threshold).map(|cc| (cc, threshold))
     });
     let long_functions = collect_functions_exceeding(files, |file, f| {
         let threshold = crate::analysis::lang_registry::profile(&file.lang).thresholds.func_length;
-        if f.ln > threshold { Some(f.ln) } else { None }
+        if f.ln > threshold { Some((f.ln, threshold)) } else { None }
     });
     (complex_functions, long_functions)
 }
 
 /// Collect ALL function cyclomatic complexities (unfiltered, for rules engine).
 fn collect_all_function_ccs(files: &[&FileNode]) -> Vec<FuncMetric> {
-    collect_functions_exceeding(files, |_file, f| f.cc)
+    collect_functions_exceeding(files, |_file, f| f.cc.map(|cc| (cc, 0)))
 }
 
 /// Collect ALL function line counts (unfiltered, for rules engine).
 fn collect_all_function_lines(files: &[&FileNode]) -> Vec<FuncMetric> {
-    collect_functions_exceeding(files, |_file, f| Some(f.ln))
+    collect_functions_exceeding(files, |_file, f| Some((f.ln, 0)))
 }
 
 /// Collect ALL file line counts (unfiltered, for rules engine).
 fn collect_all_file_lines(files: &[&FileNode]) -> Vec<FileMetric> {
-    files.iter()
+    let mut result: Vec<FileMetric> = files
+        .iter()
         .filter(|f| !f.lang.is_empty() && f.lang != "unknown")
-        .map(|f| FileMetric { path: f.path.clone(), value: f.lines as usize })
-        .collect()
+        .map(|f| FileMetric { path: f.path.clone(), value: f.lines as usize, threshold: 0 })
+        .collect();
+    result.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    result
 }
 
 /// Compute comment-to-total-lines ratio across all code files.
@@ -251,14 +307,23 @@ fn compute_comment_ratio(files: &[&FileNode]) -> Option<f64> {
 fn compute_large_file_stats(
     files: &[&FileNode],
 ) -> (Vec<FileMetric>, usize, f64) {
-    let long_files: Vec<FileMetric> = files.iter()
-        .filter(|f| {
-            if f.lang.is_empty() || f.lang == "unknown" { return false; }
+    let mut long_files: Vec<FileMetric> = files
+        .iter()
+        .filter_map(|f| {
+            if f.lang.is_empty() || f.lang == "unknown" { return None; }
             let threshold = crate::analysis::lang_registry::profile(&f.lang).thresholds.large_file_lines;
-            f.lines > threshold
+            if f.lines > threshold {
+                Some(FileMetric {
+                    path: f.path.clone(),
+                    value: f.lines as usize,
+                    threshold: threshold as usize,
+                })
+            } else {
+                None
+            }
         })
-        .map(|f| FileMetric { path: f.path.clone(), value: f.lines as usize })
         .collect();
+    long_files.sort_unstable_by(|a, b| b.value.cmp(&a.value).then_with(|| a.path.cmp(&b.path)));
     let large_file_count = long_files.len();
     let code_file_count = files.iter().filter(|f| !f.lang.is_empty() && f.lang != "unknown").count();
     let large_file_ratio = if code_file_count == 0 || large_file_count == 0 { 0.0 } else {
@@ -271,7 +336,7 @@ fn compute_large_file_stats(
 fn collect_cog_complex_functions(files: &[&FileNode]) -> Vec<FuncMetric> {
     collect_functions_exceeding(files, |file, f| {
         let threshold = crate::analysis::lang_registry::profile(&file.lang).thresholds.cog_high;
-        f.cog.filter(|&cog| cog > threshold)
+        f.cog.filter(|&cog| cog > threshold).map(|cog| (cog, threshold))
     })
 }
 
@@ -279,7 +344,7 @@ fn collect_cog_complex_functions(files: &[&FileNode]) -> Vec<FuncMetric> {
 fn collect_high_param_functions(files: &[&FileNode]) -> Vec<FuncMetric> {
     collect_functions_exceeding(files, |file, f| {
         let threshold = crate::analysis::lang_registry::profile(&file.lang).thresholds.param_high;
-        f.pc.filter(|&pc| pc > threshold)
+        f.pc.filter(|&pc| pc > threshold).map(|pc| (pc, threshold))
     })
 }
 
@@ -459,12 +524,22 @@ fn collect_dead_functions(files: &[&FileNode]) -> Vec<FuncMetric> {
                 result.push(FuncMetric {
                     file: file.path.clone(),
                     func: f.n.clone(),
+                    qualified_func: resolve_qualified_func_name(f, funcs),
+                    start_line: f.sl,
+                    end_line: f.el,
                     value: f.ln,
+                    threshold: 0,
                 });
             }
         }
     }
-    result.sort_unstable_by(|a, b| b.value.cmp(&a.value));
+    result.sort_unstable_by(|a, b| {
+        b.value
+            .cmp(&a.value)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.qualified_func.cmp(&b.qualified_func))
+    });
     result
 }
 
@@ -548,12 +623,13 @@ fn compute_module_metrics(
 
     let avg_cohesion = compute_avg_cohesion(dep_edges, call_edges, files);
     let max_depth = compute_max_depth(dep_edges, entry_points);
-    let circular_dep_files = detect_cycles(dep_edges);
-    let circular_dep_count = circular_dep_files.len();
+    let cycles = cycles::detect_cycles_detailed(dep_edges);
+    let circular_dep_files: Vec<Vec<String>> = cycles.iter().map(|c| c.members.clone()).collect();
+    let circular_dep_count = cycles.len();
 
     ModuleMetrics {
         coupling_score, cross_module_edges, entropy, entropy_bits, entropy_num_pairs,
-        avg_cohesion, max_depth, circular_dep_files, circular_dep_count,
+        avg_cohesion, max_depth, circular_dep_files, cycles, circular_dep_count,
     }
 }
 
@@ -600,6 +676,7 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         coupling_score: mm.coupling_score,
         circular_dep_count: mm.circular_dep_count,
         circular_dep_files: mm.circular_dep_files,
+        cycles: mm.cycles,
         total_import_edges: dep_edges.len(),
         cross_module_edges: mm.cross_module_edges,
         entropy: mm.entropy,
@@ -634,139 +711,6 @@ pub fn compute_health(snapshot: &Snapshot) -> HealthReport {
         root_cause_raw,
         root_cause_scores,
     }
-}
-
-/// Build forward adjacency list from import edges. Returns (nodes, adjacency_map).
-fn build_adjacency_list(edges: &[ImportEdge]) -> (HashSet<&str>, HashMap<&str, Vec<&str>>) {
-    let mut nodes: HashSet<&str> = HashSet::new();
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in edges {
-        nodes.insert(edge.from_file.as_str());
-        nodes.insert(edge.to_file.as_str());
-        adj.entry(edge.from_file.as_str())
-            .or_default()
-            .push(edge.to_file.as_str());
-    }
-    (nodes, adj)
-}
-
-/// State for iterative Tarjan's SCC algorithm.
-struct TarjanState<'a> {
-    index_counter: u32,
-    stack: Vec<&'a str>,
-    on_stack: HashSet<&'a str>,
-    index_map: HashMap<&'a str, u32>,
-    lowlink: HashMap<&'a str, u32>,
-    sccs: Vec<Vec<String>>,
-}
-
-impl<'a> TarjanState<'a> {
-    fn new() -> Self {
-        Self {
-            index_counter: 0,
-            stack: Vec::new(),
-            on_stack: HashSet::new(),
-            index_map: HashMap::new(),
-            lowlink: HashMap::new(),
-            sccs: Vec::new(),
-        }
-    }
-
-    /// Initialize a new node: assign index, push onto stack.
-    fn visit(&mut self, node: &'a str) {
-        self.index_map.insert(node, self.index_counter);
-        self.lowlink.insert(node, self.index_counter);
-        self.index_counter += 1;
-        self.stack.push(node);
-        self.on_stack.insert(node);
-    }
-
-    /// Update lowlink for v when neighbor w is already on stack.
-    fn update_lowlink(&mut self, v: &'a str, w: &'a str) {
-        if self.on_stack.contains(w) {
-            let w_idx = self.index_map[w];
-            let v_low = self.lowlink.get_mut(v).unwrap();
-            if w_idx < *v_low {
-                *v_low = w_idx;
-            }
-        }
-    }
-
-    /// Pop an SCC rooted at `root` from the stack. Only keeps cycles (len > 1).
-    fn pop_scc(&mut self, root: &str) {
-        let mut scc = Vec::new();
-        loop {
-            let w = self.stack.pop().unwrap();
-            self.on_stack.remove(w);
-            scc.push(w.to_string());
-            if w == root { break; }
-        }
-        if scc.len() > 1 {
-            scc.sort_unstable();
-            self.sccs.push(scc);
-        }
-    }
-
-    /// Propagate lowlink from child to parent after DFS backtrack.
-    fn propagate_lowlink(&mut self, parent: &'a str, child_low: u32) {
-        let parent_low = self.lowlink.get_mut(parent).unwrap();
-        if child_low < *parent_low {
-            *parent_low = child_low;
-        }
-    }
-}
-
-/// Iterative Tarjan's SCC — returns only cycles (SCCs with >1 member).
-fn tarjan_sccs<'a>(
-    nodes: &HashSet<&'a str>,
-    adj: &HashMap<&'a str, Vec<&'a str>>,
-) -> Vec<Vec<String>> {
-    let mut state = TarjanState::new();
-
-    for &start in nodes {
-        if state.index_map.contains_key(start) {
-            continue;
-        }
-
-        state.visit(start);
-        let mut dfs_stack: Vec<(&str, usize)> = vec![(start, 0)];
-
-        while let Some((v, ni)) = dfs_stack.last_mut() {
-            let neighbors = adj.get(*v).map(|n| n.as_slice()).unwrap_or(&[]);
-            if *ni < neighbors.len() {
-                let w = neighbors[*ni];
-                *ni += 1;
-
-                if !state.index_map.contains_key(w) {
-                    state.visit(w);
-                    dfs_stack.push((w, 0));
-                } else {
-                    state.update_lowlink(v, w);
-                }
-            } else {
-                let v_node = *v;
-                let v_low = state.lowlink[v_node];
-                let v_idx = state.index_map[v_node];
-
-                if v_low == v_idx {
-                    state.pop_scc(v_node);
-                }
-
-                dfs_stack.pop();
-
-                if let Some((parent, _)) = dfs_stack.last() {
-                    state.propagate_lowlink(parent, v_low);
-                }
-            }
-        }
-    }
-
-    state.sccs
-}
-
-fn detect_cycles(edges: &[ImportEdge]) -> Vec<Vec<String>> {
-    let (nodes, adj) = build_adjacency_list(edges);
-    tarjan_sccs(&nodes, &adj)
 }
 
 /// Seed nodes for depth: entry points, or root nodes (fan-in = 0).

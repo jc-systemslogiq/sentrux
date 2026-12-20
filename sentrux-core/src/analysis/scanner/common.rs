@@ -674,20 +674,37 @@ fn normalize_exclude_pattern(pattern: &str) -> String {
     normalized
 }
 
+/// Return true when a repo-relative path matches a single path or glob pattern.
+///
+/// Uses segment-wise glob matching (`*`, `?`, `**`) where `*` matches within a single
+/// path segment and `**` matches zero or more path segments. Plain directory patterns
+/// match on path-segment boundaries only.
+pub(crate) fn matches_path_pattern(pattern: &str, rel_path: &str) -> bool {
+    let normalized = normalize_exclude_pattern(pattern);
+    if normalized.is_empty() {
+        return false;
+    }
+    let rel = rel_path.trim_start_matches("./").trim_start_matches('/');
+    matches_normalized_pattern(&normalized, rel)
+}
+
+fn matches_normalized_pattern(pattern: &str, rel: &str) -> bool {
+    if contains_glob(pattern) {
+        return glob_exclude_matches(pattern, rel);
+    }
+    if pattern.ends_with('/') {
+        rel.starts_with(pattern)
+    } else {
+        rel == pattern || rel.starts_with(&format!("{pattern}/"))
+    }
+}
+
 /// Return true when a normalized repo-relative path is excluded by project config.
 pub(crate) fn is_project_excluded(rel_path: &str, excludes: &[String]) -> bool {
     let rel = rel_path.trim_start_matches("./").trim_start_matches('/');
-    excludes.iter().any(|pattern| {
-        let pattern = pattern.as_str();
-        if contains_glob(pattern) {
-            return glob_exclude_matches(pattern, rel);
-        }
-        if pattern.ends_with('/') {
-            rel.starts_with(pattern)
-        } else {
-            rel == pattern || rel.starts_with(&format!("{pattern}/"))
-        }
-    })
+    excludes
+        .iter()
+        .any(|pattern| matches_normalized_pattern(pattern.as_str(), rel))
 }
 
 fn contains_glob(pattern: &str) -> bool {

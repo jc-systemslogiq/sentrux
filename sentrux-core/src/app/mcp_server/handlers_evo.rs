@@ -96,15 +96,12 @@ fn handle_evolution(args: &Value, tier: &Tier, state: &mut McpState) -> Result<V
         "bus_factor_solo_files": (report.single_author_ratio * report.churn.len() as f64).round() as u32
     });
 
-    // Pro: file-level hotspot details. Free: scores + counts only.
-    if crate::pro_registry::has(crate::pro_registry::ProFeature::EvolutionDetails) {
-        result["top_hotspots"] = json!(report.hotspots.iter().take(10).map(|h| json!({
-            "file": h.file,
-            "risk_score": h.risk_score,
-            "churn": h.churn_count,
-            "complexity": h.max_complexity
-        })).collect::<Vec<_>>());
-    }
+    result["top_hotspots"] = json!(report.hotspots.iter().take(10).map(|h| json!({
+        "file": h.file,
+        "risk_score": h.risk_score,
+        "churn": h.churn_count,
+        "complexity": h.max_complexity
+    })).collect::<Vec<_>>());
 
     state.cached_evolution = Some(report);
 
@@ -154,23 +151,17 @@ fn handle_dsm(args: &Value, tier: &Tier, state: &mut McpState) -> Result<Value, 
         }
     });
 
-    // Pro: full matrix text and cluster file lists. Free: summary stats only.
-    if crate::pro_registry::has(crate::pro_registry::ProFeature::EvolutionDetails) {
-        let format = args.get("format").and_then(|f| f.as_str()).unwrap_or("stats");
-        if format == "text" {
-            result["matrix"] = json!(crate::metrics::dsm::render_text(&dsm, 30));
-        }
-        result["clusters"] = json!(stats.clusters.iter().take(5).map(|c| json!({
-            "level": c.level, "files": c.files.len(),
-            "internal_edges": c.internal_edges,
-            "file_list": c.files.iter().take(10).collect::<Vec<_>>()
-        })).collect::<Vec<_>>());
-    } else {
-        result["clusters"] = json!(stats.clusters.iter().take(5).map(|c| json!({
-            "level": c.level, "files_count": c.files.len(),
-            "internal_edges": c.internal_edges
-        })).collect::<Vec<_>>());
+    let format = args.get("format").and_then(|f| f.as_str()).unwrap_or("stats");
+    if format == "text" {
+        result["matrix"] = json!(crate::metrics::dsm::render_text(&dsm, 30));
     }
+    result["clusters"] = json!(stats.clusters.iter().take(5).map(|c| json!({
+        "level": c.level,
+        "files": c.files.len(),
+        "files_count": c.files.len(),
+        "internal_edges": c.internal_edges,
+        "file_list": c.files.iter().take(10).collect::<Vec<_>>()
+    })).collect::<Vec<_>>());
 
     Ok(result)
 }
@@ -209,17 +200,14 @@ fn handle_test_gaps(args: &Value, tier: &Tier, state: &mut McpState) -> Result<V
         "coverage_ratio": (report.coverage_ratio * 10000.0).round() as u32
     });
 
-    // Pro: file-level gap details. Free: scores + counts only.
-    if crate::pro_registry::has(crate::pro_registry::ProFeature::EvolutionDetails) {
-        let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(20) as usize;
-        result["riskiest_untested"] = json!(report.gaps.iter().take(limit).map(|g| json!({
-            "file": g.file, "risk_score": g.risk_score,
-            "complexity": g.max_complexity, "fan_in": g.fan_in, "lang": g.lang
-        })).collect::<Vec<_>>());
-        result["test_files_detail"] = json!(report.test_coverage.iter().take(10).map(|tc| json!({
-            "test": tc.test_file, "covers": tc.covers
-        })).collect::<Vec<_>>());
-    }
+    let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(20) as usize;
+    result["riskiest_untested"] = json!(report.gaps.iter().take(limit).map(|g| json!({
+        "file": g.file, "risk_score": g.risk_score,
+        "complexity": g.max_complexity, "fan_in": g.fan_in, "lang": g.lang
+    })).collect::<Vec<_>>());
+    result["test_files_detail"] = json!(report.test_coverage.iter().take(10).map(|tc| json!({
+        "test": tc.test_file, "covers": tc.covers
+    })).collect::<Vec<_>>());
 
     Ok(result)
 }

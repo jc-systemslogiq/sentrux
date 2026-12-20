@@ -50,21 +50,22 @@ const EXPORT_CONDITION_ORDER: &[&str] = &[
 /// Extension candidate order when an import explicitly ends in `.js`/`.jsx`/`.mjs`/`.cjs`.
 ///
 /// In TypeScript files:
-/// - `./x.js` prefers only `.ts` or `.tsx` before literal `.js`;
-/// - `./dual.mjs` prefers only `.mts` before literal `.mjs`;
-/// - `./dual.cjs` prefers only `.cts` before literal `.cjs`.
-/// Otherwise the literal file wins. In JavaScript files, the literal JS extension always wins.
-/// Never includes stylesheets.
+/// - `./x.js` resolves only to `.ts`, `.tsx`, or literal `.js`;
+/// - `./x.jsx` resolves only to `.tsx`, `.ts`, or literal `.jsx`;
+/// - `./dual.mjs` resolves only to `.mts` or literal `.mjs`;
+/// - `./dual.cjs` resolves only to `.cts` or literal `.cjs`.
+/// In JavaScript files, only the literal JS extension resolves.
+/// Never falls back to cross-module-format or stylesheet extensions.
 fn js_esm_candidates(ext: &str, is_ts: bool) -> Option<&'static [&'static str]> {
     match (ext, is_ts) {
-        ("js", true) => Some(&["ts", "tsx", "js", "mts", "cts", "d.ts", "jsx", "mjs", "cjs"]),
-        ("js", false) => Some(&["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "d.ts"]),
-        ("jsx", true) => Some(&["tsx", "ts", "jsx", "d.ts", "js"]),
-        ("jsx", false) => Some(&["jsx", "js", "tsx", "ts"]),
-        ("mjs", true) => Some(&["mts", "mjs", "ts", "d.mts", "js"]),
-        ("mjs", false) => Some(&["mjs", "js", "mts", "ts"]),
-        ("cjs", true) => Some(&["cts", "cjs", "ts", "d.cts", "js"]),
-        ("cjs", false) => Some(&["cjs", "js", "cts", "ts"]),
+        ("js", true) => Some(&["ts", "tsx", "js"]),
+        ("js", false) => Some(&["js"]),
+        ("jsx", true) => Some(&["tsx", "ts", "jsx"]),
+        ("jsx", false) => Some(&["jsx"]),
+        ("mjs", true) => Some(&["mts", "mjs"]),
+        ("mjs", false) => Some(&["mjs"]),
+        ("cjs", true) => Some(&["cts", "cjs"]),
+        ("cjs", false) => Some(&["cjs"]),
         _ => None,
     }
 }
@@ -1523,25 +1524,27 @@ fn resolve_package_target_path(
     let cleaned = raw_target.trim().replace('\\', "/");
     let stripped = cleaned.trim_start_matches("./");
 
-    let mut probes: Vec<String> = Vec::new();
+    // `(path, is_ts)`: the source of a build output is looked up as TypeScript first, also for a
+    // JavaScript importer, because `dist/x.js` is compiled from `src/x.ts`.
+    let mut probes: Vec<(String, bool)> = Vec::new();
     let build_rest = stripped
         .strip_prefix("dist/")
         .or_else(|| stripped.strip_prefix("build/"))
         .or_else(|| stripped.strip_prefix("out/"));
     if let Some(rest) = build_rest {
         // For compiled output dirs, prefer `src/` source before compiled output or root fallback.
-        probes.push(format!("src/{rest}"));
-        probes.push(stripped.to_string());
-        probes.push(rest.to_string());
+        probes.push((format!("src/{rest}"), true));
+        probes.push((stripped.to_string(), is_ts));
+        probes.push((rest.to_string(), true));
     } else if let Some(rest) = stripped.strip_prefix("lib/") {
-        probes.push(stripped.to_string());
-        probes.push(format!("src/{rest}"));
-        probes.push(rest.to_string());
+        probes.push((stripped.to_string(), is_ts));
+        probes.push((format!("src/{rest}"), true));
+        probes.push((rest.to_string(), true));
     } else {
-        probes.push(stripped.to_string());
+        probes.push((stripped.to_string(), is_ts));
     }
 
-    for probe in probes {
+    for (probe, is_ts) in probes {
         let candidate = join_repo_dir(pkg_dir, &probe);
         let Some(norm) = normalize_repo_relative(&candidate) else {
             continue;
@@ -2898,6 +2901,7 @@ mod tests {
                 ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
                 "./ops": { "types": "./dist/ops/index.d.ts", "import": "./dist/ops/index.js" },
                 "./utils/*": { "import": "./dist/utils/*.js" },
+                "./tools/*": { "import": "./dist/utils/*.js" },
                 "./utils/private/*": null
               }
             }"#,
@@ -2915,6 +2919,7 @@ mod tests {
                     "@acme/kit/internal",
                 ],
             ),
+            ts_file("apps/web/scripts/check.mjs", &["@acme/kit/tools/format"]),
             ts_file("packages/kit/src/index.ts", &[]),
             ts_file("packages/kit/src/ops/index.ts", &[]),
             ts_file("packages/kit/src/utils/format.ts", &[]),
@@ -2929,6 +2934,10 @@ mod tests {
         assert!(targets.contains("packages/kit/src/index.ts"));
         assert!(targets.contains("packages/kit/src/ops/index.ts"));
         assert!(targets.contains("packages/kit/src/utils/format.ts"));
+
+        // A JavaScript importer reaches the TypeScript source of the build output too.
+        assert!(gr.import_edges.iter().any(|e| e.from_file == "apps/web/scripts/check.mjs"
+            && e.to_file == "packages/kit/src/utils/format.ts"));
 
         let unresolved_specs: HashSet<&str> = gr
             .unresolved_internal
@@ -3025,6 +3034,56 @@ mod tests {
         assert!(js_targets.contains("src/panel.js"));
         assert!(js_targets.contains("src/dual.mjs"));
         assert!(js_targets.contains("src/dual.cjs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn js_mjs_cjs_never_resolve_disallowed_extensions_when_literal_absent() {
+        let tmp = unique_tmp("js_esm_strict_when_literal_absent");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let files = vec![
+            ts_file(
+                "src/ts_caller.ts",
+                &[
+                    "./dual.mjs",
+                    "./dual.cjs",
+                    "./only_mts.js",
+                    "./only_cts.js",
+                    "./only_dts.js",
+                    "./only_js.jsx",
+                ],
+            ),
+            ts_file(
+                "src/js_caller.js",
+                &["./only_ts.js", "./only_mts.mjs", "./only_cts.cjs"],
+            ),
+            ts_file("src/dual.ts", &[]),
+            ts_file("src/only_mts.mts", &[]),
+            ts_file("src/only_cts.cts", &[]),
+            ts_file("src/only_dts.d.ts", &[]),
+            ts_file("src/only_js.js", &[]),
+            ts_file("src/only_ts.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert!(
+            gr.import_edges.is_empty(),
+            "disallowed JS/MJS/CJS substitutions must not resolve when literal file is absent: {:?}",
+            gr.import_edges
+        );
+        assert_eq!(
+            gr.unresolved_internal.len(),
+            9,
+            "all 9 disallowed imports should be reported as unresolved: {:?}",
+            gr.unresolved_internal
+        );
+        assert!(gr
+            .unresolved_internal
+            .iter()
+            .all(|u| u.kind == UnresolvedImportKind::Relative));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

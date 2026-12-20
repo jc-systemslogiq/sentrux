@@ -11,7 +11,7 @@ use super::imports::{
     lang_uses_dot_separator, normalize_module_path,
 };
 use crate::core::types::{ClassInfo, FuncInfo};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Match classification for two-pass capture processing.
 #[derive(Clone, Copy, PartialEq)]
@@ -351,17 +351,166 @@ fn detect_is_test(
     found
 }
 
+fn node_clean_ident(node: tree_sitter::Node<'_>, content: &[u8]) -> Option<String> {
+    let text = node.utf8_text(content).ok()?.trim();
+    let trimmed = text.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_type_base_name(node: tree_sitter::Node<'_>, content: &[u8]) -> Option<String> {
+    match node.kind() {
+        "generic_type" => node
+            .child_by_field_name("type")
+            .and_then(|inner| extract_type_base_name(inner, content)),
+        "reference_type" | "pointer_type" => (0..node.named_child_count())
+            .filter_map(|i| node.named_child(i))
+            .find_map(|child| extract_type_base_name(child, content)),
+        "scoped_type_identifier" => node
+            .child_by_field_name("name")
+            .and_then(|inner| node_clean_ident(inner, content))
+            .or_else(|| node_clean_ident(node, content)),
+        _ => node_clean_ident(node, content),
+    }
+}
+
+fn extract_go_receiver_type(node: tree_sitter::Node<'_>, content: &[u8]) -> Option<String> {
+    let receiver = node.child_by_field_name("receiver")?;
+    let mut stack = vec![receiver];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "type_identifier" {
+            return node_clean_ident(cur, content);
+        }
+        for i in (0..cur.named_child_count()).rev() {
+            if let Some(child) = cur.named_child(i) {
+                stack.push(child);
+            }
+        }
+    }
+    None
+}
+
+fn container_scope_name(anc: tree_sitter::Node<'_>, content: &[u8]) -> Option<String> {
+    match anc.kind() {
+        "impl_item" => {
+            let ty = anc
+                .child_by_field_name("type")
+                .and_then(|n| extract_type_base_name(n, content))?;
+            if let Some(tr) = anc
+                .child_by_field_name("trait")
+                .and_then(|n| extract_type_base_name(n, content))
+            {
+                Some(format!("{ty}::{tr}"))
+            } else {
+                Some(ty)
+            }
+        }
+        "pair" => anc
+            .child_by_field_name("key")
+            .and_then(|n| node_clean_ident(n, content)),
+        "variable_declarator" => {
+            let val = anc.child_by_field_name("value")?;
+            match val.kind() {
+                "arrow_function"
+                | "function_expression"
+                | "function"
+                | "generator_function"
+                | "class"
+                | "object"
+                | "call_expression" => anc
+                    .child_by_field_name("name")
+                    .and_then(|n| node_clean_ident(n, content)),
+                _ => None,
+            }
+        }
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "class_definition"
+        | "class"
+        | "class_specifier"
+        | "struct_item"
+        | "struct_specifier"
+        | "enum_item"
+        | "enum_declaration"
+        | "trait_item"
+        | "interface_declaration"
+        | "protocol_declaration"
+        | "extension_declaration"
+        | "mod_item"
+        | "module"
+        | "internal_module"
+        | "namespace_definition"
+        | "namespace_declaration"
+        | "object_declaration"
+        | "function_item"
+        | "function_declaration"
+        | "function_definition"
+        | "function_expression"
+        | "generator_function_declaration"
+        | "generator_function"
+        | "method_definition"
+        | "method_declaration" => anc
+            .child_by_field_name("name")
+            .and_then(|n| node_clean_ident(n, content)),
+        _ => None,
+    }
+}
+
+fn extract_qualified_name(
+    node: tree_sitter::Node<'_>,
+    name: &str,
+    content: &[u8],
+) -> Option<String> {
+    let mut scopes: Vec<String> = Vec::new();
+    if node.kind() == "method_declaration" {
+        if let Some(recv) = extract_go_receiver_type(node, content) {
+            scopes.push(recv);
+        }
+    }
+
+    let mut cur = node.parent();
+    let mut direct_parent = true;
+    while let Some(anc) = cur {
+        if let Some(scope) = container_scope_name(anc, content) {
+            let is_own_wrapper = direct_parent
+                && matches!(anc.kind(), "variable_declarator" | "pair")
+                && scope == name;
+            if !is_own_wrapper {
+                scopes.push(scope);
+            }
+        }
+        direct_parent = false;
+        cur = anc.parent();
+    }
+
+    if scopes.is_empty() {
+        None
+    } else {
+        scopes.reverse();
+        scopes.push(name.to_string());
+        Some(scopes.join("::"))
+    }
+}
+
 pub(super) fn process_func_def(
     name: String,
     match_node: Option<tree_sitter::Node>,
     fallback_node: tree_sitter::Node,
     pctx: &ParseContext<'_>,
     functions: &mut Vec<FuncInfo>,
-    func_set: &mut HashSet<(String, u32)>,
+    func_spans: &mut HashMap<(String, u32), Vec<(usize, usize)>>,
 ) {
     let node = match_node.unwrap_or(fallback_node);
     let sl = node.start_position().row as u32 + 1;
-    if func_set.insert((name.clone(), sl)) {
+    let span = (node.start_byte(), node.end_byte());
+    let kept = func_spans.entry((name.clone(), sl)).or_default();
+    let is_duplicate = kept
+        .iter()
+        .any(|&(s, e)| (s <= span.0 && span.1 <= e) || (span.0 <= s && e <= span.1));
+    if !is_duplicate {
+        kept.push(span);
         let el = node.end_position().row as u32 + 1;
         let ln = el - sl + 1;
         let body = node.utf8_text(pctx.content).unwrap_or("");
@@ -371,8 +520,9 @@ pub(super) fn process_func_def(
         let bh = hash_body(body, pctx.lang);
         let is_public = detect_visibility(node, body, profile);
         let is_test = detect_is_test(node, body, pctx.content, profile);
+        let qn = extract_qualified_name(node, &name, pctx.content);
         functions.push(FuncInfo {
-            n: name, sl, el, ln,
+            n: name, qn, sl, el, ln,
             cc: Some(cc),
             cog: Some(cog),
             pc: Some(pc),
