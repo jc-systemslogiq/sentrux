@@ -5,7 +5,8 @@
 
 use super::common::{
     count_lines_from_bytes, detect_lang, is_project_excluded, load_project_excludes,
-    should_ignore_dir, should_ignore_file, ScanLimits, ScanResult, MAX_FILES,
+    should_ignore_dir, should_ignore_file, should_ignore_path_for_lang, ScanLimits, ScanResult,
+    MAX_FILES,
 };
 use super::tree::build_tree;
 use crate::core::snapshot::Snapshot;
@@ -138,6 +139,10 @@ fn validate_walk_entry(
     if is_project_excluded(&rel_path, project_excludes) {
         return None;
     }
+    let lang = detect_lang(&path);
+    if should_ignore_path_for_lang(&rel_path, &lang) {
+        return None;
+    }
     Some(rel_path)
 }
 
@@ -212,6 +217,10 @@ fn classify_changed_paths(
         let abs = root.join(rel);
         if abs.exists() && abs.is_file() {
             if should_ignore_file(&abs) {
+                continue;
+            }
+            let lang = detect_lang(&abs);
+            if should_ignore_path_for_lang(rel, &lang) {
                 continue;
             }
             if let Ok(meta) = fs::metadata(&abs) {

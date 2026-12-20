@@ -10,7 +10,8 @@ mod tree;
 
 use self::common::{
     count_lines_from_bytes, detect_lang, is_project_excluded, load_project_excludes,
-    normalize_path, should_ignore_dir, should_ignore_file, ScanLimits, MAX_FILES,
+    normalize_path, should_ignore_dir, should_ignore_file, should_ignore_path_for_lang,
+    ScanLimits, MAX_FILES,
 };
 use self::tree::build_tree;
 use crate::analysis::lang_registry;
@@ -76,6 +77,12 @@ fn process_walk_entry(
     if should_ignore_file(&path) {
         return ignore::WalkState::Continue;
     }
+    if let Some(ref rel_str) = rel {
+        let lang = detect_lang(&path);
+        if should_ignore_path_for_lang(rel_str, &lang) {
+            return ignore::WalkState::Continue;
+        }
+    }
     let meta = match fs::metadata(&path) {
         Ok(m) if m.len() <= file_size_limit => m,
         _ => return ignore::WalkState::Continue,
@@ -91,18 +98,24 @@ fn process_walk_entry(
     ignore::WalkState::Continue
 }
 
-/// Collect file paths using `git ls-files` for git repos (the universal, correct source
-/// of "what files belong to this project"), falling back to filesystem walk for non-git dirs.
+/// Collect file paths using `git ls-files` for git repos, falling back to
+/// filesystem walk for non-git directories.
 ///
-/// First-principles reasoning: the user's git index is the single source of truth for
-/// what constitutes "their code." It handles .gitignore, monorepos, workspaces, and
-/// any project structure without heuristics or hardcoded ignore lists.
-fn collect_paths(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
+/// When `tracked_only` is false (default), includes tracked files and untracked
+/// files not ignored by git (`--cached --others --exclude-standard`).
+/// When `tracked_only` is true, lists tracked files only (`git ls-files -z`).
+fn collect_paths(root: &Path, file_size_limit: u64, tracked_only: bool) -> Vec<CollectedFile> {
     let project_excludes = load_project_excludes(root);
-    // Try git ls-files first — the universal correct approach
-    if let Some(files) = collect_paths_git(root, &project_excludes, file_size_limit) {
-        if !files.is_empty() {
-            crate::debug_log!("[scan] using git ls-files ({} tracked files)", files.len());
+    // Try git ls-files first for git repositories.
+    if let Some((files, total_git)) =
+        collect_paths_git(root, &project_excludes, file_size_limit, tracked_only)
+    {
+        if !files.is_empty() || tracked_only || total_git > 0 || root.join(".git").exists() {
+            crate::debug_log!(
+                "[scan] using git ls-files ({} files, tracked_only={})",
+                files.len(),
+                tracked_only
+            );
             return files;
         }
     }
@@ -112,25 +125,28 @@ fn collect_paths(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
 }
 
 /// Collect files via `git ls-files` — returns None if not a git repo or git fails.
-/// This is the primary path: git already knows every tracked file, respects .gitignore,
-/// handles monorepos/workspaces, and requires zero heuristic filtering.
+/// Deleted files still listed by git are skipped gracefully via metadata lookup.
 fn collect_paths_git(
     root: &Path,
     project_excludes: &[String],
     file_size_limit: u64,
-) -> Option<Vec<CollectedFile>> {
-    let output = std::process::Command::new("git")
-        .args(["ls-files", "-z"]) // null-delimited for safe path handling
-        .current_dir(root)
-        .output()
-        .ok()?;
+    tracked_only: bool,
+) -> Option<(Vec<CollectedFile>, usize)> {
+    let mut cmd = std::process::Command::new("git");
+    if tracked_only {
+        cmd.args(["ls-files", "-z"]);
+    } else {
+        cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    }
+    let output = cmd.current_dir(root).output().ok()?;
 
     if !output.status.success() {
         return None; // not a git repo or git not available
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let total_git = stdout.split('\0').filter(|s| !s.is_empty()).count();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut total_git = 0usize;
     let mut ignored_project = 0u32;
     let mut ignored_ext = 0u32;
     let mut meta_fail = 0u32;
@@ -138,8 +154,11 @@ fn collect_paths_git(
     let files: Vec<CollectedFile> = stdout
         .split('\0')
         .filter(|s| !s.is_empty())
+        .filter(|s| seen.insert(*s))
         .filter_map(|rel| {
-            if is_project_excluded(rel, project_excludes) {
+            total_git += 1;
+            let rel_norm = normalize_path(std::borrow::Cow::Borrowed(rel));
+            if is_project_excluded(&rel_norm, project_excludes) {
                 ignored_project += 1;
                 return None;
             }
@@ -151,6 +170,7 @@ fn collect_paths_git(
             let meta = match fs::metadata(&abs) {
                 Ok(m) => m,
                 Err(_) => {
+                    // Deleted in working tree or broken symlink — skip cleanly.
                     meta_fail += 1;
                     return None;
                 }
@@ -167,14 +187,14 @@ fn collect_paths_git(
         .take(MAX_FILES)
         .collect();
 
-    let dropped = total_git - files.len();
+    let dropped = total_git.saturating_sub(files.len());
     if dropped > 0 {
         crate::debug_log!(
             "[scan] git ls-files: {} total, {} kept, {} dropped (project:{}, ext:{}, meta:{}, big:{})",
             total_git, files.len(), dropped, ignored_project, ignored_ext, meta_fail, too_big
         );
     }
-    Some(files)
+    Some((files, total_git))
 }
 
 /// Fallback: filesystem walk for non-git directories.
@@ -489,12 +509,13 @@ fn walk_and_scan_files(
     root: &Path,
     max_file_size: u64,
     max_parse_size_kb: usize,
+    tracked_only: bool,
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (Vec<FileNode>, ScanCoverage, HashMap<String, Vec<(String, u32)>>) {
     emit("Collecting files\u{2026}", 5);
-    let collected = collect_paths(root, max_file_size * 1024);
+    let collected = collect_paths(root, max_file_size * 1024, tracked_only);
     let total_files = collected.len();
     crate::debug_log!(
         "[scan] collect_paths: {:.1}ms ({} files)",
@@ -673,7 +694,7 @@ pub fn scan_directory_with_options(
     on_progress: Option<&dyn Fn(ScanProgress)>,
     on_tree_ready: Option<&dyn Fn(Snapshot)>,
     limits: &ScanLimits,
-    _options: &ScanOptions,
+    options: &ScanOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ScanResult, AppError> {
     let scan_t0 = std::time::Instant::now();
@@ -699,6 +720,7 @@ pub fn scan_directory_with_options(
         root,
         limits.max_file_size_kb,
         limits.max_parse_size_kb,
+        options.tracked_only,
         scan_t0,
         &emit,
         cancel,

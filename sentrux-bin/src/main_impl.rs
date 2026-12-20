@@ -74,6 +74,10 @@ struct Cli {
     /// Start MCP server (hidden alias for `sentrux mcp`)
     #[arg(long = "mcp", hide = true)]
     mcp_flag: bool,
+
+    /// In a git repository, scan only git-tracked files (skip untracked files)
+    #[arg(long, global = true)]
+    tracked_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -280,7 +284,9 @@ pub fn run() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let scan_options = analysis::scanner::ScanOptions::default();
+    let scan_options = analysis::scanner::ScanOptions {
+        tracked_only: cli.tracked_only,
+    };
 
     match cli.command {
         Some(Command::Check { path }) => {

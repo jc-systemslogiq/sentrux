@@ -344,7 +344,8 @@ pub(crate) fn detect_lang(path: &Path) -> String {
 }
 
 /// Global ignored dirs (OS/tool artifacts, not language-specific).
-/// Language-specific ignored dirs come from plugin.toml [semantics.project].
+/// Language-specific ignored dirs come from plugin.toml [semantics.project]
+/// and are applied only to files of that language via `should_ignore_path_for_lang`.
 const GLOBAL_IGNORED_DIRS: &[&str] = &[
     ".git",
     ".DS_Store",
@@ -354,17 +355,6 @@ const GLOBAL_IGNORED_DIRS: &[&str] = &[
     "lib64",
     "include",
 ];
-
-/// Merged ignored dirs: global + all plugins. Cached at first access.
-static ALL_IGNORED_DIRS: std::sync::LazyLock<std::collections::HashSet<String>> =
-    std::sync::LazyLock::new(|| {
-        let mut set: std::collections::HashSet<String> =
-            GLOBAL_IGNORED_DIRS.iter().map(|s| s.to_string()).collect();
-        for dir in crate::analysis::lang_registry::all_ignored_dirs() {
-            set.insert(dir.to_string());
-        }
-        set
-    });
 
 /// Extensions to ignore
 const IGNORED_EXTENSIONS: &[&str] = &[
@@ -428,10 +418,33 @@ const IGNORED_EXTENSIONS: &[&str] = &[
     "dmg",
 ];
 
-/// Check if a directory name should be ignored during scanning.
-/// Checks both global ignored dirs and per-language ignored dirs from plugins.
+/// Check if a directory name should always be ignored during scanning
+/// (OS/VCS/tool directories only — never merged across language plugins).
 pub(crate) fn should_ignore_dir(name: &str) -> bool {
-    ALL_IGNORED_DIRS.contains(name)
+    GLOBAL_IGNORED_DIRS.contains(&name)
+}
+
+/// Check if a repo-relative file path falls under an ignored directory declared
+/// by its own language plugin. Only parent directory segments are checked, and
+/// another language's `ignored_dirs` never hides this file.
+pub(crate) fn should_ignore_path_for_lang(rel_path: &str, lang: &str) -> bool {
+    if lang.is_empty() || lang == "unknown" {
+        return false;
+    }
+    let ignored = crate::analysis::lang_registry::ignored_dirs_for_lang(lang);
+    if ignored.is_empty() {
+        return false;
+    }
+    let mut segments = rel_path.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() {
+            break; // filename itself, not a directory
+        }
+        if !seg.is_empty() && ignored.contains(&seg) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check if a file should be ignored based on its extension.
