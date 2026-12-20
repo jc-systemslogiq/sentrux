@@ -1426,4 +1426,58 @@ reason = "bootstrap must not reach dep0"
         let err = RulesConfig::parse("[roles]\ncomposition_root = [\"src/a.ts\"]\n").unwrap_err();
         assert!(err.contains("composition_root"), "unexpected error: {err}");
     }
+
+    #[test]
+    fn rule_violation_findings_match_check_rules_pass_fail() {
+        let edges = vec![
+            edge("src/a/one.ts", "src/b/two.ts"),
+            edge("src/b/two.ts", "src/a/one.ts"),
+        ];
+        let snap = make_snapshot(
+            edges.clone(),
+            vec![file("src/a/one.ts"), file("src/b/two.ts")],
+        );
+        let health = metrics::compute_health(&snap);
+        let arch_report = arch::compute_arch(&snap);
+
+        let config = RulesConfig::parse(r#"
+[constraints]
+max_cycles = 0
+
+[[boundaries]]
+from = "src/a/**"
+to = "src/b/**"
+reason = "a must not import b"
+
+[[boundaries]]
+from = "src/b/**"
+to = "src/a/**"
+severity = "warning"
+reason = "soft b->a"
+"#).unwrap();
+
+        let check = check_rules(&config, &health, &arch_report, &edges);
+        let findings = build_rule_violation_findings(&config, &health, &arch_report, &edges);
+
+        let error_findings = findings
+            .iter()
+            .filter(|f| {
+                f.rule_violation
+                    .as_ref()
+                    .is_some_and(|rv| rv.severity == Severity::Error)
+            })
+            .count();
+        let warning_findings = findings
+            .iter()
+            .filter(|f| {
+                f.rule_violation
+                    .as_ref()
+                    .is_some_and(|rv| rv.severity == Severity::Warning)
+            })
+            .count();
+
+        assert_eq!(!check.passed, error_findings > 0);
+        assert_eq!(error_findings, 2); // max_cycles + error boundary
+        assert_eq!(warning_findings, 1); // warning boundary
+    }
 }
