@@ -19,9 +19,9 @@ mod ast_import_test;
 
 
 use self::captures::{
-    classify_captures, collect_exported_names, collect_func_def, finalize_functions,
-    process_class_def, process_import, ImportContext, ImportSink, MatchKind, ParseContext,
-    PendingFunc,
+    classify_captures, collect_exported_js_ts_functions, collect_exported_names, collect_func_def,
+    finalize_functions, process_class_def, process_import, ImportContext, ImportSink, MatchKind,
+    ParseContext, PendingFunc,
 };
 use crate::core::types::{FuncInfo, ImportKind, ImportSite, StructuralAnalysis};
 use std::cell::RefCell;
@@ -538,6 +538,15 @@ pub(crate) fn extract_with_queries_detailed(
         };
         state.dispatch_match(r, m.captures[0].node, &pctx);
     }
+
+    collect_exported_js_ts_functions(
+        tree.root_node(),
+        content,
+        lang,
+        &exported_names,
+        &mut state.pending_funcs,
+        &mut state.func_nodes,
+    );
 
     state.post_process_imports(content, lang);
     state.into_detailed(&pctx, &exported_names)

@@ -6,7 +6,6 @@
 //!
 //! Per-language extractors live in lang_extractors.rs.
 
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;
 

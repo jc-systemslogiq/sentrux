@@ -1214,4 +1214,141 @@ function loadData() {
         assert!(dual_sa.imp_sites.iter().any(|s| s.module == "./state" && s.line == 9 && s.kind == ImportKind::Runtime));
     }
 
+    #[test]
+    fn type_position_import_expressions_are_type_only() {
+        use crate::core::types::ImportKind;
+        let code = br#"type Alias = import('./alias').Foo;
+type Mod = typeof import('./mod-type');
+type Generic = Array<import('./generic').Item>;
+interface Ext {
+  field: import('./field').FieldType;
+}
+function load(arg: import('./param').Param): Promise<import('./ret').Ret> {
+  const casted: import('./var-type').VarType = (arg as unknown) as import('./cast').CastType;
+  void casted;
+  return import('./runtime-dynamic');
+}
+"#;
+        for lang in ["typescript", "tsx"] {
+            let sa = parse_bytes(code, lang).unwrap_or_else(|| panic!("{lang} parse failed"));
+            let kind_of = |m: &str| {
+                sa.imp_sites
+                    .iter()
+                    .find(|s| s.module == m)
+                    .unwrap_or_else(|| panic!("{lang}: missing import {m}: {:?}", sa.imp_sites))
+                    .kind
+            };
+            for m in [
+                "./alias",
+                "./mod-type",
+                "./generic",
+                "./field",
+                "./param",
+                "./ret",
+                "./var-type",
+                "./cast",
+            ] {
+                assert_eq!(
+                    kind_of(m),
+                    ImportKind::TypeOnly,
+                    "{lang}: {m} in type position must be TypeOnly"
+                );
+            }
+            assert_eq!(
+                kind_of("./runtime-dynamic"),
+                ImportKind::Dynamic,
+                "{lang}: runtime import() must stay Dynamic"
+            );
+        }
+    }
+
+    #[test]
+    fn exported_default_arrow_and_call_wrapped_components_are_exported() {
+        let tsx_arrow = br#"export default () => {
+  return <section>Hello</section>;
+};
+"#;
+        let sa_default_arrow = parse_bytes(tsx_arrow, "tsx").expect("tsx parse failed");
+        let fns_da = sa_default_arrow.functions.as_ref().expect("expected default arrow function");
+        let def_fn = fns_da.iter().find(|f| f.n == "default").unwrap_or_else(|| panic!("missing default arrow: {fns_da:?}"));
+        assert!(def_fn.is_public, "export default () => ... must be is_public=true: {def_fn:?}");
+
+        let ts_default_fn = br#"export default function () {
+  return 42;
+}
+"#;
+        let sa_default_fn = parse_bytes(ts_default_fn, "typescript").expect("ts parse failed");
+        let fns_df = sa_default_fn.functions.as_ref().expect("expected default function");
+        let def_anon = fns_df.iter().find(|f| f.n == "default").unwrap_or_else(|| panic!("missing default function: {fns_df:?}"));
+        assert!(def_anon.is_public, "export default function() must be is_public=true: {def_anon:?}");
+
+        let wrapped = br#"import { memo, forwardRef } from 'react';
+
+export const Panel = memo(function PanelImpl() {
+  function internalHelper() {
+    return 1;
+  }
+  return <div>{internalHelper()}</div>;
+});
+
+export const MemoArrow = memo(() => {
+  return <span>ok</span>;
+});
+
+export const Input = forwardRef((props: { label: string }, ref: unknown) => {
+  return <input aria-label={props.label} />;
+});
+
+export const Combined = memo(forwardRef((props: { id: string }, ref: unknown) => {
+  return <div id={props.id} />;
+}));
+
+const DeferredArrow = memo(() => <em>hi</em>);
+export { DeferredArrow };
+
+const DeferredNamed = forwardRef(function DeferredImpl(props: { x: number }, ref: unknown) {
+  return <b>{props.x}</b>;
+});
+export default DeferredNamed;
+
+function trulyUnused() {
+  return 99;
+}
+"#;
+        let sa = parse_bytes(wrapped, "tsx").expect("tsx parse failed");
+        let fns = sa.functions.as_ref().expect("expected functions");
+        let by_name = |n: &str| {
+            fns.iter()
+                .find(|f| f.n == n)
+                .unwrap_or_else(|| panic!("missing {n} in {fns:?}"))
+        };
+
+        for name in ["PanelImpl", "MemoArrow", "Input", "Combined", "DeferredArrow", "DeferredImpl"] {
+            let f = by_name(name);
+            assert!(f.is_public, "{name} wrapped in exported call must be is_public=true: {f:?}");
+        }
+        assert!(
+            !by_name("internalHelper").is_public,
+            "nested helper inside PanelImpl must remain private"
+        );
+        assert!(
+            !by_name("trulyUnused").is_public,
+            "unexported function must remain private"
+        );
+
+        let mut node = crate::metrics::test_helpers::file("src/Components.tsx");
+        node.lang = "tsx".into();
+        node.sa = Some(sa);
+        let snap = crate::metrics::test_helpers::snap_with_edges(vec![], vec![node]);
+        let health = crate::metrics::compute_health(&snap);
+        let dead_names: Vec<&str> = health.dead_functions.iter().map(|f| f.func.as_str()).collect();
+        for name in ["PanelImpl", "MemoArrow", "Input", "Combined", "DeferredArrow", "DeferredImpl"] {
+            assert!(
+                !dead_names.contains(&name),
+                "exported wrapped component {name} must not be dead: {dead_names:?}"
+            );
+        }
+        assert!(dead_names.contains(&"trulyUnused"));
+    }
+
 }

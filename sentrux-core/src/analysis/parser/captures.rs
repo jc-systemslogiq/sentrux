@@ -445,13 +445,23 @@ fn detect_is_method(
     false
 }
 
-/// Check whether `node` is directly behind an `export` / `export default` wrapper
-/// or a CommonJS `exports.foo = ...` / `module.exports = ...` assignment.
-fn is_behind_export(
+/// Export status discovered by walking up transparent expression/call wrappers
+/// from a function node without crossing any enclosing function or block boundary.
+enum ExportBinding {
+    /// Directly behind `export`, `export default`, or CommonJS `exports`/`module.exports`.
+    Direct,
+    /// Bound to a top-level variable name that may be exported via deferred `export { Name }`.
+    TopLevelBinding(String),
+}
+
+/// Inspect ancestors above `node` (stopping at any block or enclosing function)
+/// to see whether the function is directly exported or bound to a top-level
+/// variable (including through call wrappers like `memo(...)` / `forwardRef(...)`).
+fn enclosing_export_binding(
     node: tree_sitter::Node,
     raw_node: tree_sitter::Node,
     content: &[u8],
-) -> bool {
+) -> Option<ExportBinding> {
     if raw_node.kind() == "assignment_expression" {
         if let Some(left) = raw_node.child_by_field_name("left") {
             if let Ok(text) = left.utf8_text(content) {
@@ -460,23 +470,67 @@ fn is_behind_export(
                     || t.starts_with("module.exports.")
                     || t.starts_with("exports.")
                 {
-                    return true;
+                    return Some(ExportBinding::Direct);
                 }
             }
         }
     }
+    let mut top_level_var: Option<String> = None;
+    let mut prev = node;
     let mut cur = node.parent();
     while let Some(parent) = cur {
         match parent.kind() {
-            "export_statement" => return true,
-            "variable_declarator"
-            | "lexical_declaration"
-            | "variable_declaration"
-            | "parenthesized_expression"
+            "export_statement" => return Some(ExportBinding::Direct),
+            "arguments" => {
+                // Only continue upward when `arguments` belongs to a `call_expression`
+                // (e.g. `export const Panel = memo(function PanelImpl() {})`).
+                if parent.parent().is_some_and(|gp| gp.kind() == "call_expression") {
+                    prev = parent;
+                    cur = parent.parent();
+                } else {
+                    break;
+                }
+            }
+            "call_expression" => {
+                // Only walk out through a call if we came from its `arguments`
+                // (not from an IIFE callee `(() => {})()`).
+                if parent
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.id() == prev.id())
+                {
+                    prev = parent;
+                    cur = parent.parent();
+                } else {
+                    break;
+                }
+            }
+            "variable_declarator" => {
+                if top_level_var.is_none() {
+                    if let Some(name_node) = parent.child_by_field_name("name") {
+                        if let Ok(text) = name_node.utf8_text(content) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                top_level_var = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                prev = parent;
+                cur = parent.parent();
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                if parent.parent().is_some_and(|gp| gp.kind() == "program") {
+                    return top_level_var.map(ExportBinding::TopLevelBinding);
+                }
+                prev = parent;
+                cur = parent.parent();
+            }
+            "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
             | "type_assertion"
             | "non_null_expression" => {
+                prev = parent;
                 cur = parent.parent();
             }
             "pair" => {
@@ -487,7 +541,7 @@ fn is_behind_export(
                             .parent()
                             .is_some_and(|gp| gp.kind() == "export_statement")
                     {
-                        return true;
+                        return Some(ExportBinding::Direct);
                     }
                 }
                 break;
@@ -495,7 +549,7 @@ fn is_behind_export(
             _ => break,
         }
     }
-    false
+    None
 }
 
 /// Detect whether a function is publicly visible or exported.
@@ -520,8 +574,14 @@ fn detect_visibility(
             return true;
         }
     }
-    if is_behind_export(node, raw_node, content) {
-        return true;
+    match enclosing_export_binding(node, raw_node, content) {
+        Some(ExportBinding::Direct) => return true,
+        Some(ExportBinding::TopLevelBinding(var_name)) => {
+            if exported_names.contains(&var_name) {
+                return true;
+            }
+        }
+        None => {}
     }
     is_top_level && exported_names.contains(name)
 }
@@ -935,11 +995,294 @@ fn has_direct_unnamed_child(node: tree_sitter::Node, token: &str) -> bool {
     false
 }
 
+fn is_collection_or_event_method(call_node: tree_sitter::Node, content: &[u8]) -> bool {
+    let Some(func) = call_node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() != "member_expression" {
+        return false;
+    }
+    let Some(prop) = func.child_by_field_name("property") else {
+        return false;
+    };
+    let Ok(name) = prop.utf8_text(content) else {
+        return false;
+    };
+    matches!(
+        name.trim(),
+        "map"
+            | "flatMap"
+            | "filter"
+            | "reduce"
+            | "reduceRight"
+            | "forEach"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+            | "some"
+            | "every"
+            | "sort"
+            | "toSorted"
+            | "then"
+            | "catch"
+            | "finally"
+            | "replace"
+            | "replaceAll"
+            | "addEventListener"
+            | "removeEventListener"
+            | "on"
+            | "once"
+            | "off"
+    )
+}
+
+fn is_anonymous_js_func_kind(kind: &str) -> bool {
+    matches!(kind, "arrow_function" | "function_expression" | "generator_function")
+}
+
+/// Unwrap an exported call wrapper (such as `memo(() => ...)` or
+/// `memo(forwardRef((p, r) => ...))` or `defineStore('id', () => ...)`) to find
+/// its primary wrapped function AST node.
+fn unwrap_exported_call_func<'a>(
+    expr: tree_sitter::Node<'a>,
+    content: &[u8],
+) -> Option<tree_sitter::Node<'a>> {
+    let inner = unwrap_transparent_expr(expr);
+    if is_anonymous_js_func_kind(inner.kind()) {
+        return Some(inner);
+    }
+    if inner.kind() != "call_expression" || is_collection_or_event_method(inner, content) {
+        return None;
+    }
+    let args = inner.child_by_field_name("arguments")?;
+    for i in 0..args.named_child_count() {
+        let Some(arg) = args.named_child(i) else {
+            continue;
+        };
+        let unwrapped = unwrap_transparent_expr(arg);
+        if is_anonymous_js_func_kind(unwrapped.kind()) {
+            return Some(unwrapped);
+        }
+        if unwrapped.kind() == "call_expression" {
+            if let Some(found) = unwrap_exported_call_func(unwrapped, content) {
+                return Some(found);
+            }
+            return None;
+        }
+        // Allow leading string/literal config args (e.g. `defineStore('id', () => ...)`),
+        // but stop before an identifier/component ref (e.g. `memo(Existing, areEqual)`).
+        if !matches!(
+            unwrapped.kind(),
+            "string" | "template_string" | "number" | "true" | "false" | "object"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Collect exported anonymous default functions (`export default () => ...`,
+/// `export default function() {}`) and anonymous functions wrapped inside exported
+/// calls (`export const Panel = memo(() => ...)`, `forwardRef(...)`,
+/// `export default memo(() => ...)`, or deferred `const Panel = memo(() => ...); export { Panel }`).
+pub(super) fn collect_exported_js_ts_functions<'a>(
+    root: tree_sitter::Node<'a>,
+    content: &[u8],
+    lang: &str,
+    exported_names: &HashSet<String>,
+    pending: &mut Vec<PendingFunc<'a>>,
+    func_nodes: &mut HashMap<usize, usize>,
+) {
+    if !matches!(lang, "typescript" | "javascript" | "tsx") {
+        return;
+    }
+    for i in 0..root.named_child_count() {
+        let Some(child) = root.named_child(i) else {
+            continue;
+        };
+        match child.kind() {
+            "export_statement" => {
+                if child.child_by_field_name("source").is_some() {
+                    continue;
+                }
+                if has_direct_unnamed_child(child, "default") {
+                    let val = child.child_by_field_name("value").or_else(|| {
+                        (0..child.named_child_count())
+                            .filter_map(|j| child.named_child(j))
+                            .find(|n| n.kind() != "decorator")
+                    });
+                    if let Some(expr) = val {
+                        if let Some(fn_node) = unwrap_exported_call_func(expr, content) {
+                            if !func_nodes.contains_key(&fn_node.id()) {
+                                collect_func_def(
+                                    "default".to_string(),
+                                    Some(fn_node),
+                                    None,
+                                    false,
+                                    child,
+                                    pending,
+                                    func_nodes,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for j in 0..child.named_child_count() {
+                        let Some(decl) = child.named_child(j) else {
+                            continue;
+                        };
+                        if matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
+                            collect_wrapped_declarators(
+                                decl,
+                                content,
+                                None,
+                                pending,
+                                func_nodes,
+                            );
+                        }
+                    }
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                if !exported_names.is_empty() {
+                    collect_wrapped_declarators(
+                        child,
+                        content,
+                        Some(exported_names),
+                        pending,
+                        func_nodes,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_wrapped_declarators<'a>(
+    decl: tree_sitter::Node<'a>,
+    content: &[u8],
+    required_exports: Option<&HashSet<String>>,
+    pending: &mut Vec<PendingFunc<'a>>,
+    func_nodes: &mut HashMap<usize, usize>,
+) {
+    for i in 0..decl.named_child_count() {
+        let Some(var_decl) = decl.named_child(i) else {
+            continue;
+        };
+        if var_decl.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(name_node) = var_decl.child_by_field_name("name") else {
+            continue;
+        };
+        if name_node.kind() != "identifier" {
+            continue;
+        }
+        let Ok(name) = name_node.utf8_text(content) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(exports) = required_exports {
+            if !exports.contains(name) {
+                continue;
+            }
+        }
+        let Some(val) = var_decl.child_by_field_name("value") else {
+            continue;
+        };
+        let unwrapped = unwrap_transparent_expr(val);
+        // Direct arrow/function declarators are already captured by tags.scm;
+        // only inspect call-wrapped functions (or parenthesized/casted anonymous functions).
+        if unwrapped.kind() == "call_expression" {
+            if let Some(fn_node) = unwrap_exported_call_func(unwrapped, content) {
+                if !func_nodes.contains_key(&fn_node.id()) {
+                    collect_func_def(
+                        name.to_string(),
+                        Some(fn_node),
+                        Some(name_node),
+                        false,
+                        var_decl,
+                        pending,
+                        func_nodes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Check whether a `call_expression` (`import('./x')`) appears in a TypeScript
+/// type position (e.g., `type T = import('./x').Foo`, `typeof import('./x')`,
+/// `x as import('./x').Bar`, parameter/return type annotations, interface extends).
+fn is_in_type_position(node: tree_sitter::Node) -> bool {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "type_annotation"
+            | "opting_type_annotation"
+            | "omitting_type_annotation"
+            | "adding_type_annotation"
+            | "type_alias_declaration"
+            | "type_arguments"
+            | "type_parameters"
+            | "type_parameter"
+            | "type_predicate"
+            | "type_predicate_annotation"
+            | "type_query"
+            | "index_type_query"
+            | "extends_type_clause"
+            | "implements_clause"
+            | "interface_declaration"
+            | "generic_type"
+            | "nested_type_identifier"
+            | "lookup_type"
+            | "index_type"
+            | "array_type"
+            | "tuple_type"
+            | "union_type"
+            | "intersection_type"
+            | "conditional_type"
+            | "parenthesized_type"
+            | "object_type"
+            | "function_type"
+            | "constructor_type"
+            | "readonly_type"
+            | "optional_type"
+            | "rest_type"
+            | "infer_type"
+            | "mapped_type_clause"
+            | "default_type"
+            | "flow_maybe_type"
+            | "return_type" => return true,
+            "as_expression" | "satisfies_expression" => {
+                if parent.named_child(0).is_some_and(|lhs| lhs.id() != cur.id()) {
+                    return true;
+                }
+            }
+            "type_assertion" => {
+                if parent.named_child(0).is_some_and(|ty| ty.id() == cur.id()) {
+                    return true;
+                }
+            }
+            "statement_block" | "program" => return false,
+            _ => {}
+        }
+        cur = parent;
+    }
+    false
+}
+
 /// Classify an import AST node into `Runtime`, `TypeOnly`, `Dynamic`, or `ReExport`.
 ///
 /// For TypeScript inline `type` modifiers (`import { type A } from './a'` without
 /// a statement-level `import type`), this follows TypeScript's `verbatimModuleSyntax`:
-/// - `import type ...` and `export type ... from '...'` are completely erased -> `TypeOnly`.
+/// - `import type ...`, `export type ... from '...'`, and `import('./x').T` in a type
+///   position are completely erased -> `TypeOnly`.
 /// - `import { type A }` (and `import { type A, b }`) still emit `import {} from '...'`
 ///   / `import { b } from '...'` at runtime -> `Runtime`.
 /// - `export { type A } from './a'` still emits `export {} from './a'` -> `ReExport`.
@@ -977,7 +1320,11 @@ fn classify_import_kind(
                 .child_by_field_name("function")
                 .is_some_and(|f| f.kind() == "import")
             {
-                ImportKind::Dynamic
+                if is_in_type_position(node) {
+                    ImportKind::TypeOnly
+                } else {
+                    ImportKind::Dynamic
+                }
             } else {
                 ImportKind::Runtime
             }
