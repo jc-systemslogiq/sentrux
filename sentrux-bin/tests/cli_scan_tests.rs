@@ -648,21 +648,39 @@ fn missing_tsconfig_extends_fails_check_and_gate_and_reports_in_coverage_and_jso
         assert!(stderr.contains("generate it or fix the path"), "{:?}: {stderr}", args);
     }
 
-    // `debt --format json` includes missing_tsconfig_extends in coverage JSON.
-    let json_out = run_sentrux(&["debt", "--format", "json", &repo_str], &[]);
-    assert!(
-        json_out.status.success(),
-        "debt json stderr: {}",
-        String::from_utf8_lossy(&json_out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
-    let missing = json["coverage"]["missing_tsconfig_extends"]
-        .as_array()
-        .expect("missing_tsconfig_extends array");
-    assert_eq!(missing.len(), 1, "got {json}");
-    assert_eq!(missing[0]["missing_path"], "frontend/.generated/tsconfig.json");
-    assert_eq!(missing[0]["needed_by"], serde_json::json!(["frontend/tsconfig.json"]));
-    assert_eq!(missing[0]["unresolved_bare_imports"], 2);
+    // All four JSON reports must exit non-zero on missing tsconfig extends AND still print full JSON.
+    let json_cases: &[(&[&str], &str)] = &[
+        (&["debt", "--format", "json", &repo_str], "summary"),
+        (&["diagnostics", "--format", "json", &repo_str], "targets"),
+        (&["file-detail", "--format", "json", &repo_str, "frontend/src/main.ts"], "path"),
+        (
+            &["what-if", "--format", "json", "--remove-file", "frontend/src/main.ts", &repo_str],
+            "action_description",
+        ),
+    ];
+
+    for (args, expected_key) in json_cases {
+        let json_out = run_sentrux(args, &[]);
+        assert!(
+            !json_out.status.success(),
+            "{:?} must exit non-zero on missing tsconfig extends; stdout={}",
+            args,
+            String::from_utf8_lossy(&json_out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&json_out.stderr);
+        assert!(stderr.contains("generate it or fix the path"), "{:?} stderr: {stderr}", args);
+        let json: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+            .unwrap_or_else(|e| panic!("{:?} must still print valid full JSON: {e}", args));
+        assert_eq!(json["schema_version"], 1, "{:?}: {json}", args);
+        assert!(json.get(*expected_key).is_some(), "{:?} missing {expected_key}: {json}", args);
+        let missing = json["coverage"]["missing_tsconfig_extends"]
+            .as_array()
+            .expect("missing_tsconfig_extends array");
+        assert_eq!(missing.len(), 1, "{:?}: {json}", args);
+        assert_eq!(missing[0]["missing_path"], "frontend/.generated/tsconfig.json");
+        assert_eq!(missing[0]["needed_by"], serde_json::json!(["frontend/tsconfig.json"]));
+        assert_eq!(missing[0]["unresolved_bare_imports"], 2);
+    }
 
     // Text `debt` prints the missing extends in the coverage line and warns on stderr.
     let text_out = run_sentrux(&["debt", &repo_str], &[]);
@@ -861,4 +879,46 @@ fn oversized_files_appear_in_cli_json_and_coverage_line() {
     assert!(stdout.contains("src/large_parse.ts"), "{stdout}");
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn plugin_sync_reports_write_error_and_exits_nonzero() {
+    let base = unique_dir("sync_write_err");
+
+    // Case 1: SENTRUX_PLUGINS_DIR points to a regular file (create_dir_all fails even as root).
+    let file_blocker = base.join("not_a_dir");
+    fs::write(&file_blocker, "blocked").unwrap();
+    let blocker_str = file_blocker.to_string_lossy().to_string();
+    let out1 = run_sentrux(
+        &["plugin", "sync"],
+        &[("SENTRUX_PLUGINS_DIR", blocker_str.as_str())],
+    );
+    assert!(
+        !out1.status.success(),
+        "plugin sync must exit non-zero when plugins dir cannot be created; stdout={}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(err1.contains("failed to sync"), "stderr={err1}");
+    assert!(err1.contains(&blocker_str), "stderr={err1}");
+
+    // Case 2: target `plugin.toml` path is a directory (fs::write fails with EISDIR even as root).
+    let dir_blocker = base.join("plugins_with_file_conflict");
+    let toml_as_dir = dir_blocker.join("typescript/plugin.toml");
+    fs::create_dir_all(&toml_as_dir).unwrap();
+    let dir_str = dir_blocker.to_string_lossy().to_string();
+    let out2 = run_sentrux(
+        &["plugin", "sync"],
+        &[("SENTRUX_PLUGINS_DIR", dir_str.as_str())],
+    );
+    assert!(
+        !out2.status.success(),
+        "plugin sync must exit non-zero when writing plugin.toml fails; stdout={}",
+        String::from_utf8_lossy(&out2.stdout)
+    );
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(err2.contains("Failed to write"), "stderr={err2}");
+    assert!(err2.contains("plugin.toml"), "stderr={err2}");
+
+    let _ = fs::remove_dir_all(&base);
 }

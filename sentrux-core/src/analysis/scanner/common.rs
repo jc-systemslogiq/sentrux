@@ -319,23 +319,29 @@ impl ScanCoverage {
         self.validate_gate(scan_path)
     }
 
-    /// Non-parse gate warnings (missing tsconfig `extends` and file cap).
-    pub fn gate_warnings(&self) -> Vec<String> {
+    /// Non-parse gate errors (missing tsconfig `extends` and file cap).
+    pub fn gate_errors(&self) -> Vec<ScanCoverageError> {
         let mut out = Vec::new();
         if !self.missing_tsconfig_extends.is_empty() {
-            out.push(to_warning_message(
-                &ScanCoverageError::MissingTsConfigExtends {
-                    missing: self.missing_tsconfig_extends.clone(),
-                },
-            ));
+            out.push(ScanCoverageError::MissingTsConfigExtends {
+                missing: self.missing_tsconfig_extends.clone(),
+            });
         }
         if self.file_cap_reached {
-            out.push(to_warning_message(&ScanCoverageError::FileCapReached {
+            out.push(ScanCoverageError::FileCapReached {
                 max_files: MAX_FILES,
                 files_found: self.files_found,
-            }));
+            });
         }
         out
+    }
+
+    /// Non-parse gate warnings (missing tsconfig `extends` and file cap).
+    pub fn gate_warnings(&self) -> Vec<String> {
+        self.gate_errors()
+            .iter()
+            .map(to_warning_message)
+            .collect()
     }
 
     /// All human-readable coverage warnings for advisory text commands.

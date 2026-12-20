@@ -49,19 +49,21 @@ const EXPORT_CONDITION_ORDER: &[&str] = &[
 
 /// Extension candidate order when an import explicitly ends in `.js`/`.jsx`/`.mjs`/`.cjs`.
 ///
-/// In TypeScript files, TypeScript source extensions are tried BEFORE the sibling JS file
-/// (e.g. `./panel.js` prefers `panel.ts` or `panel.tsx` over `panel.js`, `./mod.mjs` prefers
-/// `mod.mts` or `mod.ts` over `mod.mjs`, `./mod.cjs` prefers `mod.cts` or `mod.ts` over `mod.cjs`).
-/// In JavaScript files, the literal JS extension is tried first. Never includes stylesheets.
+/// In TypeScript files:
+/// - `./x.js` prefers only `.ts` or `.tsx` before literal `.js`;
+/// - `./dual.mjs` prefers only `.mts` before literal `.mjs`;
+/// - `./dual.cjs` prefers only `.cts` before literal `.cjs`.
+/// Otherwise the literal file wins. In JavaScript files, the literal JS extension always wins.
+/// Never includes stylesheets.
 fn js_esm_candidates(ext: &str, is_ts: bool) -> Option<&'static [&'static str]> {
     match (ext, is_ts) {
-        ("js", true) => Some(&["ts", "tsx", "mts", "cts", "d.ts", "js", "jsx", "mjs", "cjs"]),
+        ("js", true) => Some(&["ts", "tsx", "js", "mts", "cts", "d.ts", "jsx", "mjs", "cjs"]),
         ("js", false) => Some(&["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "d.ts"]),
-        ("jsx", true) => Some(&["tsx", "ts", "d.ts", "jsx", "js"]),
+        ("jsx", true) => Some(&["tsx", "ts", "jsx", "d.ts", "js"]),
         ("jsx", false) => Some(&["jsx", "js", "tsx", "ts"]),
-        ("mjs", true) => Some(&["mts", "ts", "d.mts", "mjs", "js"]),
+        ("mjs", true) => Some(&["mts", "mjs", "ts", "d.mts", "js"]),
         ("mjs", false) => Some(&["mjs", "js", "mts", "ts"]),
-        ("cjs", true) => Some(&["cts", "ts", "d.cts", "cjs", "js"]),
+        ("cjs", true) => Some(&["cts", "cjs", "ts", "d.cts", "js"]),
         ("cjs", false) => Some(&["cjs", "js", "cts", "ts"]),
         _ => None,
     }
@@ -125,8 +127,9 @@ struct RawTsConfig {
     include_list: Option<Vec<String>>,
     exclude_list: Option<Vec<String>>,
     references: Vec<String>,
-    /// `(missing_path, needed_by_config_rel)` pairs encountered while loading this config.
-    missing_extends: Vec<(String, String)>,
+    /// `(missing_path, needed_by_config_rel)` pairs encountered while loading this config
+    /// (deduplicated immediately during collection).
+    missing_extends: BTreeSet<(String, String)>,
 }
 
 /// A single `compilerOptions.paths` entry with its finalized anchor directory.
@@ -186,6 +189,7 @@ impl TsJsResolver {
         let mut dir_to_pkg_dir: HashMap<String, Option<String>> = HashMap::new();
         let mut pkg_local_deps: HashMap<String, Vec<LocalPackage>> = HashMap::new();
         let mut configs: HashMap<String, ResolvedTsConfig> = HashMap::new();
+        let mut raw_cache: HashMap<String, Option<RawTsConfig>> = HashMap::new();
         let mut dir_to_config: HashMap<String, Option<String>> = HashMap::new();
 
         // Collect all unique directories containing TS/JS files.
@@ -225,6 +229,7 @@ impl TsJsResolver {
                     &workspace_packages,
                     &mut dir_to_pkg_dir,
                     &mut pkg_local_deps,
+                    &mut raw_cache,
                     &mut configs,
                 );
             }
@@ -248,6 +253,7 @@ impl TsJsResolver {
                     &workspace_packages,
                     &mut dir_to_pkg_dir,
                     &mut pkg_local_deps,
+                    &mut raw_cache,
                     &mut configs,
                 );
             }
@@ -729,12 +735,14 @@ fn find_nearest_config_file(start_dir: &str, scan_root: &Path) -> Option<String>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_tsconfig_into_cache(
     config_rel: &str,
     scan_root: &Path,
     workspace_packages: &[LocalPackage],
     dir_to_pkg_dir: &mut HashMap<String, Option<String>>,
     pkg_local_deps: &mut HashMap<String, Vec<LocalPackage>>,
+    raw_cache: &mut HashMap<String, Option<RawTsConfig>>,
     cache: &mut HashMap<String, ResolvedTsConfig>,
 ) {
     if cache.contains_key(config_rel) {
@@ -747,6 +755,7 @@ fn load_tsconfig_into_cache(
         workspace_packages,
         dir_to_pkg_dir,
         pkg_local_deps,
+        raw_cache,
         &mut visiting,
     ) {
         cache.insert(config_rel.to_string(), finalize_tsconfig(raw));
@@ -774,16 +783,13 @@ fn finalize_tsconfig(raw: RawTsConfig) -> ResolvedTsConfig {
         sort_path_entries(&mut paths);
     }
 
-    let mut missing_extends = raw.missing_extends;
-    missing_extends.sort();
-    missing_extends.dedup();
-
-    let mut missing_paths: Vec<String> = missing_extends
+    let missing_extends: Vec<(String, String)> = raw.missing_extends.into_iter().collect();
+    let missing_paths: Vec<String> = missing_extends
         .iter()
         .map(|(mp, _)| mp.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    missing_paths.sort();
-    missing_paths.dedup();
 
     ResolvedTsConfig {
         config_dir: raw.config_dir,
@@ -804,22 +810,42 @@ enum ExtendsResolution {
     External,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_tsconfig_recursive(
     config_rel: &str,
     scan_root: &Path,
     workspace_packages: &[LocalPackage],
     dir_to_pkg_dir: &mut HashMap<String, Option<String>>,
     pkg_local_deps: &mut HashMap<String, Vec<LocalPackage>>,
+    raw_cache: &mut HashMap<String, Option<RawTsConfig>>,
     visiting: &mut HashSet<String>,
 ) -> Option<RawTsConfig> {
-    if !visiting.insert(config_rel.to_string()) {
+    if visiting.contains(config_rel) {
         return None; // cycle guard
     }
+    if let Some(cached) = raw_cache.get(config_rel) {
+        return cached.clone();
+    }
+    visiting.insert(config_rel.to_string());
 
     let abs_path = scan_root.join(config_rel);
-    let content = std::fs::read_to_string(&abs_path).ok()?;
+    let content = match std::fs::read_to_string(&abs_path) {
+        Ok(c) => c,
+        Err(_) => {
+            visiting.remove(config_rel);
+            raw_cache.insert(config_rel.to_string(), None);
+            return None;
+        }
+    };
     let stripped = strip_jsonc(&content);
-    let json: serde_json::Value = serde_json::from_str(&stripped).ok()?;
+    let json: serde_json::Value = match serde_json::from_str(&stripped) {
+        Ok(v) => v,
+        Err(_) => {
+            visiting.remove(config_rel);
+            raw_cache.insert(config_rel.to_string(), None);
+            return None;
+        }
+    };
 
     let config_dir = Path::new(config_rel)
         .parent()
@@ -838,9 +864,10 @@ fn load_tsconfig_recursive(
     // 1. Follow `extends` (string or array of strings; left to right).
     //    TypeScript replaces `compilerOptions.paths` as a whole whenever a later parent
     //    or child defines `paths`, and moves the anchor whenever a later config sets `baseUrl`.
+    //    Missing-config records are deduplicated as they are collected in a BTreeSet.
     let mut inherited_base_url: Option<(String, String)> = None;
     let mut inherited_paths: Option<(Vec<RawPathEntry>, String)> = None;
-    let mut missing_extends: Vec<(String, String)> = Vec::new();
+    let mut missing_extends: BTreeSet<(String, String)> = BTreeSet::new();
 
     for ext_target in parse_extends_list(&json) {
         match resolve_extends_target(
@@ -857,6 +884,7 @@ fn load_tsconfig_recursive(
                     workspace_packages,
                     dir_to_pkg_dir,
                     pkg_local_deps,
+                    raw_cache,
                     visiting,
                 ) {
                     if parent_cfg.raw_base_url.is_some() {
@@ -866,13 +894,13 @@ fn load_tsconfig_recursive(
                         inherited_paths = parent_cfg.raw_paths;
                     }
                     for (mp, nb) in parent_cfg.missing_extends {
-                        missing_extends.push((mp.clone(), nb));
-                        missing_extends.push((mp, config_rel.to_string()));
+                        missing_extends.insert((mp.clone(), nb));
+                        missing_extends.insert((mp, config_rel.to_string()));
                     }
                 }
             }
             ExtendsResolution::MissingLocal(missing_path) => {
-                missing_extends.push((missing_path, config_rel.to_string()));
+                missing_extends.insert((missing_path, config_rel.to_string()));
             }
             ExtendsResolution::External => {}
         }
@@ -927,7 +955,7 @@ fn load_tsconfig_recursive(
 
     visiting.remove(config_rel);
 
-    Some(RawTsConfig {
+    let result = RawTsConfig {
         config_dir,
         raw_base_url: inherited_base_url,
         raw_paths: inherited_paths,
@@ -936,7 +964,9 @@ fn load_tsconfig_recursive(
         exclude_list,
         references,
         missing_extends,
-    })
+    };
+    raw_cache.insert(config_rel.to_string(), Some(result.clone()));
+    Some(result)
 }
 
 fn parse_extends_list(json: &serde_json::Value) -> Vec<String> {
@@ -1110,16 +1140,7 @@ fn resolve_extends_target(
     if let Some((pkg, subpath)) = match_package_specifier(target, local_deps)
         .or_else(|| match_package_specifier(target, workspace_packages))
     {
-        if let Some(found) = resolve_package_tsconfig_extends(pkg, subpath, scan_root) {
-            return ExtendsResolution::Found(found);
-        }
-        let expected_rel = match subpath {
-            Some(sub) => join_repo_dir(&pkg.dir, sub),
-            None => join_repo_dir(&pkg.dir, "tsconfig.json"),
-        };
-        let missing = normalize_repo_relative(&expected_rel)
-            .unwrap_or_else(|| target.to_string());
-        return ExtendsResolution::MissingLocal(missing);
+        return resolve_package_tsconfig_extends(pkg, subpath, target, scan_root);
     }
 
     // External npm package preset (e.g. "some-preset/tsconfig.base")
@@ -1129,47 +1150,73 @@ fn resolve_extends_target(
 fn resolve_package_tsconfig_extends(
     pkg: &LocalPackage,
     subpath: Option<&str>,
+    raw_target: &str,
     scan_root: &Path,
-) -> Option<String> {
+) -> ExtendsResolution {
     if let Some(ref exports) = pkg.exports {
         let export_key = match subpath {
             Some(sub) => format!("./{sub}"),
             None => ".".to_string(),
         };
-        let (entry, wildcard) = match_export_entry(&export_key, &exports.entries)?;
-        let raw_targets = entry.targets.as_ref()?;
+        let Some((entry, wildcard)) = match_export_entry(&export_key, &exports.entries) else {
+            // Undeclared export key: no fallback to any file on disk.
+            return ExtendsResolution::MissingLocal(raw_target.to_string());
+        };
+        let Some(ref raw_targets) = entry.targets else {
+            // Explicitly blocked by `null`: no fallback.
+            return ExtendsResolution::MissingLocal(raw_target.to_string());
+        };
+        let mut first_declared: Option<String> = None;
         for raw in raw_targets {
             let sub = match &wildcard {
                 Some(w) => raw.replace('*', w),
                 None => raw.clone(),
             };
-            if let Some(found) = probe_tsconfig_file(&join_repo_dir(&pkg.dir, &sub), scan_root) {
-                return Some(found);
+            let candidate = join_repo_dir(&pkg.dir, &sub);
+            if first_declared.is_none() {
+                first_declared = Some(
+                    normalize_repo_relative(&candidate).unwrap_or_else(|| sub.clone()),
+                );
+            }
+            if let Some(found) = probe_tsconfig_file(&candidate, scan_root) {
+                return ExtendsResolution::Found(found);
             }
         }
-        // Fallback inside declared package dir if export pointed to a json without extension
-        let fallback_rel = match subpath {
-            Some(sub) => join_repo_dir(&pkg.dir, sub),
-            None => join_repo_dir(&pkg.dir, "tsconfig.json"),
-        };
-        return probe_tsconfig_file(&fallback_rel, scan_root);
+        // Report the declared export target — never fall back to another file in `pkg.dir`.
+        return ExtendsResolution::MissingLocal(
+            first_declared.unwrap_or_else(|| raw_target.to_string()),
+        );
     }
 
-    match subpath {
+    let found = match subpath {
         None => {
+            let mut hit = None;
             for entry in &pkg.entry_candidates {
                 if entry.ends_with(".json") {
-                    if let Some(found) =
+                    if let Some(f) =
                         probe_tsconfig_file(&join_repo_dir(&pkg.dir, entry), scan_root)
                     {
-                        return Some(found);
+                        hit = Some(f);
+                        break;
                     }
                 }
             }
-            probe_tsconfig_file(&join_repo_dir(&pkg.dir, "tsconfig.json"), scan_root)
+            hit.or_else(|| {
+                probe_tsconfig_file(&join_repo_dir(&pkg.dir, "tsconfig.json"), scan_root)
+            })
         }
         Some(sub) => probe_tsconfig_file(&join_repo_dir(&pkg.dir, sub), scan_root),
+    };
+    if let Some(found) = found {
+        return ExtendsResolution::Found(found);
     }
+    let expected_rel = match subpath {
+        Some(sub) => join_repo_dir(&pkg.dir, sub),
+        None => join_repo_dir(&pkg.dir, "tsconfig.json"),
+    };
+    let missing = normalize_repo_relative(&expected_rel)
+        .unwrap_or_else(|| raw_target.to_string());
+    ExtendsResolution::MissingLocal(missing)
 }
 
 fn probe_tsconfig_file(rel_candidate: &Path, scan_root: &Path) -> Option<String> {
@@ -1925,6 +1972,20 @@ fn discover_workspace_packages(scan_root: &Path) -> Vec<LocalPackage> {
         if let Some(pkg) = load_local_package_from_dir(&dir, scan_root, None) {
             if seen.insert((pkg.name.clone(), pkg.dir.clone())) {
                 packages.push(pkg);
+            }
+        }
+    }
+
+    // The workspace root itself counts as a workspace member when its package.json has a name
+    // (unless explicitly negated with `!.`).
+    let root_explicitly_negated = patterns
+        .iter()
+        .rfind(|p| p.segments.is_empty())
+        .is_some_and(|p| p.negated);
+    if !root_explicitly_negated {
+        if let Some(root_pkg) = load_local_package_from_dir("", scan_root, None) {
+            if seen.insert((root_pkg.name.clone(), root_pkg.dir.clone())) {
+                packages.push(root_pkg);
             }
         }
     }
@@ -2896,27 +2957,36 @@ mod tests {
                 &[
                     "./panel.js",
                     "./widget.js",
-                    "./esm_mod.mjs",
+                    "./x_mts.js",
+                    "./x_cts.js",
+                    "./x_dts.js",
+                    "./dual.mjs",
                     "./esm_ts.mjs",
-                    "./cjs_mod.cjs",
+                    "./dual.cjs",
                     "./cjs_ts.cjs",
                     "./only_js.js",
                 ],
             ),
             ts_file(
                 "src/js_caller.js",
-                &["./panel.js", "./esm_mod.mjs", "./cjs_mod.cjs"],
+                &["./panel.js", "./dual.mjs", "./dual.cjs"],
             ),
             ts_file("src/panel.ts", &[]),
             ts_file("src/panel.js", &[]),
             ts_file("src/widget.tsx", &[]),
             ts_file("src/widget.js", &[]),
-            ts_file("src/esm_mod.mts", &[]),
-            ts_file("src/esm_mod.mjs", &[]),
+            ts_file("src/x_mts.mts", &[]),
+            ts_file("src/x_mts.js", &[]),
+            ts_file("src/x_cts.cts", &[]),
+            ts_file("src/x_cts.js", &[]),
+            ts_file("src/x_dts.d.ts", &[]),
+            ts_file("src/x_dts.js", &[]),
+            ts_file("src/dual.mts", &[]),
+            ts_file("src/dual.mjs", &[]),
             ts_file("src/esm_ts.ts", &[]),
             ts_file("src/esm_ts.mjs", &[]),
-            ts_file("src/cjs_mod.cts", &[]),
-            ts_file("src/cjs_mod.cjs", &[]),
+            ts_file("src/dual.cts", &[]),
+            ts_file("src/dual.cjs", &[]),
             ts_file("src/cjs_ts.ts", &[]),
             ts_file("src/cjs_ts.cjs", &[]),
             ts_file("src/only_js.js", &[]),
@@ -2930,13 +3000,19 @@ mod tests {
             .filter(|e| e.from_file == "src/ts_caller.ts")
             .map(|e| e.to_file.as_str())
             .collect();
-        assert_eq!(ts_targets.len(), 7, "got {:?}", ts_targets);
+        assert_eq!(ts_targets.len(), 10, "got {:?}", ts_targets);
+        // `./x.js` prefers only `.ts` or `.tsx`; otherwise literal `.js` wins.
         assert!(ts_targets.contains("src/panel.ts"));
         assert!(ts_targets.contains("src/widget.tsx"));
-        assert!(ts_targets.contains("src/esm_mod.mts"));
-        assert!(ts_targets.contains("src/esm_ts.ts"));
-        assert!(ts_targets.contains("src/cjs_mod.cts"));
-        assert!(ts_targets.contains("src/cjs_ts.ts"));
+        assert!(ts_targets.contains("src/x_mts.js"), "literal .js must beat .mts");
+        assert!(ts_targets.contains("src/x_cts.js"), "literal .js must beat .cts");
+        assert!(ts_targets.contains("src/x_dts.js"), "literal .js must beat .d.ts");
+        // `./dual.mjs` prefers only `.mts`; otherwise literal `.mjs` wins.
+        assert!(ts_targets.contains("src/dual.mts"));
+        assert!(ts_targets.contains("src/esm_ts.mjs"), "literal .mjs must beat .ts");
+        // `./dual.cjs` prefers only `.cts`; otherwise literal `.cjs` wins.
+        assert!(ts_targets.contains("src/dual.cts"));
+        assert!(ts_targets.contains("src/cjs_ts.cjs"), "literal .cjs must beat .ts");
         assert!(ts_targets.contains("src/only_js.js"));
 
         let js_targets: HashSet<&str> = gr
@@ -2947,8 +3023,8 @@ mod tests {
             .collect();
         assert_eq!(js_targets.len(), 3, "got {:?}", js_targets);
         assert!(js_targets.contains("src/panel.js"));
-        assert!(js_targets.contains("src/esm_mod.mjs"));
-        assert!(js_targets.contains("src/cjs_mod.cjs"));
+        assert!(js_targets.contains("src/dual.mjs"));
+        assert!(js_targets.contains("src/dual.cjs"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2994,5 +3070,267 @@ mod tests {
         assert_eq!(item.unresolved_bare_imports, 3);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tsconfig_extends_package_with_exports_reports_declared_target_without_fallback() {
+        let tmp = unique_tmp("extends_pkg_exports_no_fallback");
+        std::fs::create_dir_all(tmp.join("packages/tsconfig/configs")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/a/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/b/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/c/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{ "name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/tsconfig/package.json"),
+            r#"{
+              "name": "@acme/tsconfig",
+              "exports": {
+                "./base": "./configs/base.json",
+                "./blocked": null
+              }
+            }"#,
+        )
+        .unwrap();
+        // Decoy files at package root that MUST NOT be fallen back to.
+        std::fs::write(
+            tmp.join("packages/tsconfig/base.json"),
+            r#"{ "compilerOptions": { "paths": { "@wrong/*": ["../../apps/a/src/*"] } } }"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("packages/tsconfig/secret.json"), r#"{}"#).unwrap();
+        std::fs::write(tmp.join("packages/tsconfig/blocked.json"), r#"{}"#).unwrap();
+
+        std::fs::write(
+            tmp.join("apps/a/tsconfig.json"),
+            r#"{ "extends": "@acme/tsconfig/base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/b/tsconfig.json"),
+            r#"{ "extends": "@acme/tsconfig/secret" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/c/tsconfig.json"),
+            r#"{ "extends": "@acme/tsconfig/blocked" }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("apps/a/src/main.ts", &["@wrong/util"]),
+            ts_file("apps/a/src/util.ts", &[]),
+            ts_file("apps/b/src/main.ts", &[]),
+            ts_file("apps/c/src/main.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        // Must NOT fall back to decoy `packages/tsconfig/base.json`.
+        assert!(gr.import_edges.is_empty(), "edges: {:?}", gr.import_edges);
+        let by_path: HashMap<&str, &Vec<String>> = gr
+            .missing_tsconfig_extends
+            .iter()
+            .map(|m| (m.missing_path.as_str(), &m.needed_by))
+            .collect();
+        assert_eq!(by_path.len(), 3, "got {:?}", gr.missing_tsconfig_extends);
+        // Declared target `./configs/base.json` is reported, not `packages/tsconfig/base`.
+        assert_eq!(
+            by_path.get("packages/tsconfig/configs/base.json").copied(),
+            Some(&vec!["apps/a/tsconfig.json".to_string()])
+        );
+        assert_eq!(
+            by_path.get("@acme/tsconfig/secret").copied(),
+            Some(&vec!["apps/b/tsconfig.json".to_string()])
+        );
+        assert_eq!(
+            by_path.get("@acme/tsconfig/blocked").copied(),
+            Some(&vec!["apps/c/tsconfig.json".to_string()])
+        );
+
+        // Now materialize the declared export target and verify `@acme/tsconfig/base` resolves.
+        std::fs::write(
+            tmp.join("packages/tsconfig/configs/base.json"),
+            r#"{ "compilerOptions": { "paths": { "@wrong/*": ["../../../apps/a/src/*"] } } }"#,
+        )
+        .unwrap();
+        let gr2 = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+        assert_eq!(gr2.import_edges.len(), 1);
+        assert_eq!(gr2.import_edges[0].to_file, "apps/a/src/util.ts");
+        assert!(!gr2
+            .missing_tsconfig_extends
+            .iter()
+            .any(|m| m.missing_path == "packages/tsconfig/configs/base.json"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_extends_bare_import_count_includes_alias_and_workspace_misses() {
+        let tmp = unique_tmp("missing_extends_includes_alias_ws");
+        std::fs::create_dir_all(tmp.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("apps/web/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{ "name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/core/package.json"),
+            r#"{ "name": "@acme/core" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("apps/web/tsconfig.json"),
+            r#"{
+              "extends": "./.generated/tsconfig.json",
+              "compilerOptions": {
+                "paths": { "@app/*": ["./src/*"] }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file(
+                "apps/web/src/main.ts",
+                &[
+                    "./missing-rel",          // relative miss — NOT a bare import
+                    "external-lib",           // External bare miss -> +1
+                    "@app/missing-alias",     // Alias bare miss -> +1
+                    "@acme/core/missing-sub", // Workspace bare miss -> +1
+                    "@acme/core",             // resolved workspace — NOT a miss
+                ],
+            ),
+            ts_file("packages/core/src/index.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1);
+        assert_eq!(gr.missing_tsconfig_extends.len(), 1);
+        assert_eq!(
+            gr.missing_tsconfig_extends[0].missing_path,
+            "apps/web/.generated/tsconfig.json"
+        );
+        assert_eq!(gr.missing_tsconfig_extends[0].unresolved_bare_imports, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_extends_deduplicated_during_diamond_recursion() {
+        let tmp = unique_tmp("missing_extends_diamond");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        // 20-layer diamond DAG -> 2^20 = 1,048,576 paths to one missing leaf config.
+        let depth = 20usize;
+        std::fs::write(
+            tmp.join("tsconfig.json"),
+            r#"{ "extends": ["./d1a.json", "./d1b.json"] }"#,
+        )
+        .unwrap();
+        for level in 1..depth {
+            let next_a = format!("./d{}a.json", level + 1);
+            let next_b = format!("./d{}b.json", level + 1);
+            let body = format!(r#"{{ "extends": ["{next_a}", "{next_b}"] }}"#);
+            std::fs::write(tmp.join(format!("d{level}a.json")), &body).unwrap();
+            std::fs::write(tmp.join(format!("d{level}b.json")), &body).unwrap();
+        }
+        let leaf_body = r#"{ "extends": "./.missing-leaf.json" }"#;
+        std::fs::write(tmp.join(format!("d{depth}a.json")), leaf_body).unwrap();
+        std::fs::write(tmp.join(format!("d{depth}b.json")), leaf_body).unwrap();
+
+        // Verify directly on `load_tsconfig_recursive` that duplicates are removed during collection.
+        let mut dir_to_pkg = HashMap::new();
+        let mut pkg_deps = HashMap::new();
+        let mut raw_cache = HashMap::new();
+        let mut visiting = HashSet::new();
+        let raw = load_tsconfig_recursive(
+            "tsconfig.json",
+            &tmp,
+            &[],
+            &mut dir_to_pkg,
+            &mut pkg_deps,
+            &mut raw_cache,
+            &mut visiting,
+        )
+        .expect("loads diamond tsconfig");
+        let expected_configs = 1 + 2 * depth;
+        assert_eq!(raw.missing_extends.len(), expected_configs);
+
+        let files = vec![ts_file("src/a.ts", &["bare-mod"])];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+        assert_eq!(gr.missing_tsconfig_extends.len(), 1);
+        assert_eq!(gr.missing_tsconfig_extends[0].missing_path, ".missing-leaf.json");
+        assert_eq!(gr.missing_tsconfig_extends[0].needed_by.len(), expected_configs);
+        assert_eq!(gr.missing_tsconfig_extends[0].unresolved_bare_imports, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_root_with_name_counts_as_workspace_member() {
+        let tmp = unique_tmp("ws_root_member");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join("packages/app/src")).unwrap();
+
+        std::fs::write(
+            tmp.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{
+              "name": "@acme/root",
+              "private": true,
+              "exports": {
+                "./shared": "./src/shared.ts"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("packages/app/package.json"),
+            r#"{ "name": "@acme/app" }"#,
+        )
+        .unwrap();
+
+        let files = vec![
+            ts_file("packages/app/src/index.ts", &["@acme/root/shared"]),
+            ts_file("src/shared.ts", &[]),
+        ];
+        let refs: Vec<&FileNode> = files.iter().collect();
+        let gr = build_graphs_with_sites(&refs, Some(&tmp), 5, None);
+
+        assert_eq!(gr.import_edges.len(), 1, "edges: {:?}", gr.import_edges);
+        assert_eq!(gr.import_edges[0].to_file, "src/shared.ts");
+        assert!(gr.unresolved_internal.is_empty());
+
+        // Non-workspace repo with a named root package.json still does NOT register it.
+        let tmp2 = unique_tmp("non_ws_root_ignored");
+        std::fs::create_dir_all(tmp2.join("src")).unwrap();
+        std::fs::write(
+            tmp2.join("package.json"),
+            r#"{ "name": "@acme/root" }"#,
+        )
+        .unwrap();
+        let files2 = vec![
+            ts_file("src/caller.ts", &["@acme/root/shared"]),
+            ts_file("src/shared.ts", &[]),
+        ];
+        let refs2: Vec<&FileNode> = files2.iter().collect();
+        let gr2 = build_graphs_with_sites(&refs2, Some(&tmp2), 5, None);
+        assert!(gr2.import_edges.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
     }
 }

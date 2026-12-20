@@ -604,8 +604,8 @@ fn scan_for_cli(
                 eprintln!("{err}");
                 return Err(1);
             }
-            for warning in result.coverage.gate_warnings() {
-                eprintln!("{warning}");
+            for err in result.coverage.gate_errors() {
+                eprintln!("{err}");
             }
         }
         CoveragePolicy::WarnOnly => {
@@ -638,6 +638,25 @@ fn render_versioned_json(
         }
     }
     serde_json::to_string_pretty(&value)
+}
+
+/// Render a versioned JSON report and compute the CLI exit code.
+/// Gate-level coverage errors (`missing_tsconfig_extends`, `file_cap_reached`) still
+/// produce the full JSON output so callers can inspect `coverage`, while exiting non-zero.
+fn format_versioned_json_with_exit(
+    value: serde_json::Value,
+    coverage: &analysis::scanner::ScanCoverage,
+    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
+    base_exit_code: i32,
+) -> (Result<String, serde_json::Error>, i32) {
+    let rendered = render_versioned_json(value, coverage, unresolved);
+    let gate_failed = !coverage.gate_errors().is_empty();
+    let code = match &rendered {
+        Ok(_) if gate_failed => 1,
+        Ok(_) => base_exit_code,
+        Err(_) => 1,
+    };
+    (rendered, code)
 }
 
 fn print_unresolved_internal(items: &[analysis::scanner::UnresolvedImport]) {
@@ -770,10 +789,20 @@ fn run_debt(
         }
         OutputFormat::Json => {
             let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            match serde_json::to_value(&report)
-                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
-            {
-                Ok(json) => println!("{json}"),
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
                 Err(e) => {
                     eprintln!("Failed to render JSON: {e}");
                     return 1;
@@ -850,10 +879,20 @@ fn run_diagnostics(
         }
         OutputFormat::Json => {
             let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            match serde_json::to_value(&report)
-                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
-            {
-                Ok(json) => println!("{json}"),
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
                 Err(e) => {
                     eprintln!("Failed to render JSON: {e}");
                     return 1;
@@ -919,10 +958,21 @@ fn run_file_detail(
         }
         OutputFormat::Json => {
             let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            match serde_json::to_value(&report)
-                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
-            {
-                Ok(json) => println!("{json}"),
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let base_code = if report.found { 0 } else { 1 };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, base_code);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
                 Err(e) => {
                     eprintln!("Failed to render JSON: {e}");
                     return 1;
@@ -1051,10 +1101,20 @@ fn run_what_if(
         }
         OutputFormat::Json => {
             let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            match serde_json::to_value(&report)
-                .and_then(|v| render_versioned_json(v, &result.coverage, unresolved))
-            {
-                Ok(json) => println!("{json}"),
+            let value = match serde_json::to_value(&report) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to render JSON: {e}");
+                    return 1;
+                }
+            };
+            let (rendered, code) =
+                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+            match rendered {
+                Ok(json) => {
+                    println!("{json}");
+                    return code;
+                }
                 Err(e) => {
                     eprintln!("Failed to render JSON: {e}");
                     return 1;
@@ -1257,9 +1317,12 @@ fn run_plugin(action: PluginAction) {
 }
 
 fn plugin_sync() {
-    sentrux_core::analysis::plugin::sync_embedded_plugins();
-    if let Some(dir) = sentrux_core::analysis::plugin::plugins_dir() {
-        println!("Synced embedded plugin configs to {}", dir.display());
+    match sentrux_core::analysis::plugin::try_sync_embedded_plugins() {
+        Ok(dir) => println!("Synced embedded plugin configs to {}", dir.display()),
+        Err(e) => {
+            eprintln!("Error: failed to sync embedded plugin configs: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1850,5 +1913,49 @@ mod tests {
             None,
         ).unwrap_err();
         assert!(error.contains("exactly one"));
+    }
+
+    #[test]
+    fn json_reports_exit_nonzero_and_still_render_full_json_on_missing_extends_and_file_cap() {
+        let mut cov_cap = analysis::scanner::ScanCoverage {
+            files_found: 100_000,
+            files_parsed: 100_000,
+            source_files_found: 100_000,
+            file_cap_reached: true,
+            ..Default::default()
+        };
+        let (rendered, code) = format_versioned_json_with_exit(
+            serde_json::json!({"summary": {"ok": true}}),
+            &cov_cap,
+            None,
+            0,
+        );
+        assert_eq!(code, 1, "file_cap_reached must exit non-zero for JSON reports");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered.expect("full JSON must still render")).unwrap();
+        assert_eq!(parsed["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
+        assert_eq!(parsed["coverage"]["file_cap_reached"], true);
+        assert_eq!(parsed["summary"]["ok"], true);
+
+        cov_cap.file_cap_reached = false;
+        cov_cap.missing_tsconfig_extends.push(analysis::scanner::MissingTsConfigExtends {
+            missing_path: "app/.gen/tsconfig.json".into(),
+            needed_by: vec!["app/tsconfig.json".into()],
+            unresolved_bare_imports: 4,
+        });
+        let (rendered2, code2) = format_versioned_json_with_exit(
+            serde_json::json!({"summary": {"ok": true}}),
+            &cov_cap,
+            None,
+            0,
+        );
+        assert_eq!(code2, 1, "missing_tsconfig_extends must exit non-zero for JSON reports");
+        let parsed2: serde_json::Value =
+            serde_json::from_str(&rendered2.expect("full JSON must still render")).unwrap();
+        assert_eq!(
+            parsed2["coverage"]["missing_tsconfig_extends"][0]["missing_path"],
+            "app/.gen/tsconfig.json"
+        );
+        assert_eq!(parsed2["summary"]["ok"], true);
     }
 }

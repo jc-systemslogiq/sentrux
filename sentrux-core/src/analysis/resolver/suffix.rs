@@ -380,6 +380,15 @@ fn handle_ts_js_specifier(
                 specifier: specifier.to_string(),
                 kind,
             });
+            if matches!(
+                kind,
+                crate::analysis::scanner::common::UnresolvedImportKind::Alias
+                    | crate::analysis::scanner::common::UnresolvedImportKind::Workspace
+            ) {
+                for missing_path in resolver.missing_extends_paths_for_file(&file.path) {
+                    *file_missing_bare.entry(missing_path.clone()).or_insert(0) += 1;
+                }
+            }
         }
     }
 }
