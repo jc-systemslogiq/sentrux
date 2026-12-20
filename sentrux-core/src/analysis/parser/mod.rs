@@ -20,8 +20,9 @@ mod ast_import_test;
 
 use super::lang_registry;
 use self::captures::{
-    classify_captures, collect_exported_names, process_func_def, process_class_def, process_import,
-    ImportContext, ImportSink, MatchKind, ParseContext,
+    classify_captures, collect_exported_names, collect_func_def, finalize_functions,
+    process_class_def, process_import, ImportContext, ImportSink, MatchKind, ParseContext,
+    PendingFunc,
 };
 use crate::core::types::{FuncInfo, StructuralAnalysis};
 use std::cell::RefCell;
@@ -223,8 +224,8 @@ fn content_hash_str(content: &[u8], lang: &str) -> String {
 }
 
 /// Accumulated state during query extraction.
-struct ExtractionState {
-    functions: Vec<FuncInfo>,
+struct ExtractionState<'a> {
+    pending_funcs: Vec<PendingFunc<'a>>,
     func_nodes: HashMap<usize, usize>,
     classes: Vec<crate::core::types::ClassInfo>,
     imports: Vec<String>,
@@ -236,10 +237,10 @@ struct ExtractionState {
     tag_set: HashSet<String>,
 }
 
-impl ExtractionState {
+impl<'a> ExtractionState<'a> {
     fn new() -> Self {
         Self {
-            functions: Vec::new(),
+            pending_funcs: Vec::new(),
             func_nodes: HashMap::new(),
             classes: Vec::new(),
             imports: Vec::new(),
@@ -255,17 +256,16 @@ impl ExtractionState {
     /// Dispatch a classified capture result to the appropriate handler.
     fn dispatch_match(
         &mut self,
-        r: captures::CaptureResult<'_>,
-        fallback_node: tree_sitter::Node<'_>,
+        r: captures::CaptureResult<'a>,
+        fallback_node: tree_sitter::Node<'a>,
         pctx: &ParseContext<'_>,
-        exported_names: &HashSet<String>,
     ) {
         match r.match_type {
             Some(MatchKind::FuncDef) => {
                 if let Some(name) = r.name_text {
-                    process_func_def(
+                    collect_func_def(
                         name, r.match_node, r.name_node, r.is_method_capture, fallback_node,
-                        pctx, exported_names, &mut self.functions, &mut self.func_nodes,
+                        &mut self.pending_funcs, &mut self.func_nodes,
                     );
                 }
             }
@@ -305,11 +305,16 @@ impl ExtractionState {
     fn post_process_imports(&mut self, _content: &[u8], _lang: &str) {
     }
 
-    /// Convert into a DetailedParseResult, distributing calls to functions.
-    fn into_detailed(mut self) -> DetailedParseResult {
-        let module_calls = distribute_calls_to_functions(&self.calls_raw, &mut self.functions);
+    /// Convert into a DetailedParseResult, finalizing functions and distributing calls.
+    fn into_detailed(
+        self,
+        pctx: &ParseContext<'_>,
+        exported_names: &HashSet<String>,
+    ) -> DetailedParseResult {
+        let mut functions = finalize_functions(self.pending_funcs, pctx, exported_names);
+        let module_calls = distribute_calls_to_functions(&self.calls_raw, &mut functions);
         let analysis = StructuralAnalysis {
-            functions: if self.functions.is_empty() { None } else { Some(self.functions) },
+            functions: if functions.is_empty() { None } else { Some(functions) },
             cls: if self.classes.is_empty() { None } else { Some(self.classes) },
             imp: if self.imports.is_empty() { None } else { Some(self.imports) },
             co: if module_calls.is_empty() { None } else { Some(module_calls) },
@@ -353,11 +358,11 @@ pub(crate) fn extract_with_queries_detailed(
                 &mut sink, &mut state.tags, &mut state.tag_set,
             )
         };
-        state.dispatch_match(r, m.captures[0].node, &pctx, &exported_names);
+        state.dispatch_match(r, m.captures[0].node, &pctx);
     }
 
     state.post_process_imports(content, lang);
-    state.into_detailed()
+    state.into_detailed(&pctx, &exported_names)
 }
 
 /// Extract structural analysis from a parsed syntax tree using language-specific queries.

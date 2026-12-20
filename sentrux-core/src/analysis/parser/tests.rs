@@ -806,4 +806,124 @@ function privateUnused() {
         );
     }
 
+    #[test]
+    fn own_body_excludes_nested_functions_from_cc_cog_and_lines() {
+        let code = br#"export function outer(x: number) {
+  const first = x > 0 ? 1 : 0;
+
+  function innerA(a: number, b: number) {
+    if (a > 0) {
+      if (b > 0) {
+        return a && b ? 1 : 2;
+      }
+    }
+    return 0;
+  }
+
+  const innerB = (v: number | null) => {
+    if (v === null) {
+      return 0;
+    }
+    return v ?? 1;
+  };
+
+  return first + innerA(x, 1) + innerB(null);
+}
+"#;
+        let sa = parse_bytes(code, "typescript").expect("ts parse failed");
+        let fns = sa.functions.as_ref().expect("no functions");
+        let by_name = |n: &str| fns.iter().find(|f| f.n == n).unwrap_or_else(|| panic!("missing {n}"));
+
+        let outer = by_name("outer");
+        let inner_a = by_name("innerA");
+        let inner_b = by_name("innerB");
+
+        // outer has only 1 ternary (`x > 0 ? 1 : 0`) -> CC = 2, COG = 1
+        assert_eq!(outer.cc, Some(2), "outer CC should exclude nested functions: {outer:?}");
+        assert_eq!(outer.cog, Some(1), "outer COG should exclude nested functions: {outer:?}");
+        // outer spans lines 1..=21 (21 lines); innerA spans 4..=11 (8 lines); innerB spans 13..=18 (6 lines)
+        // own lines of outer = 21 - 8 - 6 = 7
+        assert_eq!(outer.ln, 7, "outer own lines should exclude nested functions: {outer:?}");
+        assert_eq!(inner_a.ln, 8, "innerA own lines: {inner_a:?}");
+        assert_eq!(inner_b.ln, 6, "innerB own lines: {inner_b:?}");
+
+        // innerA: 2 ifs + 1 ternary + 1 `&&` -> CC = 1 + 4 = 5
+        // COG: outer if (1+0=1) + inner if (1+1=2) + ternary (1+2=3) + `&&` (1) = 7
+        assert_eq!(inner_a.cc, Some(5), "innerA CC: {inner_a:?}");
+        assert_eq!(inner_a.cog, Some(7), "innerA COG: {inner_a:?}");
+
+        // innerB: 1 if + 1 `??` -> CC = 1 + 2 = 3; COG = 1 + 1 = 2
+        assert_eq!(inner_b.cc, Some(3), "innerB CC: {inner_b:?}");
+        assert_eq!(inner_b.cog, Some(2), "innerB COG: {inner_b:?}");
+    }
+
+    #[test]
+    fn ts_and_js_count_switch_case_ternary_and_nullish_coalescing() {
+        let code = br#"function classify(kind, fallback) {
+  const base = fallback ?? 0;
+  const tag = base > 0 ? 1 : 2;
+  switch (kind) {
+    case "a":
+      return tag + 1;
+    case "b":
+      return tag + 2;
+    case "c":
+      return tag + 3;
+    default:
+      return tag;
+  }
+}
+"#;
+        for lang in ["typescript", "javascript"] {
+            let sa = parse_bytes(code, lang).unwrap_or_else(|| panic!("{lang} parse failed"));
+            let fns = sa.functions.as_ref().expect("no functions");
+            let f = &fns[0];
+            // 1 base + 1 (`??`) + 1 (`?:`) + 3 (`case`) = 6
+            assert_eq!(f.cc, Some(6), "{lang}: expected CC=6 (base+??+ternary+3 cases), got {f:?}");
+        }
+    }
+
+    #[test]
+    fn own_body_handles_multi_level_nesting_and_same_line_floor() {
+        let code = br#"function outer(x: number) {
+  function middle(y: number) {
+    function inner(z: number) {
+      if (z > 0) {
+        return 1;
+      }
+      return 0;
+    }
+    if (y > 0) {
+      return inner(y);
+    }
+    return 0;
+  }
+  return middle(x);
+}
+"#;
+        let sa = parse_bytes(code, "typescript").expect("ts parse failed");
+        let fns = sa.functions.as_ref().expect("no functions");
+        let by_name = |n: &str| fns.iter().find(|f| f.n == n).unwrap();
+
+        let outer = by_name("outer");
+        let middle = by_name("middle");
+        let inner = by_name("inner");
+
+        // Total lines = 15: outer own = 3 (lines 1, 14, 15), middle own = 6 (lines 2, 9..13), inner = 6 (lines 3..8)
+        assert_eq!(outer.ln, 3, "outer: {outer:?}");
+        assert_eq!(middle.ln, 6, "middle: {middle:?}");
+        assert_eq!(inner.ln, 6, "inner: {inner:?}");
+        assert_eq!(outer.ln + middle.ln + inner.ln, 15);
+
+        assert_eq!(outer.cc, Some(1), "outer cc: {outer:?}");
+        assert_eq!(middle.cc, Some(2), "middle cc: {middle:?}");
+        assert_eq!(inner.cc, Some(2), "inner cc: {inner:?}");
+
+        // Same-line nested functions both keep own line count >= 1
+        let same_line = parse_bytes(b"function run() { function run() {} }\n", "typescript").unwrap();
+        for f in same_line.functions.as_ref().unwrap() {
+            assert_eq!(f.ln, 1, "same-line own line count must be at least 1: {f:?}");
+        }
+    }
+
 }

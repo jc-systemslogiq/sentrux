@@ -5,7 +5,7 @@
 //! and per-match-kind processing (func def, class def, import, call).
 
 use super::imports::{
-    count_complexity_ast, count_cognitive_complexity_ast,
+    count_complexity_ast, count_cognitive_complexity_ast, count_own_lines,
     count_parameters, hash_body,
     extract_base_classes,
     lang_uses_dot_separator, normalize_module_path,
@@ -294,15 +294,17 @@ pub(super) struct ParseContext<'a> {
     pub lang: &'a str,
 }
 
-/// Compute cyclomatic + cognitive complexity for a function node.
+/// Compute cyclomatic + cognitive complexity for a function node's own body
+/// (excluding nested extracted functions listed in `skip_ids`).
 fn compute_complexity(
     node: tree_sitter::Node,
     content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
+    skip_ids: &HashSet<usize>,
 ) -> (u32, u32) {
     if profile.semantics.complexity.is_configured() {
-        let cc = count_complexity_ast(node, content, profile);
-        let cog = count_cognitive_complexity_ast(node, content, profile);
+        let cc = count_complexity_ast(node, content, profile, skip_ids);
+        let cog = count_cognitive_complexity_ast(node, content, profile, skip_ids);
         (cc, cog)
     } else {
         (1u32, 0u32)
@@ -795,16 +797,22 @@ pub(super) fn canonical_func_node<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn process_func_def(
+/// Deduplicated function definition collected during pass 1 of query extraction,
+/// finalized in pass 2 once all nested function node IDs in the file are known.
+pub(super) struct PendingFunc<'a> {
+    pub name: String,
+    pub node: tree_sitter::Node<'a>,
+    pub raw_node: tree_sitter::Node<'a>,
+    pub is_method_capture: bool,
+}
+
+pub(super) fn collect_func_def<'a>(
     name: String,
-    match_node: Option<tree_sitter::Node>,
-    name_node: Option<tree_sitter::Node>,
+    match_node: Option<tree_sitter::Node<'a>>,
+    name_node: Option<tree_sitter::Node<'a>>,
     is_method_capture: bool,
-    fallback_node: tree_sitter::Node,
-    pctx: &ParseContext<'_>,
-    exported_names: &HashSet<String>,
-    functions: &mut Vec<FuncInfo>,
+    fallback_node: tree_sitter::Node<'a>,
+    pending: &mut Vec<PendingFunc<'a>>,
     func_nodes: &mut HashMap<usize, usize>,
 ) {
     let raw_node = match_node.unwrap_or(fallback_node);
@@ -812,45 +820,69 @@ pub(super) fn process_func_def(
     let node_id = node.id();
     if let Some(&existing_idx) = func_nodes.get(&node_id) {
         if is_method_capture {
-            functions[existing_idx].is_method = true;
+            pending[existing_idx].is_method_capture = true;
         }
         return;
     }
-    let idx = functions.len();
+    let idx = pending.len();
     func_nodes.insert(node_id, idx);
-
-    let sl = node.start_position().row as u32 + 1;
-    let el = node.end_position().row as u32 + 1;
-    let ln = el - sl + 1;
-    let body = node.utf8_text(pctx.content).unwrap_or("");
-    let profile = crate::analysis::lang_registry::profile(pctx.lang);
-    let (cc, cog) = compute_complexity(node, pctx.content, profile);
-    let pc = count_parameters(node, pctx.content, pctx.lang);
-    let bh = hash_body(body, pctx.lang);
-    let qn = extract_qualified_name(node, &name, pctx.content);
-    let is_method = detect_is_method(node, is_method_capture, profile);
-    let is_top_level = qn.is_none() && !is_method;
-    let is_public = detect_visibility(
+    pending.push(PendingFunc {
+        name,
         node,
         raw_node,
-        body,
-        &name,
-        is_top_level,
-        exported_names,
-        pctx.content,
-        profile,
-    );
-    let is_test = detect_is_test(raw_node, body, pctx.content, profile);
-    functions.push(FuncInfo {
-        n: name, qn, sl, el, ln,
-        cc: Some(cc),
-        cog: Some(cog),
-        pc: Some(pc),
-        bh: if bh != 0 { Some(bh) } else { None },
-        d: None, co: None,
-        is_public: is_public || is_test,
-        is_method,
+        is_method_capture,
     });
+}
+
+pub(super) fn finalize_functions(
+    pending: Vec<PendingFunc<'_>>,
+    pctx: &ParseContext<'_>,
+    exported_names: &HashSet<String>,
+) -> Vec<FuncInfo> {
+    let all_func_ids: HashSet<usize> = pending.iter().map(|pf| pf.node.id()).collect();
+    let profile = crate::analysis::lang_registry::profile(pctx.lang);
+    let mut functions = Vec::with_capacity(pending.len());
+
+    for pf in pending {
+        let sl = pf.node.start_position().row as u32 + 1;
+        let el = pf.node.end_position().row as u32 + 1;
+        let ln = count_own_lines(pf.node, &all_func_ids);
+        let body = pf.node.utf8_text(pctx.content).unwrap_or("");
+        let (cc, cog) = compute_complexity(pf.node, pctx.content, profile, &all_func_ids);
+        let pc = count_parameters(pf.node, pctx.content, pctx.lang);
+        let bh = hash_body(body, pctx.lang);
+        let qn = extract_qualified_name(pf.node, &pf.name, pctx.content);
+        let is_method = detect_is_method(pf.node, pf.is_method_capture, profile);
+        let is_top_level = qn.is_none() && !is_method;
+        let is_public = detect_visibility(
+            pf.node,
+            pf.raw_node,
+            body,
+            &pf.name,
+            is_top_level,
+            exported_names,
+            pctx.content,
+            profile,
+        );
+        let is_test = detect_is_test(pf.raw_node, body, pctx.content, profile);
+        functions.push(FuncInfo {
+            n: pf.name,
+            qn,
+            sl,
+            el,
+            ln,
+            cc: Some(cc),
+            cog: Some(cog),
+            pc: Some(pc),
+            bh: if bh != 0 { Some(bh) } else { None },
+            d: None,
+            co: None,
+            is_public: is_public || is_test,
+            is_method,
+        });
+    }
+
+    functions
 }
 
 pub(super) fn process_class_def(

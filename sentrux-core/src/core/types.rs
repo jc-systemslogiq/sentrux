@@ -78,7 +78,7 @@ pub struct FuncInfo {
     pub sl: u32,
     /// End line (1-based)
     pub el: u32,
-    /// Line count (el - sl + 1)
+    /// Own line count (lines in [sl, el] excluding nested functions, at least 1)
     pub ln: u32,
     /// Cyclomatic complexity (extended: includes boolean operators)
     #[serde(skip_serializing_if = "Option::is_none")]

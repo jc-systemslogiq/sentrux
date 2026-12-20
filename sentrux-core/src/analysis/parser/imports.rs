@@ -196,38 +196,107 @@ fn nesting_depth(
     depth
 }
 
-/// Walk every node in the subtree rooted at `func_node`, calling `visitor` on each.
-fn walk_subtree(
+/// Walk every node in the subtree rooted at `func_node`, calling `visitor` on each,
+/// without descending into any descendant node whose `id()` is in `skip_ids`.
+fn walk_subtree_excluding(
     func_node: tree_sitter::Node,
+    skip_ids: &CxHashSet<usize>,
     mut visitor: impl FnMut(tree_sitter::Node),
 ) {
+    let root_id = func_node.id();
     let mut cursor = func_node.walk();
-    let mut visited_root = false;
     loop {
-        if !visited_root { visited_root = true; }
-        visitor(cursor.node());
-        if cursor.goto_first_child() { continue; }
-        if cursor.goto_next_sibling() { continue; }
+        let node = cursor.node();
+        let skip_subtree = node.id() != root_id && skip_ids.contains(&node.id());
+        if !skip_subtree {
+            visitor(node);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        if node.id() == root_id {
+            return;
+        }
+        if cursor.goto_next_sibling() {
+            continue;
+        }
         loop {
-            if !cursor.goto_parent() { return; }
-            if cursor.node().id() == func_node.id() { return; }
-            if cursor.goto_next_sibling() { break; }
+            if !cursor.goto_parent() {
+                return;
+            }
+            if cursor.node().id() == root_id {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
         }
     }
 }
 
-/// Walk the AST subtree of a function node and compute cyclomatic complexity.
+/// Compute a function's own line count: the number of lines in `[sl, el]` not
+/// occupied by directly nested functions in `skip_ids` (clamped to at least 1).
+pub(crate) fn count_own_lines(
+    func_node: tree_sitter::Node,
+    skip_ids: &CxHashSet<usize>,
+) -> u32 {
+    let start_row = func_node.start_position().row;
+    let end_row = func_node.end_position().row;
+    let raw_lines = end_row.saturating_sub(start_row) + 1;
+    if raw_lines <= 1 || skip_ids.len() <= 1 {
+        return raw_lines.max(1) as u32;
+    }
+
+    let root_id = func_node.id();
+    let mut covered = vec![false; raw_lines];
+    let mut cursor = func_node.walk();
+    loop {
+        let node = cursor.node();
+        if node.id() != root_id && skip_ids.contains(&node.id()) {
+            let n_start = node.start_position().row.max(start_row);
+            let n_end = node.end_position().row.min(end_row);
+            for row in n_start..=n_end {
+                covered[row - start_row] = true;
+            }
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        if node.id() == root_id {
+            break;
+        }
+        if cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                return (covered.iter().filter(|&&c| !c).count()).max(1) as u32;
+            }
+            if cursor.node().id() == root_id {
+                return (covered.iter().filter(|&&c| !c).count()).max(1) as u32;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    (covered.iter().filter(|&&c| !c).count()).max(1) as u32
+}
+
+/// Walk the AST subtree of a function node (excluding nested function subtrees)
+/// and compute cyclomatic complexity.
 /// CC = 1 + (number of branch_nodes) + (number of logic_nodes with matching operator).
 pub(crate) fn count_complexity_ast(
     func_node: tree_sitter::Node,
     content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
+    skip_ids: &CxHashSet<usize>,
 ) -> u32 {
     let cx = &profile.semantics.complexity;
     let branch_set: CxHashSet<&str> = cx.branch_nodes.iter().map(|s| s.as_str()).collect();
     let logic_set: CxHashSet<&str> = cx.logic_nodes.iter().map(|s| s.as_str()).collect();
     let mut cc = 1u32;
-    walk_subtree(func_node, |node| {
+    walk_subtree_excluding(func_node, skip_ids, |node| {
         if branch_set.contains(node.kind()) {
             cc += 1;
         } else if logic_set.contains(node.kind()) && is_logic_operator(node, content, &cx.logic_operators) {
@@ -237,19 +306,21 @@ pub(crate) fn count_complexity_ast(
     cc
 }
 
-/// Walk the AST subtree of a function node and compute cognitive complexity.
+/// Walk the AST subtree of a function node (excluding nested function subtrees)
+/// and compute cognitive complexity.
 /// COG = sum of (1 + nesting_depth) for each branch node + 1 for each logic operator.
 pub(crate) fn count_cognitive_complexity_ast(
     func_node: tree_sitter::Node,
     content: &[u8],
     profile: &crate::analysis::plugin::profile::LanguageProfile,
+    skip_ids: &CxHashSet<usize>,
 ) -> u32 {
     let cx = &profile.semantics.complexity;
     let branch_set: CxHashSet<&str> = cx.branch_nodes.iter().map(|s| s.as_str()).collect();
     let logic_set: CxHashSet<&str> = cx.logic_nodes.iter().map(|s| s.as_str()).collect();
     let nesting_set: CxHashSet<&str> = cx.nesting_nodes.iter().map(|s| s.as_str()).collect();
     let mut cog = 0u32;
-    walk_subtree(func_node, |node| {
+    walk_subtree_excluding(func_node, skip_ids, |node| {
         if branch_set.contains(node.kind()) {
             cog += 1 + nesting_depth(node, func_node, &nesting_set);
         } else if logic_set.contains(node.kind()) && is_logic_operator(node, content, &cx.logic_operators) {
