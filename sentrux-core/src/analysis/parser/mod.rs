@@ -15,6 +15,8 @@ mod tests;
 #[cfg(test)]
 mod tests2;
 #[cfg(test)]
+mod private_methods_tests;
+#[cfg(test)]
 mod ast_import_test;
 
 

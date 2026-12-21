@@ -107,6 +107,21 @@ fn ts_complex_func(name: &str, branches: usize) -> String {
     out
 }
 
+/// Generate a TypeScript class with a private method whose body matches
+/// `ts_complex_func(name, branches)`.
+fn ts_private_complex_method(class_name: &str, name: &str, branches: usize) -> String {
+    let mut out = format!(
+        "export class {class_name} {{\n  #{name}(x: number): number {{\n    let total = 0;\n"
+    );
+    for i in 0..branches {
+        out.push_str(&format!(
+            "    if (x === {i}) {{ total += {i}; }}\n"
+        ));
+    }
+    out.push_str("    return total;\n  }\n}\n");
+    out
+}
+
 /// Generate a TypeScript function with high cognitive complexity via nested `if` blocks.
 fn ts_nested_cog_func(name: &str) -> String {
     // 5 nested ifs -> cog = 1 + 2 + 3 + 4 + 5 = 15, plus 2 more nested -> cog > 15,
@@ -1070,6 +1085,46 @@ fn compare_allows_moved_complex_fn_and_fails_on_new_rules_violations() {
         .collect();
     assert!(failed_rules.contains(&"boundary"), "expected boundary failure: {failed_rules:?}");
     assert!(failed_rules.contains(&"max_cog"), "expected max_cog failure: {failed_rules:?}");
+}
+
+#[test]
+fn compare_private_method_moved_to_named_function_in_another_file_is_moved() {
+    let repo = TempRepo::new("private-method-move");
+    repo.write(
+        "src/hub.ts",
+        &ts_private_complex_method("Hub", "propose", 18),
+    );
+    repo.init_git();
+
+    // Same body, same complexity: extracted from a class `#propose` method into
+    // a top-level `propose` function in another file.
+    repo.remove("src/hub.ts");
+    repo.write("src/propose.ts", &ts_complex_func("propose", 18));
+    repo.commit_all("extract private method");
+
+    let out = run_sentrux(
+        &["compare", "HEAD~1..HEAD", "--format", "json"],
+        Some(repo.path()),
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "unchanged private method moved to a named function must pass:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        json["findings"].as_array().unwrap().iter().any(|f| {
+            f["kind"] == "complex_function"
+                && f["status"] == "moved"
+                && f["base_file"] == "src/hub.ts"
+                && f["file"] == "src/propose.ts"
+                && f["base_symbol"] == "Hub::#propose"
+                && f["qualified_symbol"] == "propose"
+        }),
+        "expected moved complex_function Hub::#propose -> propose: {json}"
+    );
 }
 
 #[test]
