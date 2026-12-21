@@ -971,6 +971,52 @@ fn pair_moved_across_files<'a>(
     }
 }
 
+/// Pair a private `#name` method with a named `name` function that moved to
+/// another file, leaving same-file `#name`/`name` pairs distinct.
+fn pair_moved_private_across_files<'a>(
+    kind: FindingKind,
+    left: Vec<FuncItem<'a>>,
+    arrived: Vec<FuncItem<'a>>,
+    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
+    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    let mut left = left;
+    let mut arrived = arrived;
+    sort_func_items(&mut left);
+    sort_func_items(&mut arrived);
+    let emit_intro = |out: &mut Vec<ComparedFinding>, h: &Finding| {
+        let failing = is_failing(FindingStatus::Introduced, None, Some(h));
+        let reason = failing.then(|| failure_reason(None, h)).flatten();
+        out.push(make_func_compared(kind, FindingStatus::Introduced, failing, None, Some(h), reason));
+    };
+
+    let mut used_arrived = vec![false; arrived.len()];
+    for b_item in left {
+        let Some(pos) = arrived.iter().enumerate().position(|(idx, h_item)| {
+            !used_arrived[idx] && h_item.finding.file != b_item.finding.file
+        }) else {
+            out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
+            continue;
+        };
+        used_arrived[pos] = true;
+        let h_item = &arrived[pos];
+        if b_item.finding.value >= h_item.finding.value {
+            let failing = is_failing(FindingStatus::Moved, Some(b_item.finding), Some(h_item.finding));
+            let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
+            out.push(make_func_compared(kind, FindingStatus::Moved, failing, Some(b_item.finding), Some(h_item.finding), reason));
+        } else {
+            emit_intro(out, h_item.finding);
+            out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
+        }
+    }
+    for (idx, h_item) in arrived.iter().enumerate() {
+        if !used_arrived[idx] {
+            emit_intro(out, h_item.finding);
+        }
+    }
+}
+
 /// Run in-place cancel + descending value pairing across grouped keys, returning surplus grouped by `next_key`.
 fn run_in_place_pass<'a, K: Ord + Clone>(
     kind: FindingKind,
@@ -1040,15 +1086,42 @@ fn compare_function_group(
     );
 
     // Step 3: only then, functions that left another file with the same bare name.
+    // Single-sided bare names are held for step 4 so a private `#name` can still
+    // match a named `name` across files.
     let all_bare: BTreeSet<String> = left_by_bare
         .keys()
         .chain(arrived_by_bare.keys())
         .cloned()
         .collect();
+    let mut deferred_left: BTreeMap<String, Vec<FuncItem<'_>>> = BTreeMap::new();
+    let mut deferred_arrived: BTreeMap<String, Vec<FuncItem<'_>>> = BTreeMap::new();
     for bare in all_bare {
         let left = left_by_bare.remove(&bare).unwrap_or_default();
         let arrived = arrived_by_bare.remove(&bare).unwrap_or_default();
-        pair_moved_across_files(kind, left, arrived, &is_failing, &failure_reason, out);
+        if !left.is_empty() && !arrived.is_empty() {
+            pair_moved_across_files(kind, left, arrived, &is_failing, &failure_reason, out);
+        } else {
+            let key = bare.strip_prefix('#').unwrap_or(&bare).to_string();
+            if !left.is_empty() {
+                deferred_left.entry(key.clone()).or_default().extend(left);
+            }
+            if !arrived.is_empty() {
+                deferred_arrived.entry(key).or_default().extend(arrived);
+            }
+        }
+    }
+
+    // Step 4: a private `#name` moved to or from a named `name` in another file.
+    // Only different files pair so `#x` and public `x` in one file stay distinct.
+    let all_move_keys: BTreeSet<String> = deferred_left
+        .keys()
+        .chain(deferred_arrived.keys())
+        .cloned()
+        .collect();
+    for key in all_move_keys {
+        let left = deferred_left.remove(&key).unwrap_or_default();
+        let arrived = deferred_arrived.remove(&key).unwrap_or_default();
+        pair_moved_private_across_files(kind, left, arrived, &is_failing, &failure_reason, out);
     }
 }
 
@@ -2158,6 +2231,34 @@ mod tests {
         assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
         assert_eq!(comp.failures[0].file, "src/new.ts");
         assert_eq!(comp.counts.resolved, 1);
+    }
+
+    #[test]
+    fn private_method_moved_to_named_function_in_another_file_is_moved() {
+        let base = report(vec![complex_fn("src/hub.ts", "Hub::#propose", 19)]);
+        let head = report(vec![complex_fn("src/propose.ts", "propose", 19)]);
+
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert!(comp.passed, "unchanged private method moved out must pass: {:?}", comp.failures);
+        assert_eq!(comp.counts.moved, 1);
+        assert_eq!(comp.findings[0].status, FindingStatus::Moved);
+        assert_eq!(comp.findings[0].base_file.as_deref(), Some("src/hub.ts"));
+        assert_eq!(comp.findings[0].file, "src/propose.ts");
+        assert_eq!(comp.findings[0].base_symbol.as_deref(), Some("Hub::#propose"));
+        assert_eq!(comp.findings[0].qualified_symbol.as_deref(), Some("propose"));
+        assert_eq!(comp.findings[0].base_value, Some(19));
+        assert_eq!(comp.findings[0].head_value, Some(19));
+    }
+
+    #[test]
+    fn private_method_and_public_same_name_in_one_file_stay_distinct() {
+        let base = report(vec![complex_fn("src/hub.ts", "Hub::#propose", 19)]);
+        let head = report(vec![complex_fn("src/hub.ts", "propose", 19)]);
+
+        let comp = compare_reports(&base, &head, &BTreeMap::new(), "T", "M").unwrap();
+        assert_eq!(comp.counts.moved, 0, "same-file #name/name must not pair as moved");
+        assert_eq!(comp.counts.resolved, 1);
+        assert_eq!(comp.counts.introduced, 1);
     }
 
     #[test]
