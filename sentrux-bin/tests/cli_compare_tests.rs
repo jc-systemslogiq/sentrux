@@ -1565,6 +1565,35 @@ fn compare_fails_when_rules_toml_is_removed_even_if_accepted() {
 }
 
 #[test]
+fn compare_fails_when_rules_toml_is_emptied_unless_it_is_a_restore() {
+    let repo = TempRepo::new("rules-emptied");
+    let rules = "[constraints]\nmax_cc = 15\n";
+    let empty = "# max_cc = 15\n[constraints]\n";
+    repo.write(".sentrux/rules.toml", rules);
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.init_git();
+    repo.write(".sentrux/rules.toml", empty);
+    repo.commit_all("no rules\n\nSentrux-Accept: .sentrux/rules.toml because not needed");
+    let run = |range: &str| {
+        let out = run_sentrux(&["compare", range], Some(repo.path()), &[]);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (code, text) = run("HEAD~1..HEAD");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("has no rules any more"), "{text}");
+    assert!(text.contains("matches no failure"), "{text}");
+
+    // Rules come back, and then that change is reverted exactly.
+    repo.write(".sentrux/rules.toml", rules);
+    repo.commit_all("rules");
+    assert_eq!(run("HEAD~1..HEAD").0, Some(0));
+    repo.write(".sentrux/rules.toml", empty);
+    repo.commit_all("revert");
+    let (code, text) = run("HEAD~1..HEAD");
+    assert_eq!(code, Some(0), "{text}");
+}
+
+#[test]
 fn reports_carry_both_scores_of_a_function() {
     let repo = TempRepo::new("both-scores");
     // Cognitive complexity above its limit, cyclomatic complexity far below.

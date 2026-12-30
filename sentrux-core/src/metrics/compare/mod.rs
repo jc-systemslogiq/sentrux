@@ -44,7 +44,7 @@ pub use crate::analysis::compare_git::{run_git_compare, GitCompareRequest};
 use self::cycles::compare_cycles;
 use self::files::{compare_file_findings, compare_god_files};
 use self::functions::{build_complexity_index, compare_function_findings, FuncContext};
-use self::rules::{compare_rule_violations, rules_file_removed};
+use self::rules::{compare_rule_violations, rules_file_loss};
 use super::advisor::{AdviceReport, AdviceSummary, Finding, FindingKind, RuleViolationDetail};
 use super::cycles::{CycleDetail, CycleEdge};
 use crate::analysis::scanner::common::{canonicalize_excludes, ScanCoverage};
@@ -68,6 +68,9 @@ pub struct ComparableReport {
     /// Whether the tree had a `.sentrux/rules.toml`. `None` in older reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_rules_toml: Option<bool>,
+    /// Whether that file checks anything; `None` if unknown, missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_active_rules: Option<bool>,
 }
 
 impl ComparableReport {
@@ -81,6 +84,7 @@ impl ComparableReport {
             findings: report.findings,
             coverage,
             has_rules_toml: report.has_rules_toml,
+            has_active_rules: report.has_active_rules,
         }
     }
 }
@@ -363,10 +367,8 @@ pub fn compare_reports(
         &mut findings,
     );
 
-    // 5. A removed rules.toml fails: no boundary or threshold rule ran.
-    if base.has_rules_toml == Some(true) && head.has_rules_toml == Some(false) {
-        findings.push(rules_file_removed());
-    }
+    // 5. A removed or emptied rules.toml fails: no boundary or threshold rule ran.
+    findings.extend(rules_file_loss(base, head));
 
     sort_compared_findings(&mut findings);
     let (counts, failures) = tally_compared_findings(&findings);

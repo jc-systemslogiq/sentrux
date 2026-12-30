@@ -130,6 +130,9 @@ pub struct AdviceReport {
     /// Whether the scanned tree had a `.sentrux/rules.toml`; `None` if unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_rules_toml: Option<bool>,
+    /// Whether that file checks anything; `None` if unknown, missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_active_rules: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,6 +394,7 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
         type_cycles: parts.type_cycles,
         findings,
         has_rules_toml: None,
+        has_active_rules: None,
     }
 }
 

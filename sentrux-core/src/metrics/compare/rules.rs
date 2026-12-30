@@ -2,7 +2,7 @@
 
 use super::files::{index_file_findings_by_path, sort_file_findings};
 use super::functions::{compare_function_group, FuncContext};
-use super::{canon_path, ComparedFinding, FindingStatus};
+use super::{canon_path, ComparableReport, ComparedFinding, FindingStatus};
 use crate::metrics::advisor::{Finding, FindingKind, RuleViolationDetail};
 use crate::metrics::rules::Severity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -363,9 +363,23 @@ fn compare_keyed_rule_violations(
 
 const RULES_FILE: &str = ".sentrux/rules.toml";
 
-/// The failure for a head without the `.sentrux/rules.toml` that base has.
-pub(super) fn rules_file_removed() -> ComparedFinding {
-    let message = format!("{RULES_FILE} was removed, so boundary and threshold rules did not run");
+/// The failure for a head that lacks the `.sentrux/rules.toml` of base, or whose
+/// file lost every rule.
+pub(super) fn rules_file_loss(base: &ComparableReport, head: &ComparableReport) -> Option<ComparedFinding> {
+    let lost = |before: Option<bool>, after| before == Some(true) && after == Some(false);
+    if lost(base.has_rules_toml, head.has_rules_toml) {
+        let what = "was removed, so boundary and threshold rules did not run";
+        Some(rules_file_failure("rules_file_removed", what))
+    } else if lost(base.has_active_rules, head.has_active_rules) {
+        let what = "has no rules any more, so no boundary or threshold was checked";
+        Some(rules_file_failure("rules_file_emptied", what))
+    } else {
+        None
+    }
+}
+
+fn rules_file_failure(rule: &str, what: &str) -> ComparedFinding {
+    let message = format!("{RULES_FILE} {what}");
     ComparedFinding {
         kind: FindingKind::RuleViolation,
         status: FindingStatus::Introduced,
@@ -383,7 +397,7 @@ pub(super) fn rules_file_removed() -> ComparedFinding {
         new_cycle_edges: Vec::new(),
         accepted: None,
         rule_violation: Some(RuleViolationDetail {
-            rule: "rules_file_removed".to_string(),
+            rule: rule.to_string(),
             severity: Severity::Error,
             message: message.clone(),
             target_file: None,

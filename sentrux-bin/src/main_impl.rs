@@ -970,6 +970,7 @@ fn build_cli_advice_context(
         rule_findings,
     );
     report.has_rules_toml = Some(std::path::Path::new(path).join(".sentrux/rules.toml").is_file());
+    report.has_active_rules = rules_cfg.as_ref().map(|cfg| cfg.has_active_rules());
     Ok(CliAdviceContext {
         result,
         health,
@@ -1221,6 +1222,10 @@ fn print_file_detail_report(
 }
 
 fn parse_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfAction, String> {
+    select_what_if_action(args)?.normalized()
+}
+
+fn select_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfAction, String> {
     use metrics::whatif::WhatIfAction;
     let count = args.remove_edge.is_some() as usize
         + args.add_edge.is_some() as usize
@@ -1241,9 +1246,6 @@ fn parse_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfActio
     }
     if let Some(edge) = args.add_edge {
         let (from, to) = split_pair(&edge, "add-edge")?;
-        if from == to {
-            return Err("add-edge expects two different files".into());
-        }
         return Ok(WhatIfAction::AddEdge { from, to });
     }
     if let Some(path) = args.remove_file {
@@ -1251,9 +1253,6 @@ fn parse_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfActio
     }
     if let Some(pair) = args.move_file {
         let (old_path, new_path) = split_pair(&pair, "move-file")?;
-        if old_path == new_path {
-            return Err("move-file expects two different paths".into());
-        }
         return Ok(WhatIfAction::MoveFile { old_path, new_path });
     }
     if let Some(files) = args.break_cycle {
@@ -1263,9 +1262,6 @@ fn parse_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfActio
             .filter(|value| !value.is_empty())
             .map(String::from)
             .collect();
-        if values.len() < 2 {
-            return Err("break-cycle requires at least two comma-separated files".into());
-        }
         return Ok(WhatIfAction::BreakCycle { files: values });
     }
     Err("provide exactly one what-if action".into())
@@ -1303,7 +1299,7 @@ fn run_what_if(
         Ok(r) => r,
         Err(code) => return code,
     };
-    if let Err(e) = metrics::whatif::validate_action(&action, &result.snapshot) {
+    if let Err(e) = metrics::whatif::validate_action(&action, &result.snapshot, std::path::Path::new(path)) {
         eprintln!("Invalid what-if action: {e}");
         return 2;
     }
@@ -2409,6 +2405,9 @@ mod tests {
         let same = || Some("a.rs:a.rs".to_string());
         assert!(parse_what_if_action(WhatIfArgs { add_edge: same(), ..Default::default() }).is_err());
         assert!(parse_what_if_action(WhatIfArgs { move_file: same(), ..Default::default() }).is_err());
+        let spelled = || Some("a.rs:./a.rs".to_string());
+        assert!(parse_what_if_action(WhatIfArgs { add_edge: spelled(), ..Default::default() }).is_err());
+        assert!(parse_what_if_action(WhatIfArgs { move_file: spelled(), ..Default::default() }).is_err());
     }
 
     #[test]

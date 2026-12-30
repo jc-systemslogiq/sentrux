@@ -120,6 +120,34 @@ fn move_file_refuses_an_unknown_source_and_an_existing_target() {
 }
 
 #[test]
+fn other_spellings_of_a_path_name_the_same_file() {
+    let project = shop("spelling");
+    // Not a source file, so the scan does not list it.
+    fs::write(project.dir.join("web/src/features/billing/notes.xyz"), "notes\n").unwrap();
+    for (flag, action, message) in [
+        ("--move-file", format!("{PRICE}:./web/src/features/billing/invoice.ts"), "already exists"),
+        ("--move-file", format!("{PRICE}:web/src/features/orders/../billing/invoice.ts"), "already exists"),
+        ("--move-file", format!("{PRICE}:web/src/features/billing/notes.xyz"), "already exists"),
+        ("--move-file", format!("{PRICE}:./{PRICE}"), "two different paths"),
+        ("--move-file", format!("{PRICE}:../price.ts"), "outside the scan root"),
+        ("--move-file", format!("{PRICE}:/price.ts"), "is absolute"),
+        ("--add-edge", format!("{PRICE}:../price.ts"), "outside the scan root"),
+        ("--remove-file", "../price.ts".to_string(), "outside the scan root"),
+    ] {
+        let out = project.run(&["what-if", ".", flag, &action]);
+        assert_eq!(out.status.code(), Some(2), "{action}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{action}: {stderr}");
+    }
+
+    let json = project.what_if(&["--move-file", &format!("./{PRICE}:web//src/./features/billing/price.ts")]);
+    assert_eq!(json["action_description"], format!("Move {PRICE} \u{2192} {MOVED}"));
+    assert_eq!(json["improved"], true);
+    // Only the case changes: on some file systems the old file is found there.
+    project.what_if(&["--move-file", &format!("{PRICE}:web/src/features/orders/Price.ts")]);
+}
+
+#[test]
 fn add_and_remove_edge_report_boundary_violations() {
     let project = shop("edges");
     let removed = project.what_if(&["--remove-edge", &format!("web/src/features/billing/invoice.ts:{PRICE}")]);

@@ -117,6 +117,18 @@ pub struct LanguageConstraints {
 }
 
 impl RulesConfig {
+    /// Whether the config checks anything. Roles, severities and a single layer do not.
+    pub fn has_active_rules(&self) -> bool {
+        let limits = |c: &LanguageConstraintOverrides| {
+            [c.max_cc, c.max_cog, c.max_file_lines, c.max_fn_lines].iter().any(Option::is_some)
+                || c.no_god_files == Some(true)
+        };
+        self.constraints.count_active() > 0
+            || self.layers.len() >= 2
+            || !self.boundaries.is_empty()
+            || self.language.values().any(|lang| limits(&lang.constraints))
+    }
+
     /// Get effective constraints for a specific language.
     /// Merges: language-specific overrides > global constraints.
     pub fn effective_constraints(&self, lang: &str) -> Constraints {

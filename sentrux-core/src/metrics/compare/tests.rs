@@ -28,6 +28,7 @@ fn report(findings: Vec<Finding>) -> ComparableReport {
         findings,
         coverage: None,
         has_rules_toml: None,
+        has_active_rules: None,
     }
 }
 
@@ -781,12 +782,36 @@ fn removed_rules_toml_fails_and_cannot_be_accepted() {
 }
 
 #[test]
+fn emptied_rules_toml_fails_and_cannot_be_accepted() {
+    let with = |active| ComparableReport {
+        has_rules_toml: Some(true),
+        has_active_rules: active,
+        ..report(vec![])
+    };
+    let run = |b, h| compare_reports(&with(b), &with(h), &BTreeMap::new(), "T", "M").unwrap();
+
+    let mut comp = run(Some(true), Some(false));
+    assert_eq!(comp.failure_count, 1);
+    comp.apply_acceptances(&[Acceptance {
+        target: ".sentrux/rules.toml".into(),
+        reason: "not needed".into(),
+        commit: "abc1234".into(),
+    }]);
+    assert!(!comp.passed);
+    assert!(format_compare_text(&comp).contains("has no rules any more"));
+
+    for (b, h) in [(Some(true), Some(true)), (Some(false), Some(false)), (None, Some(false)), (Some(true), None)] {
+        assert!(run(b, h).passed, "{b:?} -> {h:?}");
+    }
+}
+
+#[test]
 fn reports_without_the_new_fields_still_load() {
     let mut value = serde_json::to_value(report(vec![complex_fn("src/a.ts", "work", 18)])).unwrap();
     assert!(value.get("has_rules_toml").is_none());
     value["findings"][0].as_object_mut().unwrap().remove("cc");
     let loaded: ComparableReport = serde_json::from_value(value).unwrap();
-    assert_eq!(loaded.has_rules_toml, None);
+    assert_eq!((loaded.has_rules_toml, loaded.has_active_rules), (None, None));
     assert_eq!((loaded.findings[0].cc, loaded.findings[0].cog), (None, None));
 }
 

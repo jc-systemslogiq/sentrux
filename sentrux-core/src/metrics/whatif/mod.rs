@@ -5,18 +5,22 @@
 //!
 //! The metrics use the same edges as `compute_health` and `compute_arch`: module
 //! declarations and type-only imports do not count. The layer and boundary rules see
-//! every import.
+//! every import. An edge is classified once, on the scanned graph: a move does not
+//! turn a real import into a module declaration.
 //!
 //! Zero side effects: operates on cloned data only.
 
 use super::arch;
-use super::cycles::{detect_cycles_detailed, is_cycle_edge, CycleEdge};
+use super::cycles::{detect_runtime_cycles, CycleEdge};
 use super::rules::{check_edge_rules, RuleViolation, RulesConfig, Severity};
 use super::stability::{compute_coupling_score, compute_stable_modules};
 use super::types::is_mod_declaration_edge;
+use crate::analysis::scanner::common::normalize_path;
 use crate::core::snapshot::{flatten_files_ref, Snapshot};
 use crate::core::types::{EntryPoint, ImportEdge, ImportKind};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 // ── Public types ──
 
@@ -122,9 +126,86 @@ pub struct LevelChange {
 
 // ── Public API ──
 
-/// Refuse a move of a file that was not scanned, or onto a file that exists.
-pub fn validate_action(action: &WhatIfAction, snapshot: &Snapshot) -> Result<(), String> {
-    let WhatIfAction::MoveFile { old_path, new_path } = action else {
+/// A path as the scan writes it: relative to the scan root, with `/` separators
+/// and without `.`, `..` or empty segments.
+fn normalize_action_path(path: &str) -> Result<String, String> {
+    let path = normalize_path(Cow::Borrowed(path));
+    if path.starts_with('/') || Path::new(&path).is_absolute() {
+        return Err(format!("{path} is absolute; give a path relative to the scan root"));
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop().ok_or_else(|| format!("{path} is outside the scan root"))?;
+            }
+            _ => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return Err(format!("`{path}` does not name a file"));
+    }
+    Ok(segments.join("/"))
+}
+
+impl WhatIfAction {
+    /// The action with every path written as in the scanned graph, so `./a.ts`
+    /// and `a.ts` are the same file. Simulate only a normalized action.
+    pub fn normalized(self) -> Result<Self, String> {
+        let norm = |path: String| normalize_action_path(&path);
+        Ok(match self {
+            Self::MoveFile { old_path, new_path } => {
+                let (old_path, new_path) = (norm(old_path)?, norm(new_path)?);
+                if old_path == new_path {
+                    return Err("move-file expects two different paths".into());
+                }
+                Self::MoveFile { old_path, new_path }
+            }
+            Self::AddEdge { from, to } => {
+                let (from, to) = (norm(from)?, norm(to)?);
+                if from == to {
+                    return Err("add-edge expects two different files".into());
+                }
+                Self::AddEdge { from, to }
+            }
+            Self::RemoveEdge { from, to } => Self::RemoveEdge { from: norm(from)?, to: norm(to)? },
+            Self::RemoveFile { path } => Self::RemoveFile { path: norm(path)? },
+            Self::BreakCycle { files } => {
+                let mut files = files.into_iter().map(norm).collect::<Result<Vec<_>, _>>()?;
+                files.sort();
+                files.dedup();
+                if files.len() < 2 {
+                    return Err("break-cycle requires at least two different files".into());
+                }
+                Self::BreakCycle { files }
+            }
+            Self::CutCycles => Self::CutCycles,
+        })
+    }
+}
+
+/// Whether something other than the moved file itself is at `new_path` on disk. A
+/// file system that ignores case finds the old file under a new spelling.
+fn is_taken_on_disk(scan_root: &Path, old_path: &str, new_path: &str) -> bool {
+    let (old, new) = (scan_root.join(old_path), scan_root.join(new_path));
+    if new.symlink_metadata().is_err() {
+        return false;
+    }
+    let same_file = old_path.to_lowercase() == new_path.to_lowercase()
+        && matches!((old.canonicalize(), new.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    !same_file
+}
+
+/// Refuse a path outside the scan root, a move of a file that was not scanned, and
+/// a move onto a path that exists among the scanned files or on disk.
+pub fn validate_action(
+    action: &WhatIfAction,
+    snapshot: &Snapshot,
+    scan_root: &Path,
+) -> Result<(), String> {
+    let action = action.clone().normalized()?;
+    let WhatIfAction::MoveFile { old_path, new_path } = &action else {
         return Ok(());
     };
     let files = flatten_files_ref(&snapshot.root);
@@ -132,7 +213,7 @@ pub fn validate_action(action: &WhatIfAction, snapshot: &Snapshot) -> Result<(),
     if !scanned(old_path) {
         return Err(format!("move-file: {old_path} is not among the scanned files"));
     }
-    if scanned(new_path) {
+    if scanned(new_path) || is_taken_on_disk(scan_root, old_path, new_path) {
         return Err(format!("move-file: {new_path} already exists"));
     }
     Ok(())
@@ -168,8 +249,8 @@ pub fn simulate_sequence(
 }
 
 fn run_actions(edges: &[ImportEdge], actions: &[WhatIfAction], rules: Option<&RulesConfig>) -> WhatIfResult {
-    let before = compute_arch_snapshot(edges, rules);
-    let mut current = edges.to_vec();
+    let mut current: Vec<SimEdge> = edges.iter().map(SimEdge::scanned).collect();
+    let before = compute_arch_snapshot(&current, rules);
     let mut descriptions = Vec::new();
     let mut cut_edges = Vec::new();
     let mut warnings = Vec::new();
@@ -195,6 +276,37 @@ fn run_actions(edges: &[ImportEdge], actions: &[WhatIfAction], rules: Option<&Ru
     result
 }
 
+/// An import during a simulation. Whether it is a module declaration follows from
+/// its paths only in the scanned graph, so it is recorded there and kept.
+#[derive(Debug, Clone)]
+struct SimEdge {
+    import: ImportEdge,
+    is_declaration: bool,
+}
+
+impl SimEdge {
+    fn scanned(import: &ImportEdge) -> Self {
+        Self { import: import.clone(), is_declaration: is_mod_declaration_edge(import) }
+    }
+
+    /// The same edges as `is_cycle_edge` on the scanned graph.
+    fn is_runtime(&self) -> bool {
+        !self.is_declaration && !self.import.kind.is_type_only()
+    }
+
+    fn connects(&self, from: &str, to: &str) -> bool {
+        self.import.from_file == from && self.import.to_file == to
+    }
+
+    fn touches(&self, file: &str) -> bool {
+        self.import.from_file == file || self.import.to_file == file
+    }
+}
+
+fn runtime_imports(edges: &[SimEdge]) -> Vec<ImportEdge> {
+    edges.iter().filter(|e| e.is_runtime()).map(|e| e.import.clone()).collect()
+}
+
 /// Snapshot of architecture metrics at a single point in time.
 struct ArchMetricSnapshot {
     levels: HashMap<String, u32>,
@@ -212,12 +324,12 @@ struct ArchMetricSnapshot {
 }
 
 /// Compute all architecture metrics for a set of edges.
-fn compute_arch_snapshot(edges: &[ImportEdge], rules: Option<&RulesConfig>) -> ArchMetricSnapshot {
-    let runtime_edges: Vec<ImportEdge> = edges.iter().filter(|e| is_cycle_edge(e)).cloned().collect();
+fn compute_arch_snapshot(edges: &[SimEdge], rules: Option<&RulesConfig>) -> ArchMetricSnapshot {
+    let runtime_edges = runtime_imports(edges);
 
     let (levels, max_level) = arch::compute_levels(&runtime_edges);
     let violations = arch::find_upward_violations(&runtime_edges, &levels);
-    let blast = arch::compute_blast_radius(&runtime_edges);
+    let blast = arch::graph::blast_radius_through(&runtime_edges, |_| true);
     let max_blast = blast.values().copied().max().unwrap_or(0);
     let ratio = if runtime_edges.is_empty() {
         0.0
@@ -232,11 +344,14 @@ fn compute_arch_snapshot(edges: &[ImportEdge], rules: Option<&RulesConfig>) -> A
         violation_count: violations.len(),
         max_blast,
         score: score_from_ratio(ratio),
-        cycles: detect_cycles_detailed(&runtime_edges).len(),
+        cycles: detect_runtime_cycles(&runtime_edges).len(),
         coupling,
         cross_module_edges,
         edge_count: runtime_edges.len(),
-        edge_violations: rules.map(|cfg| check_edge_rules(cfg, edges)),
+        edge_violations: rules.map(|cfg| {
+            let imports: Vec<ImportEdge> = edges.iter().map(|e| e.import.clone()).collect();
+            check_edge_rules(cfg, &imports)
+        }),
     }
 }
 
@@ -244,22 +359,35 @@ impl ArchMetricSnapshot {
     fn boundary_count(&self) -> Option<usize> {
         self.edge_violations.as_ref().map(Vec::len)
     }
+
+    fn violations_of(&self, severity: Severity) -> usize {
+        self.edge_violations.iter().flatten().filter(|(_, v)| v.severity == severity).count()
+    }
 }
 
 /// Whether the change makes something better and nothing worse.
 ///
 /// Coupling and score are ratios to the number of imports. Removing a healthy
 /// import raises them and adding one lowers them, so they only count as worse or
-/// better when the number of imports does not explain the difference.
+/// better when the number of imports does not explain the difference. Breaking a
+/// cycle unfolds its one step into a chain, so a larger depth is not worse then.
+/// Violations count per severity: a resolved warning does not make up for an error.
 fn is_improvement(before: &ArchMetricSnapshot, after: &ArchMetricSnapshot) -> bool {
     let fewer_edges = after.edge_count < before.edge_count;
     let more_edges = after.edge_count > before.edge_count;
     let counts = |s: &ArchMetricSnapshot| {
-        [s.violation_count, s.cycles, s.boundary_count().unwrap_or(0), s.max_blast as usize]
+        [
+            s.violation_count,
+            s.cycles,
+            s.violations_of(Severity::Error),
+            s.violations_of(Severity::Warning),
+            s.max_blast as usize,
+        ]
     };
     let (b, a) = (counts(before), counts(after));
 
     let worse = a.iter().zip(&b).any(|(a, b)| a > b)
+        || (after.max_level > before.max_level && after.cycles >= before.cycles)
         || (!fewer_edges
             && (after.coupling > before.coupling + f64::EPSILON
                 || after.score < before.score - f64::EPSILON));
@@ -373,8 +501,13 @@ pub fn find_best_cycle_break(
     edges: &[ImportEdge],
     cycle_files: &[String],
 ) -> Option<(String, String)> {
+    let edges: Vec<SimEdge> = edges.iter().map(SimEdge::scanned).collect();
+    best_cycle_break(&runtime_imports(&edges), cycle_files)
+}
+
+fn best_cycle_break(runtime_edges: &[ImportEdge], cycle_files: &[String]) -> Option<(String, String)> {
     let cycle_set: HashSet<&str> = cycle_files.iter().map(|s| s.as_str()).collect();
-    let among_files: Vec<ImportEdge> = edges
+    let among_files: Vec<ImportEdge> = runtime_edges
         .iter()
         .filter(|e| cycle_set.contains(e.from_file.as_str()) && cycle_set.contains(e.to_file.as_str()))
         .cloned()
@@ -383,11 +516,11 @@ pub fn find_best_cycle_break(
     // Build fan-in counts for cycle files — edge with lowest target fan-in
     // is the weakest link (fewest other files depend on that import).
     let mut fan_in: HashMap<&str, u32> = HashMap::new();
-    for e in edges.iter().filter(|e| is_cycle_edge(e)) {
+    for e in runtime_edges {
         *fan_in.entry(e.to_file.as_str()).or_default() += 1;
     }
 
-    detect_cycles_detailed(&among_files)
+    detect_runtime_cycles(&among_files)
         .into_iter()
         .flat_map(|cycle| cycle.edges)
         .min_by_key(|e| (fan_in.get(e.to.as_str()).copied().unwrap_or(0), e.clone()))
@@ -399,13 +532,13 @@ pub fn find_best_cycle_break(
 /// The graph after one action, and what to tell the user about it.
 #[derive(Default)]
 struct AppliedAction {
-    edges: Vec<ImportEdge>,
+    edges: Vec<SimEdge>,
     description: String,
     cut_edges: Vec<CycleEdge>,
     warnings: Vec<String>,
 }
 
-fn apply_action(edges: &[ImportEdge], action: &WhatIfAction) -> AppliedAction {
+fn apply_action(edges: &[SimEdge], action: &WhatIfAction) -> AppliedAction {
     match action {
         WhatIfAction::MoveFile { old_path, new_path } => apply_move(edges, old_path, new_path),
         WhatIfAction::AddEdge { from, to } => apply_add_edge(edges, from, to),
@@ -416,20 +549,20 @@ fn apply_action(edges: &[ImportEdge], action: &WhatIfAction) -> AppliedAction {
     }
 }
 
-fn in_graph(edges: &[ImportEdge], file: &str) -> bool {
-    edges.iter().any(|e| e.from_file == file || e.to_file == file)
+fn in_graph(edges: &[SimEdge], file: &str) -> bool {
+    edges.iter().any(|e| e.touches(file))
 }
 
-fn without_edges(edges: &[ImportEdge], removed: &[CycleEdge]) -> Vec<ImportEdge> {
+fn without_edges(edges: &[SimEdge], removed: &[CycleEdge]) -> Vec<SimEdge> {
     let removed: HashSet<(&str, &str)> = removed.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect();
     edges
         .iter()
-        .filter(|e| !removed.contains(&(e.from_file.as_str(), e.to_file.as_str())))
+        .filter(|e| !removed.contains(&(e.import.from_file.as_str(), e.import.to_file.as_str())))
         .cloned()
         .collect()
 }
 
-fn apply_move(edges: &[ImportEdge], old_path: &str, new_path: &str) -> AppliedAction {
+fn apply_move(edges: &[SimEdge], old_path: &str, new_path: &str) -> AppliedAction {
     let mut warnings = Vec::new();
     if !in_graph(edges, old_path) {
         warnings.push(format!("{old_path} has no imports in the graph, so moving it changes nothing"));
@@ -441,13 +574,15 @@ fn apply_move(edges: &[ImportEdge], old_path: &str, new_path: &str) -> AppliedAc
     let mut new_edges = Vec::with_capacity(edges.len());
     let mut dropped_declarations = 0usize;
     for e in edges {
-        let moved = ImportEdge { from_file: rename(&e.from_file), to_file: rename(&e.to_file), kind: e.kind };
+        let old = &e.import;
+        let moved =
+            ImportEdge { from_file: rename(&old.from_file), to_file: rename(&old.to_file), kind: old.kind };
         // A declaration such as Rust `mod x;` moves to the new parent; it does not
         // turn into an import across directories.
-        if is_mod_declaration_edge(e) && !is_mod_declaration_edge(&moved) {
+        if e.is_declaration && !is_mod_declaration_edge(&moved) {
             dropped_declarations += 1;
-        } else if moved.from_file != moved.to_file || e.from_file == e.to_file {
-            new_edges.push(moved);
+        } else if moved.from_file != moved.to_file || old.from_file == old.to_file {
+            new_edges.push(SimEdge { import: moved, is_declaration: e.is_declaration });
         }
     }
     if dropped_declarations > 0 {
@@ -463,23 +598,30 @@ fn apply_move(edges: &[ImportEdge], old_path: &str, new_path: &str) -> AppliedAc
     }
 }
 
-fn apply_add_edge(edges: &[ImportEdge], from: &str, to: &str) -> AppliedAction {
+fn apply_add_edge(edges: &[SimEdge], from: &str, to: &str) -> AppliedAction {
     let mut warnings: Vec<String> = [from, to]
         .iter()
         .filter(|file| !in_graph(edges, file))
         .map(|file| format!("{file} is not in the import graph yet"))
         .collect();
     let mut new_edges = edges.to_vec();
-    match new_edges.iter_mut().find(|e| e.from_file == from && e.to_file == to) {
-        Some(existing) if existing.kind == ImportKind::Runtime => {
+    match new_edges.iter_mut().find(|e| e.connects(from, to)) {
+        Some(existing) if existing.is_runtime() => {
             warnings.push(format!("{from} already imports {to}"));
         }
-        // A type-only import that also becomes a value import is one runtime edge.
-        Some(existing) => existing.kind = ImportKind::Runtime,
-        None => new_edges.push(ImportEdge {
-            from_file: from.to_string(),
-            to_file: to.to_string(),
-            kind: ImportKind::Runtime,
+        // A type-only import or a module declaration that also becomes a value
+        // import is one runtime edge.
+        Some(existing) => {
+            existing.import.kind = ImportKind::Runtime;
+            existing.is_declaration = false;
+        }
+        None => new_edges.push(SimEdge {
+            import: ImportEdge {
+                from_file: from.to_string(),
+                to_file: to.to_string(),
+                kind: ImportKind::Runtime,
+            },
+            is_declaration: false,
         }),
     }
     AppliedAction {
@@ -490,7 +632,7 @@ fn apply_add_edge(edges: &[ImportEdge], from: &str, to: &str) -> AppliedAction {
     }
 }
 
-fn apply_remove_edge(edges: &[ImportEdge], from: &str, to: &str) -> AppliedAction {
+fn apply_remove_edge(edges: &[SimEdge], from: &str, to: &str) -> AppliedAction {
     let new_edges = without_edges(edges, &[CycleEdge { from: from.to_string(), to: to.to_string() }]);
     let warnings = if new_edges.len() == edges.len() {
         vec![format!("{from} does not import {to}, so nothing changes")]
@@ -505,10 +647,10 @@ fn apply_remove_edge(edges: &[ImportEdge], from: &str, to: &str) -> AppliedActio
     }
 }
 
-fn apply_remove_file(edges: &[ImportEdge], path: &str) -> AppliedAction {
-    let new_edges: Vec<ImportEdge> = edges
+fn apply_remove_file(edges: &[SimEdge], path: &str) -> AppliedAction {
+    let new_edges: Vec<SimEdge> = edges
         .iter()
-        .filter(|e| e.from_file != path && e.to_file != path)
+        .filter(|e| !e.touches(path))
         .cloned()
         .collect();
     let warnings = if new_edges.len() == edges.len() {
@@ -524,8 +666,8 @@ fn apply_remove_file(edges: &[ImportEdge], path: &str) -> AppliedAction {
     }
 }
 
-fn apply_break_cycle(edges: &[ImportEdge], files: &[String]) -> AppliedAction {
-    let Some((from, to)) = find_best_cycle_break(edges, files) else {
+fn apply_break_cycle(edges: &[SimEdge], files: &[String]) -> AppliedAction {
+    let Some((from, to)) = best_cycle_break(&runtime_imports(edges), files) else {
         return AppliedAction {
             edges: edges.to_vec(),
             description: "No cycle edge found to break".to_string(),
@@ -543,8 +685,8 @@ fn apply_break_cycle(edges: &[ImportEdge], files: &[String]) -> AppliedAction {
     }
 }
 
-fn apply_cut_cycles(edges: &[ImportEdge]) -> AppliedAction {
-    let cycles = detect_cycles_detailed(edges);
+fn apply_cut_cycles(edges: &[SimEdge]) -> AppliedAction {
+    let cycles = detect_runtime_cycles(&runtime_imports(edges));
     let description = if cycles.is_empty() {
         "No import cycles to cut".to_string()
     } else {

@@ -102,17 +102,31 @@ const PACKAGE_CONTAINERS: &[&str] = &["packages"];
 
 /// Byte offset of the source dir of a package (`src` in `web/src/a/b.ts`), or
 /// `None` when the path has no package prefix. A source dir at the root wins, so
-/// a deeper one such as `src/orders/lib/` stays an ordinary directory.
+/// a deeper one such as `src/orders/lib/` stays an ordinary directory. The name of
+/// a package in a container is never its source dir, as in `packages/lib/src/`.
 fn package_source_dir(path: &str) -> Option<usize> {
     let mut start = 0;
     while let Some(len) = path[start..].find('/') {
         let dir = &path[start..start + len];
-        if is_dominant_dir(dir) && !PACKAGE_CONTAINERS.contains(&dir) {
-            return (start > 0).then_some(start);
-        }
         start += len + 1;
+        if PACKAGE_CONTAINERS.contains(&dir) {
+            start += package_name_len(&path[start..])?;
+        } else if is_dominant_dir(dir) {
+            let dir_start = start - len - 1;
+            return (dir_start > 0).then_some(dir_start);
+        }
     }
     None
+}
+
+/// Length of the package name at the start of `path`, with its final `/`. The name
+/// has two segments when it is scoped (`@scope/web/`).
+fn package_name_len(path: &str) -> Option<usize> {
+    let first = path.find('/')? + 1;
+    if path.starts_with('@') {
+        return Some(first + path[first..].find('/')? + 1);
+    }
+    Some(first)
 }
 
 /// Extract the module name from a file path using adaptive directory depth,
@@ -259,6 +273,19 @@ mod tests {
             module_of("frontend/src/features/orders/list.ts"),
             module_of("admin/src/features/orders/list.ts")
         );
+    }
+
+    #[test]
+    fn a_package_named_like_a_source_dir_is_not_the_root() {
+        for (path, module) in [
+            ("packages/lib/src/features/orders/list.ts", "packages/lib/src/features/orders"),
+            ("packages/lib/src/features/users/edit.ts", "packages/lib/src/features/users"),
+            ("packages/@shop/lib/src/features/orders/list.ts", "packages/@shop/lib/src/features/orders"),
+            ("frontend/packages/lib/src/features/orders/list.ts", "frontend/packages/lib/src/features/orders"),
+            ("packages/lib/index.ts", "packages/lib"),
+        ] {
+            assert_eq!(module_of(path), module, "{path}");
+        }
     }
 
     #[test]

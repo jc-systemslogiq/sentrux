@@ -34,15 +34,19 @@ use git2::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Once;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Once};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How far back from base a restored state may lie.
 const RESTORE_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// How long `git fetch` may take to get the missing blobs of a partial clone.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -208,7 +212,7 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     let targets = resolve_git_targets(&repo, req)?;
     let compared_trees: Vec<&Tree<'_>> =
         std::iter::once(&targets.base_subtree).chain(&targets.head_subtree).collect();
-    fetch_missing_blobs(&repo, &compared_trees).map_err(|e| e.to_string())?;
+    fetch_missing_blobs(&repo, &compared_trees, FETCH_TIMEOUT).map_err(|e| e.to_string())?;
 
     let renames = detect_renames(
         &repo,
@@ -484,6 +488,7 @@ fn scan_and_build_report(
     );
     let mut report = ComparableReport::from_advice(advice, Some(scan.coverage));
     report.has_rules_toml = Some(root.join(".sentrux/rules.toml").is_file());
+    report.has_active_rules = RulesConfig::load_from_root(root).ok().map(|cfg| cfg.has_active_rules());
     Ok(report)
 }
 
@@ -699,9 +704,84 @@ fn missing_blobs(repo: &Repository, trees: &[&Tree<'_>]) -> Result<BTreeSet<Oid>
     Ok(missing)
 }
 
+/// The same request that git makes for a missing object; it reads the ids from stdin.
+fn fetch_command(git_dir: &Path, remote: &str) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["-c", "fetch.negotiationAlgorithm=noop", "-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+        .args(["fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no"])
+        // Without `--`, a remote named like an option would be one.
+        .args(["--filter=blob:none", "--stdin", "--", remote])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// Run `command` with `input` on stdin. Returns its exit status and stderr, with no
+/// status if it was stopped after `timeout`.
+///
+/// Threads serve both pipes, so neither side can block the other. They are not
+/// joined: a helper process that outlives the command may keep a pipe open.
+fn run_with_timeout(
+    mut command: Command,
+    input: String,
+    timeout: Duration,
+) -> std::io::Result<(Option<ExitStatus>, String)> {
+    const POLL: Duration = Duration::from_millis(20);
+    const LAST_OUTPUT: Duration = Duration::from_millis(500);
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A write error means that the command ended early; its status and stderr tell why.
+        thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let (sender, chunks) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut pipe) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                if sender.send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            break None;
+        }
+        thread::sleep(POLL);
+    };
+
+    let mut stderr = Vec::new();
+    let drained_by = Instant::now() + LAST_OUTPUT;
+    while let Ok(chunk) = chunks.recv_timeout(drained_by.saturating_duration_since(Instant::now())) {
+        stderr.extend(chunk);
+    }
+    Ok((status, String::from_utf8_lossy(&stderr).trim().to_string()))
+}
+
 /// In a partial clone, fetch all missing blobs of `trees` in one request. libgit2
 /// does not fetch them on demand, and git would do it with one request per file.
-fn fetch_missing_blobs(repo: &Repository, trees: &[&Tree<'_>]) -> Result<(), CompareError> {
+fn fetch_missing_blobs(
+    repo: &Repository,
+    trees: &[&Tree<'_>],
+    timeout: Duration,
+) -> Result<(), CompareError> {
     let Some(remote) = promisor_remote(repo) else {
         return Ok(());
     };
@@ -714,31 +794,16 @@ fn fetch_missing_blobs(repo: &Repository, trees: &[&Tree<'_>]) -> Result<(), Com
     let list: String = missing.iter().map(|oid| format!("{oid}\n")).collect();
     let summary = format!("{} missing, and `git fetch {remote}` failed", missing.len());
 
-    // The same request that git makes for a missing object.
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(repo.path())
-        .args(["-c", "fetch.negotiationAlgorithm=noop", "-c", "maintenance.auto=false", "-c", "gc.auto=0"])
-        .args(["fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no"])
-        .args(["--filter=blob:none", "--stdin", &remote])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let (status, stderr) = run_with_timeout(fetch_command(repo.path(), &remote), list, timeout)
         .map_err(|e| fail(format!("{summary}: could not run git: {e}")))?;
-    // A write error means that git ended early; its exit status and message tell why.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(list.as_bytes());
+    match status {
+        Some(status) if status.success() => Ok(()),
+        Some(_) => Err(fail(format!("{summary}: {stderr}"))),
+        None => {
+            let said = if stderr.is_empty() { String::new() } else { format!(": {stderr}") };
+            Err(fail(format!("{summary}: timed out after {} s{said}", timeout.as_secs_f32())))
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| fail(format!("{summary}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(fail(format!("{summary}: {}", stderr.trim())));
-    }
-    Ok(())
 }
 
 fn read_blob<'repo>(repo: &'repo Repository, oid: Oid, rel: &str) -> Result<git2::Blob<'repo>, String> {
@@ -885,7 +950,7 @@ mod tests {
         let tree = head_tree(&repo);
         assert_eq!(missing_blobs(&repo, &[&tree]).unwrap().len(), 1);
 
-        fetch_missing_blobs(&repo, &[&tree]).unwrap();
+        fetch_missing_blobs(&repo, &[&tree], FETCH_TIMEOUT).unwrap();
         let dest = temp.path().join("out");
         fs::create_dir_all(&dest).unwrap();
         assert_eq!(materialize_tree(&repo, &tree, &dest).unwrap(), vec!["src/a.ts"]);
@@ -899,12 +964,47 @@ mod tests {
         fs::remove_dir_all(remote).unwrap();
         let tree = head_tree(&repo);
 
-        let error = fetch_missing_blobs(&repo, &[&tree]).unwrap_err();
+        let error = fetch_missing_blobs(&repo, &[&tree], FETCH_TIMEOUT).unwrap_err();
         assert!(matches!(error, CompareError::PartialCloneMissingBlobs { .. }));
         let text = error.to_string();
         assert!(text.contains("partial clone") && text.contains("git fetch origin"), "{text}");
 
         let error = materialize_tree(&repo, &tree, &temp.path().join("out")).unwrap_err();
         assert!(error.contains("partial clone") && error.contains("src/a.ts"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stalled_remote_ends_with_a_timeout() {
+        let temp = TempDirGuard::create("sentrux-partial-clone").unwrap();
+        let (_remote, repo) = partial_clone(temp.path());
+        // The remote side says something and then hangs, in a process below git.
+        let stall = "echo waiting >&2; sleep 20; git-upload-pack";
+        repo.config().unwrap().set_str("remote.origin.uploadpack", stall).unwrap();
+        let tree = head_tree(&repo);
+
+        let start = Instant::now();
+        let error = fetch_missing_blobs(&repo, &[&tree], Duration::from_secs(3)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+        assert!(matches!(error, CompareError::PartialCloneMissingBlobs { .. }));
+        let text = error.to_string();
+        assert!(text.contains("timed out after 3 s: waiting"), "{text}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn large_input_and_output_do_not_block_each_other() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 1000000 /dev/zero | tr '\\0' x >&2; cat > /dev/null; exit 3"]);
+        let (status, stderr) =
+            run_with_timeout(command, "x".repeat(1_000_000), Duration::from_secs(60)).unwrap();
+        assert_eq!((status.unwrap().code(), stderr.len()), (Some(3), 1_000_000));
+    }
+
+    #[test]
+    fn a_remote_named_like_an_option_stays_a_remote() {
+        let command = fetch_command(Path::new(".git"), "--upload-pack=other");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[args.len() - 2..], ["--", "--upload-pack=other"]);
     }
 }

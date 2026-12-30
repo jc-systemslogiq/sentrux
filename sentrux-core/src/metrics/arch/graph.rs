@@ -364,6 +364,14 @@ pub(crate) fn find_upward_violations_with_sccs(
 /// For very large graphs (>5000 nodes), samples uniformly across the node set
 /// to avoid O(V^2) time while preserving the max_blast_radius accuracy.
 pub fn compute_blast_radius(edges: &[ImportEdge]) -> HashMap<String, u32> {
+    blast_radius_through(edges, |e| !crate::metrics::types::is_mod_declaration_edge(e))
+}
+
+/// Like `compute_blast_radius`, but `propagates` decides which edges carry a change.
+pub(crate) fn blast_radius_through(
+    edges: &[ImportEdge],
+    propagates: impl Fn(&ImportEdge) -> bool,
+) -> HashMap<String, u32> {
     if edges.is_empty() {
         return HashMap::new();
     }
@@ -372,9 +380,7 @@ pub fn compute_blast_radius(edges: &[ImportEdge]) -> HashMap<String, u32> {
     // containment, not functional dependencies. A change in a sub-module doesn't
     // propagate through the parent's `pub mod` declaration. This is consistent with
     // how health metrics already exclude mod-declarations from coupling/cycle/depth.
-    let dep_edges: Vec<&ImportEdge> = edges.iter()
-        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e))
-        .collect();
+    let dep_edges: Vec<&ImportEdge> = edges.iter().filter(|e| propagates(e)).collect();
 
     // Build index-based adjacency for O(1) lookup instead of HashMap<&str, Vec<&str>>.
     // Include ALL files as nodes (even those only in mod-declaration edges) so that

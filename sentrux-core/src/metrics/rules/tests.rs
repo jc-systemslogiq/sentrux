@@ -1481,3 +1481,23 @@ reason = "soft b->a"
         assert_eq!(warning_findings, 1); // warning boundary
     }
 }
+
+#[test]
+fn active_rules_are_the_ones_that_check_something() {
+    let layer = "[[layers]]\nname = \"a\"\npaths = [\"src/a/**\"]\n";
+    let boundary = "[[boundaries]]\nfrom = \"a/**\"\nto = \"b/**\"\n";
+    for (toml, active) in [
+        ("", false),
+        ("# max_cc = 15\n[constraints]\n", false),
+        ("[constraints]\nseverity = \"warning\"\nno_god_files = false\n", false),
+        ("[roles]\ncomposition_roots = [\"src/wire.ts\"]\n", false),
+        ("[language.python.constraints]\nno_god_files = false\n", false),
+        (layer, false),
+        (&layer.repeat(2), true),
+        (boundary, true),
+        ("[constraints]\nmax_cc = 15\n", true),
+        ("[language.python.constraints]\nmax_cc = 15\n", true),
+    ] {
+        assert_eq!(crate::metrics::rules::RulesConfig::parse(toml).unwrap().has_active_rules(), active, "{toml}");
+    }
+}

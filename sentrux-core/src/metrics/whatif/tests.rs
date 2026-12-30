@@ -9,6 +9,13 @@
 use super::*;
 use crate::metrics::test_helpers::{edge, edge_with_kind};
 
+/// Apply one action to a scanned graph; the imports after it, and the rest.
+fn apply(edges: &[ImportEdge], action: &WhatIfAction) -> (Vec<ImportEdge>, AppliedAction) {
+    let edges: Vec<SimEdge> = edges.iter().map(SimEdge::scanned).collect();
+    let applied = apply_action(&edges, action);
+    (applied.edges.iter().map(|e| e.import.clone()).collect(), applied)
+}
+
 // ── MoveFile tests ──
 
 #[test]
@@ -22,7 +29,7 @@ fn move_file_updates_all_edges() {
         old_path: "b.rs".into(),
         new_path: "lib/b.rs".into(),
     };
-    let new_edges = apply_action(&edges, &action).edges;
+    let new_edges = apply(&edges, &action).0;
 
     for e in &new_edges {
         assert_ne!(e.from_file, "b.rs");
@@ -40,7 +47,7 @@ fn move_file_preserves_edge_count() {
         old_path: "b.rs".into(),
         new_path: "new/b.rs".into(),
     };
-    let new_edges = apply_action(&edges, &action).edges;
+    let new_edges = apply(&edges, &action).0;
     assert_eq!(new_edges.len(), edges.len());
 }
 
@@ -53,7 +60,7 @@ fn add_edge_increases_count() {
         from: "c.rs".into(),
         to: "a.rs".into(),
     };
-    let new_edges = apply_action(&edges, &action).edges;
+    let new_edges = apply(&edges, &action).0;
     assert_eq!(new_edges.len(), 2);
 }
 
@@ -78,7 +85,7 @@ fn remove_edge_decreases_count() {
         from: "b.rs".into(),
         to: "c.rs".into(),
     };
-    let new_edges = apply_action(&edges, &action).edges;
+    let new_edges = apply(&edges, &action).0;
     assert_eq!(new_edges.len(), 1);
 }
 
@@ -102,7 +109,7 @@ fn remove_file_removes_all_edges() {
         edge("d.rs", "b.rs"),
     ];
     let action = WhatIfAction::RemoveFile { path: "b.rs".into() };
-    let new_edges = apply_action(&edges, &action).edges;
+    let new_edges = apply(&edges, &action).0;
     assert!(new_edges.is_empty());
 }
 
@@ -118,8 +125,8 @@ fn break_cycle_removes_one_edge() {
     let action = WhatIfAction::BreakCycle {
         files: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
     };
-    let applied = apply_action(&edges, &action);
-    assert_eq!(applied.edges.len(), 2, "should remove exactly one edge");
+    let (left, applied) = apply(&edges, &action);
+    assert_eq!(left.len(), 2, "should remove exactly one edge");
     assert_eq!(applied.cut_edges.len(), 1);
     assert!(applied.description.contains("Break cycle"));
 }
@@ -191,14 +198,14 @@ fn simulate_noop_idempotent() {
 #[test]
 fn move_roundtrip_restores_original() {
     let edges = vec![edge("a.rs", "b.rs"), edge("b.rs", "c.rs")];
-    let moved = apply_action(&edges, &WhatIfAction::MoveFile {
+    let moved = apply(&edges, &WhatIfAction::MoveFile {
         old_path: "b.rs".into(),
         new_path: "x.rs".into(),
-    }).edges;
-    let restored = apply_action(&moved, &WhatIfAction::MoveFile {
+    }).0;
+    let restored = apply(&moved, &WhatIfAction::MoveFile {
         old_path: "x.rs".into(),
         new_path: "b.rs".into(),
-    }).edges;
+    }).0;
     for (orig, rest) in edges.iter().zip(restored.iter()) {
         assert_eq!(orig.from_file, rest.from_file);
         assert_eq!(orig.to_file, rest.to_file);
@@ -256,7 +263,7 @@ fn moving_a_shared_file_resolves_a_boundary_violation_and_lowers_coupling() {
     assert!(r.changes.iter().any(|c| c.starts_with("Boundary violations: 2 → 0")), "{:?}", r.changes);
 
     // The way back adds them again.
-    let moved = apply_action(&edges, &move_file(old, new)).edges;
+    let moved = apply(&edges, &move_file(old, new)).0;
     let back = simulate_with_rules(&moved, &[], &move_file(new, old), Some(&cfg));
     assert_eq!(back.added_boundary_violations.len(), 2);
     assert!(back.coupling_after > back.coupling_before);
@@ -381,4 +388,102 @@ fn module_declarations_are_no_dependencies_before_or_after_a_move() {
     assert_eq!((r.cross_module_edges_before, r.cross_module_edges_after), (0, 1));
     assert_eq!((r.max_blast_before, r.max_blast_after), (1, 1));
     assert!(r.warnings[0].contains("module declaration"));
+}
+
+#[test]
+fn an_added_import_of_a_child_module_counts() {
+    let add = WhatIfAction::AddEdge { from: "src/app/mod.rs".into(), to: "src/app/sub/run.rs".into() };
+    let use_app = edge("src/app/sub/run.rs", "src/app/mod.rs");
+    let r = simulate(std::slice::from_ref(&use_app), &[], &add);
+    assert_eq!((r.cycles_before, r.cycles_after), (0, 1));
+    assert!(r.warnings.is_empty() && !r.improved, "{:?}", r.warnings);
+
+    // The same when the parent already declares the child.
+    let declared = [use_app, edge("src/app/mod.rs", "src/app/sub/run.rs")];
+    let r = simulate(&declared, &[], &add);
+    assert_eq!((r.cycles_before, r.cycles_after), (0, 1));
+
+    // Both kinds of cut find the added import.
+    for cut in [
+        WhatIfAction::CutCycles,
+        WhatIfAction::BreakCycle { files: vec!["src/app/mod.rs".into(), "src/app/sub/run.rs".into()] },
+    ] {
+        let r = simulate_sequence(&declared, &[], &[add.clone(), cut]);
+        assert_eq!((r.cycles_after, r.cut_edges.len()), (0, 1), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_real_import_stays_one_when_the_file_moves_beside_its_importer() {
+    for (importer, old, new) in [
+        ("src/app/mod.rs", "src/core/state.rs", "src/app/state.rs"),
+        ("src/app/mod.rs", "src/core/state.rs", "src/app/sub/state.rs"),
+        ("shop/orders/__init__.py", "shop/core/state.py", "shop/orders/state.py"),
+    ] {
+        let r = simulate(&[edge("tools/run.rs", importer), edge(importer, old)], &[], &move_file(old, new));
+        assert_eq!((r.max_level_before, r.max_level_after), (2, 2), "{new}");
+        assert_eq!((r.max_blast_before, r.max_blast_after), (2, 2), "{new}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(!r.changes.iter().any(|c| c.starts_with("Runtime edges")), "{:?}", r.changes);
+    }
+}
+
+// ── Paths ──
+
+#[test]
+fn paths_are_written_as_in_the_scan() {
+    for (path, expected) in [
+        ("./types.rs", "types.rs"),
+        ("src//a/./b.ts", "src/a/b.ts"),
+        ("src/a/../b.ts", "src/b.ts"),
+    ] {
+        assert_eq!(normalize_action_path(path).as_deref(), Ok(expected));
+    }
+    for path in ["../b.ts", "src/../../b.ts", "/src/b.ts", ".", "src/.."] {
+        assert!(normalize_action_path(path).is_err(), "{path}");
+    }
+    assert!(move_file("types.rs", "./types.rs").normalized().is_err());
+    let files = vec!["a.ts".to_string(), "./a.ts".to_string()];
+    assert!(WhatIfAction::BreakCycle { files }.normalized().is_err());
+}
+
+// ── Verdict ──
+
+#[test]
+fn more_depth_is_worse_unless_a_cycle_goes_away() {
+    // Something else gets better at the same time, so only the depth decides.
+    let edges = [edge("a.ts", "b.ts"), edge("x.ts", "y.ts")];
+    let shallow = compute_arch_snapshot(&edges.each_ref().map(SimEdge::scanned), None);
+    let deeper = ArchMetricSnapshot {
+        max_level: shallow.max_level + 1,
+        max_blast: shallow.max_blast - 1,
+        ..compute_arch_snapshot(&edges.each_ref().map(SimEdge::scanned), None)
+    };
+    assert!(!is_improvement(&shallow, &deeper));
+    assert!(is_improvement(&shallow, &ArchMetricSnapshot { max_level: shallow.max_level, ..deeper }));
+
+    let r = simulate(&[edge("a.ts", "b.ts"), edge("b.ts", "a.ts")], &[], &WhatIfAction::CutCycles);
+    assert_eq!((r.max_level_before, r.max_level_after), (0, 1));
+    assert!(r.improved);
+}
+
+#[test]
+fn a_resolved_warning_does_not_hide_a_new_error() {
+    let cfg = rules(
+        r#"
+[[boundaries]]
+from = "src/billing/**"
+to = "src/legacy/**"
+severity = "warning"
+[[boundaries]]
+from = "src/billing/**"
+to = "src/orders/**"
+"#,
+    );
+    let edges = [edge("src/billing/a.ts", "src/legacy/price.ts")];
+    let there = move_file("src/legacy/price.ts", "src/orders/price.ts");
+    let r = simulate_with_rules(&edges, &[], &there, Some(&cfg));
+    assert_eq!((r.boundary_violations_before, r.boundary_violations_after), (Some(1), Some(1)));
+    assert_eq!((r.added_boundary_violations.len(), r.resolved_boundary_violations.len()), (1, 1));
+    assert!(!r.improved);
 }
