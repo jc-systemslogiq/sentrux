@@ -69,6 +69,7 @@ type FailureReason<'f> = &'f dyn Fn(Option<&Finding>, &Finding) -> Option<String
 #[derive(Clone)]
 struct FuncItem<'a> {
     finding: &'a Finding,
+    canon_file: String,
     symbol: String,
     cc: Option<usize>,
     cog: Option<usize>,
@@ -135,9 +136,9 @@ fn group_func_items<'a>(
         let (cx_cc, cx_cog) = cx.get(&complexity_key(f)).copied().unwrap_or((None, None));
         let (cc, cog) = (f.cc.or(cx_cc), f.cog.or(cx_cog));
         groups
-            .entry((file, group_sym))
+            .entry((file.clone(), group_sym))
             .or_default()
-            .push(FuncItem { finding: f, symbol: sym, cc, cog });
+            .push(FuncItem { finding: f, canon_file: file, symbol: sym, cc, cog });
     }
     groups
 }
@@ -146,11 +147,6 @@ impl FuncItem<'_> {
     /// Both measured scores, or `None` when either is unknown.
     fn known_scores(&self) -> Option<(usize, usize)> {
         Some((self.cc?, self.cog?))
-    }
-
-    /// Whether the name has a `#n` that numbers sibling callbacks.
-    fn has_ordinal(&self) -> bool {
-        strip_anon_ordinals(&self.symbol) != self.symbol
     }
 }
 
@@ -203,9 +199,12 @@ fn take_equal<'a, K: Ord>(
 
 /// Pair the items of one key group and return the unmatched surplus of each side.
 ///
-/// Sibling callbacks (`#n`) have no name of their own, so their measured `(cc, cog)`
-/// identifies them and an unknown score never counts as equal. Named functions
-/// also pair on an equal value alone. The rest pairs from high to low.
+/// Identical `(value, (cc, cog))` pairs cancel first; an unknown score never
+/// counts as equal, and equal `value` alone is never enough to cancel when
+/// `(cc, cog)` differs or is unknown. For non-complexity findings (such as
+/// function length) with no base surplus to release downstream, equal `(cc, cog)`
+/// pairs next so swapped lengths report one worse and one better rather than
+/// cancelling high-to-low. The rest pairs from high to low.
 fn pair_in_place<'a>(
     kind: FindingKind,
     mut b_items: Vec<FuncItem<'a>>,
@@ -216,7 +215,6 @@ fn pair_in_place<'a>(
 ) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
     sort_func_items(&mut b_items);
     sort_func_items(&mut h_items);
-    let siblings = b_items.iter().chain(&h_items).any(FuncItem::has_ordinal);
 
     let mut pairs = Vec::new();
     take_equal(
@@ -225,10 +223,10 @@ fn pair_in_place<'a>(
         |i| i.known_scores().map(|scores| (i.finding.value, scores)),
         &mut pairs,
     );
-    if siblings {
+    if b_items.len() <= h_items.len()
+        && !matches!(kind, FindingKind::ComplexFunction | FindingKind::CogComplexFunction)
+    {
         take_equal(&mut b_items, &mut h_items, FuncItem::known_scores, &mut pairs);
-    } else {
-        take_equal(&mut b_items, &mut h_items, |i| Some(i.finding.value), &mut pairs);
     }
 
     let rest = b_items.len().min(h_items.len());
@@ -270,10 +268,10 @@ fn pair_moved_across_files<'a>(
             out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
         }
     }
-    for h_item in arrived.into_iter().skip(paired) {
+    for h_item in &arrived[paired..] {
         emit_intro(out, h_item.finding);
     }
-    for b_item in left.into_iter().skip(paired) {
+    for b_item in &left[paired..] {
         out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
     }
 }
@@ -301,7 +299,7 @@ fn pair_moved_private_across_files<'a>(
     let mut used_arrived = vec![false; arrived.len()];
     for b_item in left {
         let Some(pos) = arrived.iter().enumerate().position(|(idx, h_item)| {
-            !used_arrived[idx] && h_item.finding.file != b_item.finding.file
+            !used_arrived[idx] && h_item.canon_file != b_item.canon_file
         }) else {
             out.push(make_func_compared(kind, FindingStatus::Resolved, false, Some(b_item.finding), None, None));
             continue;

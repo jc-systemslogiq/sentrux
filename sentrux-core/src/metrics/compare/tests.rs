@@ -700,9 +700,9 @@ fn sibling_callbacks_with_an_unknown_score_are_not_taken_as_equal() {
 }
 
 #[test]
-fn named_methods_pair_on_equal_cc_when_their_classes_are_renamed() {
-    // Both classes are renamed; one `run` stays at cc 20 with another cog, the
-    // other moves to a new file and falls from 25 to 23.
+fn named_methods_pair_on_equal_cc_and_cog_when_their_classes_are_renamed() {
+    // Both classes are renamed; one `run` keeps the exact same `(cc, cog)` while
+    // the other moves to a new file and improves from 25 to 23.
     let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
     let comp = compare(
         vec![
@@ -710,8 +710,155 @@ fn named_methods_pair_on_equal_cc_when_their_classes_are_renamed() {
             cc("src/jobs.ts", "OldExport::run", 25, 18),
         ],
         vec![
-            cc("src/jobs.ts", "ImportJob::run", 20, 12),
+            cc("src/jobs.ts", "ImportJob::run", 20, 10),
             cc("src/export.ts", "ExportJob::run", 23, 16),
+        ],
+    );
+    assert!(comp.passed, "{:?}", comp.failures);
+    assert_eq!((comp.counts.unchanged, comp.counts.moved), (1, 1));
+}
+
+#[test]
+fn moved_worsened_method_fails_even_when_sibling_method_renames_and_simplifies() {
+    // `Import::run` (25, 30) renames to `ImportV2::run` and simplifies to (20, 26),
+    // while `Export::run` (20, 24) moves to `export.ts` and worsens to (23, 28).
+    // Must fail on `export.ts::Export::run` rather than pairing `Export::run` with `ImportV2::run`
+    // on equal `cc=20` and treating `Export::run` as a move from `Import::run`.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/jobs.ts", "Import::run", 25, 30),
+            cc("src/jobs.ts", "Export::run", 20, 24),
+        ],
+        vec![
+            cc("src/jobs.ts", "ImportV2::run", 20, 26),
+            cc("src/export.ts", "Export::run", 23, 28),
+        ],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+    assert_eq!(comp.failures[0].file, "src/export.ts");
+    assert_eq!(comp.failures[0].qualified_symbol.as_deref(), Some("Export::run"));
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn renamed_methods_with_changed_cog_do_not_pair_on_equal_cc_alone() {
+    // Even when both classes are renamed, differing `cog` prevents equal `cc` alone
+    // from releasing the higher-cc donor.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/jobs.ts", "Import::run", 25, 30),
+            cc("src/jobs.ts", "Export::run", 20, 24),
+        ],
+        vec![
+            cc("src/jobs.ts", "ImportV2::run", 20, 26),
+            cc("src/export.ts", "ExportV2::run", 23, 28),
+        ],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+    assert_eq!(comp.failures[0].file, "src/export.ts");
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn same_file_class_rename_increase_is_not_hidden_by_deleted_same_name_method_elsewhere() {
+    // `a.ts Old::run` (18) renames to `Worker::run` and worsens to 20 while an
+    // unrelated `b.ts Worker::run` (25) is deleted. Same-file matching must run
+    // first so `18 -> 20` fails as `Worse` instead of pairing as a move from `b.ts`.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/a.ts", "Old::run", 18, 12),
+            cc("src/b.ts", "Worker::run", 25, 20),
+        ],
+        vec![cc("src/a.ts", "Worker::run", 20, 14)],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Worse);
+    assert_eq!(comp.failures[0].file, "src/a.ts");
+    assert_eq!(comp.failures[0].base_value, Some(18));
+    assert_eq!(comp.failures[0].head_value, Some(20));
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn max_fn_lines_scores_match_does_not_release_larger_donor_to_hide_new_error() {
+    // Base has `OldA::run` (120 lines, cc=10, cog=10) and `OldB::run` (150 lines, 11, 11).
+    // Head drops `OldA`, keeps `NewB::run` at 150 lines while simplifying to (10, 10),
+    // and adds a new 140-line `c.ts::NewC::run`. Matching equal `(cc, cog)` when there is
+    // base surplus would emit a non-failing `Worse` in `a.ts` and free the 150-line donor
+    // to hide `c.ts::NewC::run`.
+    let rule = |file: &str, sym: &str, lines, cc, cog| Finding {
+        rule_violation: Some(RuleViolationDetail {
+            rule: "max_fn_lines".into(),
+            severity: Severity::Error,
+            message: format!("{sym} (lines={lines})"),
+            target_file: None,
+            reason: None,
+            from_pattern: None,
+            to_pattern: None,
+        }),
+        ..scored(FindingKind::RuleViolation, file, sym, lines, cc, cog)
+    };
+    let comp = compare(
+        vec![
+            rule("src/a.ts", "OldA::run", 120, 10, 10),
+            rule("src/a.ts", "OldB::run", 150, 11, 11),
+        ],
+        vec![
+            rule("src/a.ts", "NewB::run", 150, 10, 10),
+            rule("src/c.ts", "NewC::run", 140, 9, 9),
+        ],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+    assert_eq!(comp.failures[0].file, "src/c.ts");
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn renamed_file_keeps_private_and_public_same_name_methods_distinct() {
+    // Renaming `old.ts -> new.ts`, deleting `Worker::#run` (25), and adding
+    // `Worker::run` (20) happens in the same canonical file, so Step 4 must not
+    // pair `#run` with `run` as a cross-file move.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let mut renames = BTreeMap::new();
+    renames.insert("src/old.ts".into(), "src/new.ts".into());
+    let comp = compare_reports(
+        &report(vec![cc("src/old.ts", "Worker::#run", 25, 20)]),
+        &report(vec![cc("src/new.ts", "Worker::run", 20, 15)]),
+        &renames,
+        "T",
+        "M",
+    )
+    .unwrap();
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+    assert_eq!(comp.failures[0].file, "src/new.ts");
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn duplicate_qualified_overloads_with_measured_scores_allow_moved_overload() {
+    // Two same-qualified overloads (e.g. instance + static `Worker::run`): the kept
+    // overload matches on `(value, (cc, cog))`, letting the other move and simplify.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/a.py", "Worker::run", 20, 12),
+            cc("src/a.py", "Worker::run", 25, 20),
+        ],
+        vec![
+            cc("src/a.py", "Worker::run", 20, 12),
+            cc("src/b.py", "Worker::run", 23, 18),
         ],
     );
     assert!(comp.passed, "{:?}", comp.failures);
