@@ -4,8 +4,10 @@
 //! `commits * own_cog * (fan_in + 1)`: how often a file changed within the window,
 //! how hard its worst function is to follow, and how many files import it.
 
-use super::evo::{compute_evolution, CouplingPair};
-use super::file_risk::{complexity_map, known_files, FileRisk, UntestedFile};
+use super::evo::git_walker::{walk_git_log, CommitRecord, SHALLOW_NOTICE};
+use super::evo::{compute_churn, compute_coupling_where};
+use super::file_risk::{known_files, FileRisk, UntestedFile};
+use crate::analysis::git_diff::open_repository;
 use crate::core::path_utils::is_same_module;
 use crate::core::snapshot::Snapshot;
 use crate::core::types::ImportEdge;
@@ -55,6 +57,9 @@ pub struct GitDebtReport {
     pub hidden_coupling: Vec<HiddenCoupling>,
     pub untested_high_risk_total: usize,
     pub untested_high_risk: Vec<UntestedFile>,
+    /// Why the history is incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Weigh the scanned files with the git history of the last `lookback_days` days.
@@ -65,30 +70,29 @@ pub fn build_git_debt_report(
     lookback_days: u32,
     limit: usize,
 ) -> Result<GitDebtReport, String> {
-    let evolution = compute_evolution(
-        root,
-        &known_files(snapshot),
-        &complexity_map(snapshot),
-        Some(lookback_days),
-    )?;
+    let records = walk_git_log(root, lookback_days)?;
+    let is_shallow = open_repository(root)?.is_shallow();
     let risk = FileRisk::new(snapshot);
-    let commits = evolution.churn.iter().map(|(file, churn)| (file.as_str(), churn.commit_count));
+    let mut sources = known_files(snapshot);
+    sources.retain(|file| risk.is_source(file));
 
+    let churn = compute_churn(&records, &sources);
+    let commits = churn.iter().map(|(file, churn)| (file.as_str(), churn.commit_count));
     let mut refactoring_queue = rank_targets(commits, &risk);
-    let mut hidden_coupling = find_hidden_coupling(&evolution.coupling_pairs, &snapshot.import_graph);
-    hidden_coupling.retain(|pair| risk.is_source(&pair.file_a) && risk.is_source(&pair.file_b));
+    let mut hidden_coupling = find_hidden_coupling(&records, &sources, &snapshot.import_graph);
     let mut untested_high_risk = risk.all_untested();
     untested_high_risk.retain(|file| file.risk_score > 0);
 
     Ok(GitDebtReport {
         lookback_days,
-        commits_analyzed: evolution.commits_analyzed,
+        commits_analyzed: records.len() as u32,
         refactoring_queue_total: refactoring_queue.len(),
         refactoring_queue: cut(&mut refactoring_queue, limit),
         hidden_coupling_total: hidden_coupling.len(),
         hidden_coupling: cut(&mut hidden_coupling, limit),
         untested_high_risk_total: untested_high_risk.len(),
         untested_high_risk: cut(&mut untested_high_risk, limit),
+        notice: is_shallow.then(|| SHALLOW_NOTICE.to_string()),
     })
 }
 
@@ -97,13 +101,12 @@ fn cut<T>(items: &mut Vec<T>, limit: usize) -> Vec<T> {
     std::mem::take(items)
 }
 
-/// The changed source files with a priority above 0, highest first. Tests are left out.
+/// The files with a priority above 0, highest first.
 fn rank_targets<'a>(
     commits: impl Iterator<Item = (&'a str, u32)>,
     risk: &FileRisk<'_>,
 ) -> Vec<RefactoringTarget> {
     let mut targets: Vec<RefactoringTarget> = commits
-        .filter(|(file, _)| risk.is_source(file))
         .map(|(file, commits)| {
             let (own_cog, fan_in) = (risk.max_cog(file), risk.fan_in(file));
             RefactoringTarget {
@@ -129,25 +132,28 @@ fn priority_score(commits: u32, own_cog: u32, fan_in: u32) -> u64 {
         .saturating_mul(u64::from(fan_in) + 1)
 }
 
-/// The pairs across modules without an import between them, strongest first. An import
+/// The pairs of `sources` across modules without an import between them, strongest first. An import
 /// that only exists for types does not explain why two files change together.
-fn find_hidden_coupling(pairs: &[CouplingPair], imports: &[ImportEdge]) -> Vec<HiddenCoupling> {
+fn find_hidden_coupling(
+    records: &[CommitRecord],
+    sources: &HashSet<String>,
+    imports: &[ImportEdge],
+) -> Vec<HiddenCoupling> {
     let imported: HashSet<(&str, &str)> = imports
         .iter()
         .filter(|e| !e.kind.is_type_only())
         .map(|e| (e.from_file.as_str(), e.to_file.as_str()))
         .collect();
-    let mut hidden: Vec<HiddenCoupling> = pairs
-        .iter()
-        .filter(|pair| {
-            let (a, b) = (pair.file_a.as_str(), pair.file_b.as_str());
-            !is_same_module(a, b) && !imported.contains(&(a, b)) && !imported.contains(&(b, a))
-        })
+    let is_hidden = |a: &str, b: &str| {
+        !is_same_module(a, b) && !imported.contains(&(a, b)) && !imported.contains(&(b, a))
+    };
+    let mut hidden: Vec<HiddenCoupling> = compute_coupling_where(records, sources, is_hidden)
+        .into_iter()
         .map(|pair| HiddenCoupling {
-            file_a: pair.file_a.clone(),
-            file_b: pair.file_b.clone(),
             module_a: module_name(&pair.file_a),
             module_b: module_name(&pair.file_b),
+            file_a: pair.file_a,
+            file_b: pair.file_b,
             co_change_count: pair.co_change_count,
             coupling_strength: pair.coupling_strength,
         })
@@ -174,6 +180,7 @@ pub fn format_git_debt_text(report: &GitDebtReport) -> String {
             report.commits_analyzed, report.lookback_days
         ),
     ];
+    lines.extend(report.notice.iter().map(|notice| format!("  Note: {notice}")));
     push_section(
         &mut lines,
         "Refactoring queue by commits x cog x (fan-in + 1)",
@@ -235,15 +242,19 @@ fn push_section(
 mod tests {
     use super::*;
     use crate::core::types::ImportKind;
+    use crate::metrics::evo::git_walker::CommitFile;
     use crate::metrics::test_helpers::{edge, edge_with_kind};
 
-    fn pair(a: &str, b: &str, count: u32, strength: f64) -> CouplingPair {
-        CouplingPair {
-            file_a: a.into(),
-            file_b: b.into(),
-            co_change_count: count,
-            coupling_strength: strength,
-        }
+    fn commits(count: usize, files: &[&str]) -> Vec<CommitRecord> {
+        let commit = || CommitRecord {
+            author: "Test Author".into(),
+            epoch: 0,
+            files: files
+                .iter()
+                .map(|path| CommitFile { path: path.to_string(), added: 1, removed: 0 })
+                .collect(),
+        };
+        (0..count).map(|_| commit()).collect()
     }
 
     #[test]
@@ -256,22 +267,27 @@ mod tests {
 
     #[test]
     fn coupling_is_hidden_only_across_modules_without_a_runtime_import() {
-        let pairs = [
-            pair("src/orders/a.ts", "src/orders/b.ts", 9, 0.9),
-            pair("src/orders/a.ts", "src/users/imported.ts", 8, 0.8),
-            pair("src/orders/a.ts", "src/users/importer.ts", 8, 0.8),
-            pair("src/orders/a.ts", "src/users/types.ts", 3, 0.5),
-            pair("src/orders/a.ts", "src/billing/c.ts", 5, 0.5),
+        let a = "src/orders/a.ts";
+        let partners = [
+            (9, "src/orders/b.ts"),
+            (8, "src/users/imported.ts"),
+            (8, "src/users/importer.ts"),
+            (3, "src/users/types.ts"),
+            (5, "src/billing/c.ts"),
         ];
+        let records: Vec<CommitRecord> =
+            partners.iter().flat_map(|(count, file)| commits(*count, &[a, file])).collect();
+        let sources = partners.iter().map(|(_, file)| file.to_string()).chain([a.to_string()]).collect();
         let imports = [
             edge("src/orders/a.ts", "src/users/imported.ts"),
             edge("src/users/importer.ts", "src/orders/a.ts"),
             edge_with_kind("src/orders/a.ts", "src/users/types.ts", ImportKind::TypeOnly),
         ];
-        let hidden = find_hidden_coupling(&pairs, &imports);
+        let hidden = find_hidden_coupling(&records, &sources, &imports);
         let files: Vec<&str> = hidden.iter().map(|h| h.file_b.as_str()).collect();
-        assert_eq!(files, ["src/billing/c.ts", "src/users/types.ts"]);
-        assert_eq!(hidden[0].module_a, "src/orders");
-        assert_eq!(hidden[0].module_b, "src/billing");
+        // Pairs are in alphabetical order, so `a.ts` comes second here.
+        assert_eq!(files, ["src/orders/a.ts", "src/users/types.ts"]);
+        assert_eq!(hidden[0].module_a, "src/billing");
+        assert_eq!(hidden[0].module_b, "src/orders");
     }
 }

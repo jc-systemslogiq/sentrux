@@ -113,6 +113,11 @@ fn build_report(
     let limit = req.limit.max(1);
     let risk = FileRisk::new(&head.snapshot);
     let in_head = impact::changed_in_head(&changes);
+    let affected = impact::affected_files(
+        &base.snapshot.import_graph,
+        &head.snapshot.import_graph,
+        &changes,
+    );
     ReviewReport {
         passed: report.passed,
         base_label: report.base_label.clone(),
@@ -123,7 +128,7 @@ fn build_report(
             &rename_map(&changes),
             rules.as_ref(),
         ),
-        blast_radius: impact::blast_radius(&head.snapshot.import_graph, &in_head, &risk, limit),
+        blast_radius: impact::blast_radius(affected, &risk, limit),
         untested_changed_files: risk.untested_among(in_head.iter().copied()),
         co_change: companions::find_companions(
             repo,

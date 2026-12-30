@@ -193,6 +193,26 @@ mod tests {
     }
 
     #[test]
+    fn coupling_is_capped_unless_a_caller_asks_for_certain_pairs() {
+        let paths: Vec<String> = (0..12).map(|i| format!("f{i:02}.rs")).collect();
+        let records: Vec<CommitRecord> = (0..3)
+            .map(|epoch| CommitRecord {
+                author: "alice".to_string(),
+                epoch,
+                files: paths
+                    .iter()
+                    .map(|path| CommitFile { path: path.clone(), added: 1, removed: 0 })
+                    .collect(),
+            })
+            .collect();
+        let known: HashSet<String> = paths.iter().cloned().collect();
+        assert_eq!(compute_coupling(&records, &known).len(), 50);
+        assert_eq!(compute_coupling_where(&records, &known, |_, _| true).len(), 66);
+        let last = compute_coupling_where(&records, &known, |a, b| (a == "f11.rs") != (b == "f11.rs"));
+        assert_eq!(last.len(), 11);
+    }
+
+    #[test]
     fn code_age_most_recent() {
         let records = make_records();
         let age = compute_code_age(&records, &known(), 1300000);

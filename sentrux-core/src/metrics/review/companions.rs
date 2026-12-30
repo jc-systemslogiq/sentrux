@@ -3,8 +3,8 @@
 use crate::analysis::compare_git::ResolvedGitTargets;
 use crate::analysis::git_diff::FileChange;
 use crate::core::snapshot::Snapshot;
-use crate::metrics::evo::git_walker::{walk_history, CommitRecord};
-use crate::metrics::evo::{compute_churn, compute_coupling, CouplingPair};
+use crate::metrics::evo::git_walker::{walk_history, CommitRecord, SHALLOW_NOTICE};
+use crate::metrics::evo::{compute_churn, compute_coupling_where, CouplingPair};
 use crate::metrics::file_risk::known_files;
 use git2::Repository;
 use serde::Serialize;
@@ -70,7 +70,7 @@ pub(super) fn find_companions(
     companions.truncate(limit);
     report.companions = companions;
     if repo.is_shallow() {
-        report.notice = Some("the git history is shallow, so companions may be missing".to_string());
+        report.notice = Some(SHALLOW_NOTICE.to_string());
     }
     report
 }
@@ -83,9 +83,10 @@ fn rank_companions(
 ) -> Vec<Companion> {
     let churn = compute_churn(records, known);
     let commits = |file: &str| churn.get(file).map_or(0, |c| c.commit_count);
-    let mut companions: Vec<Companion> = compute_coupling(records, known)
+    let one_changed = |a: &str, b: &str| changed.contains(a) != changed.contains(b);
+    let mut companions: Vec<Companion> = compute_coupling_where(records, known, one_changed)
         .into_iter()
-        .filter_map(|pair| companion_of_change(pair, changed, commits))
+        .map(|pair| companion_of_change(pair, changed, commits))
         .collect();
     companions.sort_by(by_likelihood);
     let mut seen = HashSet::new();
@@ -93,26 +94,25 @@ fn rank_companions(
     companions
 }
 
-/// The unchanged file of a pair, if the other one is changed.
+/// The unchanged file of a pair in which only the other one is changed.
 fn companion_of_change(
     pair: CouplingPair,
     changed: &HashSet<&str>,
     commits: impl Fn(&str) -> u32,
-) -> Option<Companion> {
-    let is_changed = |file: &String| changed.contains(file.as_str());
-    let (changes_with, file) = match (is_changed(&pair.file_a), is_changed(&pair.file_b)) {
-        (true, false) => (pair.file_a, pair.file_b),
-        (false, true) => (pair.file_b, pair.file_a),
-        _ => return None,
+) -> Companion {
+    let (changes_with, file) = if changed.contains(pair.file_a.as_str()) {
+        (pair.file_a, pair.file_b)
+    } else {
+        (pair.file_b, pair.file_a)
     };
     let confidence = f64::from(pair.co_change_count) / f64::from(commits(&changes_with).max(1));
-    Some(Companion {
+    Companion {
         file,
         changes_with,
         co_change_count: pair.co_change_count,
         confidence,
         coupling_strength: pair.coupling_strength,
-    })
+    }
 }
 
 fn by_likelihood(a: &Companion, b: &Companion) -> std::cmp::Ordering {

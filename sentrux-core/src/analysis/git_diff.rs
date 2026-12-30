@@ -150,6 +150,12 @@ pub(crate) fn allow_partial_clones() {
     });
 }
 
+/// A native relative path as git writes it: `/` between the parts and none around them.
+/// Only the separator is replaced: on Unix, a `\` is part of a name.
+fn git_path(native: &str, separator: char) -> String {
+    native.replace(separator, "/").trim_matches('/').to_string()
+}
+
 /// The directory to scan, if the repository has a working tree, and its path
 /// within the repository.
 pub(crate) fn resolve_workdir_and_subprefix(
@@ -166,8 +172,8 @@ pub(crate) fn resolve_workdir_and_subprefix(
         .canonicalize()
         .unwrap_or_else(|_| scan_path.to_path_buf());
     let subprefix = match scan_canon.strip_prefix(&workdir_canon) {
-        Ok(rel) if !rel.as_os_str().is_empty() => normalize_path(rel.to_string_lossy()),
-        _ => String::new(),
+        Ok(rel) => git_path(&rel.to_string_lossy(), std::path::MAIN_SEPARATOR),
+        Err(_) => String::new(),
     };
     (Some(scan_canon), subprefix)
 }
@@ -191,4 +197,18 @@ pub(crate) fn subtree_at_prefix<'repo>(
     }
     repo.find_tree(entry.id())
         .map_err(|e| format!("failed to read subtree '{subprefix}' in '{ref_name}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_paths_become_git_paths() {
+        assert_eq!(git_path(r"packages\web\src", '\\'), "packages/web/src");
+        assert_eq!(git_path(r"\packages\web\", '\\'), "packages/web");
+        assert_eq!(git_path("packages/web/", '/'), "packages/web");
+        assert_eq!(git_path(r"odd\name/web", '/'), r"odd\name/web");
+        assert_eq!(git_path("", '/'), "");
+    }
 }

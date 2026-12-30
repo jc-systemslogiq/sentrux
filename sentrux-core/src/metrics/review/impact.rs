@@ -1,11 +1,11 @@
 //! Files and tests that depend on the changed files.
 
-use crate::analysis::git_diff::{ChangeStatus, FileChange};
+use crate::analysis::git_diff::{rename_map, ChangeStatus, FileChange};
 use crate::core::types::ImportEdge;
 use crate::metrics::file_risk::{runtime_edges, FileRisk};
 use crate::metrics::testgap::is_test_file;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A file that the change can affect.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -36,19 +36,51 @@ pub(super) fn changed_in_head(changes: &[FileChange]) -> Vec<&str> {
         .collect()
 }
 
+/// Every file that depends on the change, by its path in head, with the length of the
+/// shortest import chain. The changed files themselves are at distance 0.
+///
+/// The imports of head do not lead to a file that is gone: an importer that still names
+/// it has a broken import. So base says who depends on deleted files and old names.
+pub(super) fn affected_files(
+    base_imports: &[ImportEdge],
+    head_imports: &[ImportEdge],
+    changes: &[FileChange],
+) -> BTreeMap<String, u32> {
+    let mut affected: BTreeMap<String, u32> = dependents(head_imports, &changed_in_head(changes))
+        .into_iter()
+        .map(|(file, distance)| (file.to_string(), distance))
+        .collect();
+
+    let renames = rename_map(changes);
+    let deleted: HashSet<&str> = changes
+        .iter()
+        .filter(|c| c.status == ChangeStatus::Deleted)
+        .map(|c| c.path.as_str())
+        .collect();
+    let gone: Vec<&str> =
+        deleted.iter().copied().chain(renames.keys().map(String::as_str)).collect();
+    for (file, distance) in dependents(base_imports, &gone) {
+        if deleted.contains(file) {
+            continue;
+        }
+        let file = renames.get(file).map_or(file, String::as_str).to_string();
+        let nearest = affected.entry(file).or_insert(distance);
+        *nearest = distance.min(*nearest);
+    }
+    affected
+}
+
 pub(super) fn blast_radius(
-    imports: &[ImportEdge],
-    changed: &[&str],
+    affected: BTreeMap<String, u32>,
     risk: &FileRisk<'_>,
     limit: usize,
 ) -> BlastRadius {
-    let (tests, sources): (Vec<AffectedFile>, Vec<AffectedFile>) =
-        dependents(imports, changed)
-            .into_iter()
-            .map(|(file, distance)| AffectedFile { distance, file: file.to_string() })
-            // A changed file is no news, unless it is a test that should run.
-            .filter(|f| f.distance > 0 || (is_test_file(&f.file) && risk.is_code(&f.file)))
-            .partition(|f| is_test_file(&f.file));
+    let (tests, sources): (Vec<AffectedFile>, Vec<AffectedFile>) = affected
+        .into_iter()
+        .map(|(file, distance)| AffectedFile { distance, file })
+        // A changed file is no news, unless it is a test that should run.
+        .filter(|f| f.distance > 0 || (is_test_file(&f.file) && risk.is_code(&f.file)))
+        .partition(|f| is_test_file(&f.file));
     let (affected_tests_total, affected_tests) = nearest(tests, limit);
     let (affected_sources_total, affected_sources) = nearest(sources, limit);
     BlastRadius { affected_tests_total, affected_tests, affected_sources_total, affected_sources }
@@ -87,6 +119,10 @@ mod tests {
     use crate::core::types::ImportKind;
     use crate::metrics::test_helpers::{edge, edge_with_kind, file, snap_with_edges};
 
+    fn change(status: ChangeStatus, path: &str, old_path: Option<&str>) -> FileChange {
+        FileChange { path: path.into(), status, old_path: old_path.map(String::from) }
+    }
+
     fn radius(imports: &[ImportEdge], changed: &[&str], limit: usize) -> BlastRadius {
         let mut paths: Vec<&str> = changed.to_vec();
         paths.extend(imports.iter().flat_map(|e| [e.from_file.as_str(), e.to_file.as_str()]));
@@ -94,7 +130,9 @@ mod tests {
         paths.dedup();
         let files = paths.into_iter().map(file).collect();
         let snapshot = snap_with_edges(imports.to_vec(), files);
-        blast_radius(imports, changed, &FileRisk::new(&snapshot), limit)
+        let changes: Vec<FileChange> =
+            changed.iter().map(|path| change(ChangeStatus::Modified, path, None)).collect();
+        blast_radius(affected_files(&[], imports, &changes), &FileRisk::new(&snapshot), limit)
     }
 
     fn names(files: &[AffectedFile]) -> Vec<(&str, u32)> {
@@ -116,6 +154,37 @@ mod tests {
             [("tests/orders_test.rs", 1), ("tests/a_server_test.rs", 3)]
         );
         assert_eq!(names(&result.affected_sources), [("src/api/routes.rs", 1), ("src/bin/server.rs", 2)]);
+    }
+
+    #[test]
+    fn importers_of_deleted_and_renamed_files_come_from_base() {
+        let base = [
+            edge("src/a/direct.rs", "src/lib/gone.rs"),
+            edge("src/a/far.rs", "src/a/direct.rs"),
+            edge("src/lib/also_gone.rs", "src/lib/gone.rs"),
+            edge("src/b/old_user.rs", "src/lib/old.rs"),
+            edge("src/b/stale.rs", "src/lib/old.rs"),
+        ];
+        // The broken imports of `direct.rs` and `stale.rs` are missing here.
+        let head = [
+            edge("src/a/far.rs", "src/a/direct.rs"),
+            edge("src/b/new_user.rs", "src/lib/new.rs"),
+        ];
+        let changes = [
+            change(ChangeStatus::Renamed, "src/b/new_user.rs", Some("src/b/old_user.rs")),
+            change(ChangeStatus::Deleted, "src/lib/also_gone.rs", None),
+            change(ChangeStatus::Deleted, "src/lib/gone.rs", None),
+            change(ChangeStatus::Renamed, "src/lib/new.rs", Some("src/lib/old.rs")),
+        ];
+        let affected: Vec<(String, u32)> = affected_files(&base, &head, &changes).into_iter().collect();
+        let expected = [
+            ("src/a/direct.rs", 1),
+            ("src/a/far.rs", 2),
+            ("src/b/new_user.rs", 0),
+            ("src/b/stale.rs", 1),
+            ("src/lib/new.rs", 0),
+        ];
+        assert_eq!(affected, expected.map(|(file, distance)| (file.to_string(), distance)));
     }
 
     #[test]

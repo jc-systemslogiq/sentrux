@@ -356,6 +356,36 @@ fn review_handles_deleted_and_changed_tests() {
     assert_eq!(report["untested_changed_files"], serde_json::json!([]));
 }
 
+#[test]
+fn review_finds_dependents_of_deleted_and_renamed_files() {
+    let repo = shop("gone");
+    let radius = |report: &Value, list: &str| -> Vec<(String, u64)> {
+        let files = report["blast_radius"][list].as_array().unwrap();
+        files
+            .iter()
+            .map(|f| (f["file"].as_str().unwrap().to_string(), f["distance"].as_u64().unwrap()))
+            .collect()
+    };
+    let sources = [("src/orders/service.ts", 1), ("src/api/routes.ts", 2), ("src/server/start.ts", 3)]
+        .map(|(file, distance)| (file.to_string(), distance));
+    let tests = [("tests/orders.test.ts".to_string(), 2)];
+
+    // Nothing else changes, so the import in the service is broken.
+    repo.git(&["mv", "src/db/pool.ts", "src/db/connections.ts"]);
+    repo.commit("rename", &[]);
+    let renamed = repo.json(&["review", "HEAD~1..HEAD"]);
+    assert_eq!(column(&renamed["changed_files"], "status"), ["renamed"]);
+    assert_eq!(radius(&renamed, "affected_sources"), sources);
+    assert_eq!(radius(&renamed, "affected_tests"), tests);
+
+    repo.git(&["checkout", "-q", "HEAD~1"]);
+    fs::remove_file(repo.dir.join("src/db/pool.ts")).unwrap();
+    let deleted = repo.json(&["review", "HEAD"]);
+    assert_eq!(column(&deleted["changed_files"], "status"), ["deleted"]);
+    assert_eq!(radius(&deleted, "affected_sources"), sources);
+    assert_eq!(radius(&deleted, "affected_tests"), tests);
+}
+
 // ---------------------------------------------------------------------------
 // Companions
 // ---------------------------------------------------------------------------
@@ -408,6 +438,38 @@ fn review_works_without_a_useful_history() {
     assert!(co_change["notice"].as_str().unwrap().contains("shallow"));
 }
 
+#[test]
+fn the_oldest_commit_of_a_shallow_clone_is_no_change() {
+    let repo = shop("shallow-source");
+    let pair = ["src/orders/service.ts", "docs/orders.md"];
+    repo.append("src/orders/service.ts", &nested("check", 3));
+    repo.append("src/billing/tax.ts", &nested("rate", 5));
+    repo.commit("logic", &[]);
+    repo.touch(4, &pair);
+    repo.touch(1, &["src/orders/service.ts"]);
+    let clone = TempRepo::new("shallow-boundary");
+    let url = format!("file://{}", repo.dir.display());
+    // The reviewed commit, two edits of the pair, and the boundary.
+    clone.git(&["clone", "-q", "--depth", "4", &url, "."]);
+
+    let git = &clone.json(&["debt", ".", "--with-git"])["git"];
+    assert_eq!(git["commits_analyzed"], 3);
+    // The boundary would add `tax.ts` and a fourth commit to the service.
+    assert_eq!(column(&git["refactoring_queue"], "file"), ["src/orders/service.ts"]);
+    assert_eq!(git["refactoring_queue"][0]["commits"], 3);
+    assert!(git["notice"].as_str().unwrap().contains("shallow"));
+    let text = clone.text(&["debt", ".", "--with-git"]);
+    assert!(text.contains("Note: this is a shallow clone"), "{text}");
+
+    // With the boundary, the pair would have the three common commits it needs.
+    let co_change = &clone.json(&["review", "HEAD~1..HEAD"])["co_change"];
+    assert_eq!(co_change["commits_analyzed"], 2);
+    assert_eq!(co_change["companions"], serde_json::json!([]));
+
+    let git = &repo.json(&["debt", ".", "--with-git"])["git"];
+    assert!(git.get("notice").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Branch contention
 // ---------------------------------------------------------------------------
@@ -451,6 +513,27 @@ fn review_maps_files_and_modules_that_branches_share() {
     let text = repo.text(&args);
     assert!(text.contains("Files changed by several branches (1):\n  - src/orders/service.ts: topic ("), "{text}");
     assert!(text.contains("  - src/orders [2 files]: topic ("), "{text}");
+}
+
+#[test]
+fn review_counts_two_names_of_a_branch_once() {
+    let repo = branched("contention-alias");
+    let args = ["review", "main..topic", "--branches", "export,refs/heads/export,refs/heads/topic"];
+    let contention = &repo.json(&args)["contention"];
+    let refs = column(&contention["refs"], "name");
+    assert_eq!(refs[1..], ["export"]);
+    assert_eq!(contention["files"], serde_json::json!([]));
+    assert_eq!(column(&contention["modules"], "module"), ["src/orders"]);
+    assert_eq!(contention["modules"][0]["refs"], serde_json::json!(refs));
+    let notices: Vec<&str> =
+        contention["notices"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    assert_eq!(
+        notices,
+        [
+            "refs/heads/export is the same commit as export and is left out",
+            "refs/heads/topic is the reviewed commit itself and is left out",
+        ]
+    );
 }
 
 #[test]

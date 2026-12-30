@@ -49,11 +49,11 @@ The history starts at the checked-out commit and goes back 90 days, or as many a
 - `hidden_coupling` lists pairs of source files in different modules that changed together in at least 3 commits, although neither imports the other at run time. `coupling_strength` is the share of the commits to either file that changed both.
 - `untested_high_risk` ranks source files that no test imports by `risk_score = max_complexity * (fan_in + 1)`, with the cyclomatic complexity.
 
-`--limit` cuts each list; the `_total` fields count all entries. Tests inside a source file, such as a Rust `mod tests` block, are not seen, so such a file can appear as untested. Outside a git repository, `--with-git` fails with exit code 1.
+`--limit` cuts each list; the `_total` fields count all entries. Tests inside a source file, such as a Rust `mod tests` block, are not seen, so such a file can appear as untested. In a shallow clone, `notice` says that older changes are missing. Outside a git repository, `--with-git` fails with exit code 1.
 
 ## Reviewing a Change
 
-`sentrux review` shows what a reviewer should know about a change. It reads the repository only and changes neither the working tree nor the index.
+`sentrux review` shows what a reviewer should know about a change. It changes neither the working tree nor the index. In a partial clone, it first fetches the missing file contents of the two versions, in one request with a time limit, as `sentrux compare` does.
 
 ```bash
 sentrux review main..feature/search        # two refs
@@ -67,9 +67,9 @@ The sections, with their names in JSON:
 
 - **The result of `sentrux compare`** (`compare`), with the same findings and the same verdict; `passed` repeats the verdict. `changed_files` lists all files that git reports as added, modified, deleted or renamed.
 - **New imports across modules** (`cross_module_edges`): runtime imports between two modules that the base does not have. Renaming a file does not make its imports new. `violations` lists the layer and boundary rules that an import breaks, and `in_cycle` says that it is part of an import cycle.
-- **Affected files** (`blast_radius`): everything that imports a changed file at run time, directly or through other files, the nearest first. `affected_tests` are the tests to run, including changed ones; `affected_sources` are the other files.
+- **Affected files** (`blast_radius`): everything that imports a changed file at run time, directly or through other files, the nearest first. For a deleted or renamed file, this includes files that still import the old path. `affected_tests` are the tests to run, including changed ones; `affected_sources` are the other files.
 - **Untested changes** (`untested_changed_files`): changed source files that no test imports, directly or through other files. Type-only imports count here, and tests inside a source file are not seen.
-- **Forgotten files** (`co_change`): unchanged files that usually change together with a changed one. `confidence` is the share of the commits to `changes_with` that also changed the file. The evidence is the history of `--lookback-days` days (90 by default) before the base commit, with at least 3 common commits. With a short or shallow history the list is empty.
+- **Forgotten files** (`co_change`): unchanged files that usually change together with a changed one. `confidence` is the share of the commits to `changes_with` that also changed the file. The evidence is the history of `--lookback-days` days (90 by default) before the base commit, with at least 3 common commits. With a short history the list can be empty; `notice` says when the clone is shallow.
 - **Contention** (`contention`), only with `--branches`: files and modules that more than one of the named branches changes, with the reviewed version as one of them. Each branch counts with its changes since the commit that it has in common with the base. Branch names are separated by commas, or the flag is repeated.
 
 `--limit` (20 by default) cuts the affected files and the forgotten files; `_total` fields count all entries. In the text output it applies to every section except the one from `compare`. `--tracked-only` leaves untracked files out.

@@ -48,9 +48,20 @@ pub struct ContentionReport {
 pub(super) struct Branch<'repo> {
     name: String,
     commit: Commit<'repo>,
+    /// Later names of the same commit.
+    aliases: Vec<String>,
 }
 
-/// Look up the named branches, or return `None` if there are no names.
+impl Branch<'_> {
+    fn add_alias(&mut self, name: &str) {
+        if self.name != name && !self.aliases.iter().any(|alias| alias == name) {
+            self.aliases.push(name.to_string());
+        }
+    }
+}
+
+/// Look up the named branches, or return `None` if there are no names. Names of the
+/// same commit are one branch, which would otherwise contend with itself.
 pub(super) fn resolve_branches<'repo>(
     repo: &'repo Repository,
     targets: &ResolvedGitTargets<'_>,
@@ -58,14 +69,14 @@ pub(super) fn resolve_branches<'repo>(
 ) -> Result<Option<Vec<Branch<'repo>>>, String> {
     let mut branches: Vec<Branch<'repo>> = Vec::new();
     for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
-        if branches.iter().any(|known| known.name == name) {
-            continue;
-        }
         let commit = repo
             .revparse_single(name)
             .and_then(|object| object.peel_to_commit())
             .map_err(|e| format!("cannot resolve branch '{name}': {e}"))?;
-        branches.push(Branch { name: name.to_string(), commit });
+        match branches.iter_mut().find(|known| known.commit.id() == commit.id()) {
+            Some(known) => known.add_alias(name),
+            None => branches.push(Branch { name: name.to_string(), commit, aliases: Vec::new() }),
+        }
     }
     if branches.is_empty() {
         return if names.is_empty() { Ok(None) } else { Err("--branches names no branch".into()) };
@@ -92,19 +103,20 @@ pub(super) fn find_contention(
     let reviewed = targets.head_label.clone();
     let paths = touched(&reviewed, targets.head_commit.as_ref(), targets.head_full_tree.as_ref())?;
     let mut sides = vec![(reviewed, paths)];
-    let mut same_commit = Vec::new();
-    for Branch { name, commit } in branches {
+    let mut left_out = Vec::new();
+    for Branch { name, commit, aliases } in branches {
+        left_out.extend(
+            aliases.iter().map(|alias| format!("{alias} is the same commit as {name} and is left out")),
+        );
         if targets.head_commit.as_ref().is_some_and(|head| head.id() == commit.id()) {
-            same_commit.push(name);
+            left_out.push(format!("{name} is the reviewed commit itself and is left out"));
             continue;
         }
         let tree = commit.tree().map_err(|e| format!("failed to read the tree of '{name}': {e}"))?;
         let paths = touched(&name, Some(&commit), Some(&tree))?;
         sides.push((name, paths));
     }
-    notices.extend(
-        same_commit.iter().map(|name| format!("{name} is the reviewed commit itself and is left out")),
-    );
+    notices.extend(left_out);
     Ok(ContentionReport { notices, ..overlap(&sides) })
 }
 
