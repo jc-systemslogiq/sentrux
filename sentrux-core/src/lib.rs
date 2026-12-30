@@ -32,4 +32,5 @@ pub mod layout;
 pub mod license;
 pub mod metrics;
 pub mod pro_registry;
+#[cfg(feature = "gui")]
 pub mod renderer;

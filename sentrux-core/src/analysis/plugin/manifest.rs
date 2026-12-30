@@ -79,8 +79,13 @@ impl PluginManifest {
         let path = plugin_dir.join("plugin.toml");
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        toml::from_str(&content)
+        Self::parse(&content)
             .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))
+    }
+
+    /// Parse the contents of a plugin.toml.
+    pub fn parse(content: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(content)
     }
 
     /// Get the expected grammar filename for the current platform.

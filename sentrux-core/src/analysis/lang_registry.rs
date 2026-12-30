@@ -1,8 +1,11 @@
 //! Language registry — maps file extensions to tree-sitter grammars and queries.
 //!
-//! All languages are loaded as runtime plugins from ~/.sentrux/plugins/.
-//! No grammars are compiled into the binary. This keeps the binary small (~5MB)
-//! and allows anyone to add language support without recompilation.
+//! By default all languages are loaded as runtime plugins from ~/.sentrux/plugins/ and no
+//! grammars are compiled into the binary. This keeps the binary small (~5MB) and allows
+//! anyone to add language support without recompilation.
+//!
+//! With the `bundled-grammars` feature the core languages are compiled in. Plugins still
+//! add further languages and can replace a bundled one.
 
 use crate::analysis::plugin::profile::{LanguageProfile, DEFAULT_PROFILE};
 use std::collections::{HashMap, HashSet};
@@ -309,7 +312,9 @@ impl LangRegistry {
             .and_then(|q| q.get("capabilities"))
             .and_then(|v| v.as_array())
         {
-            Some(caps) if caps.is_empty() => {
+            // A broken override must not turn a bundled language into a display-only one:
+            // its files would then be left out of the coverage check.
+            Some(caps) if caps.is_empty() && !crate::analysis::plugin::is_bundled(&name) => {
                 self.display_only_langs.insert(name.clone());
                 self.analyzable_langs.remove(&name);
             }

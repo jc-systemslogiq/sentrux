@@ -14,6 +14,7 @@ mod tests {
     // kotlin: temporarily removed — tree-sitter-kotlin incompatible with tree-sitter 0.25
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_scala() {
         let code = br#"
 import scala.collection.mutable
@@ -45,6 +46,7 @@ trait Printable {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_html() {
         // Realistic HTML with many attributes -- test that real imports survive noise
         let code = br#"
@@ -74,6 +76,7 @@ trait Printable {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_css() {
         let code = br#"
 @import url("reset.css");
@@ -182,6 +185,7 @@ struct StreetPlaceDemoApp: App {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_lua() {
         let code = br#"
 function greet(name)
@@ -213,6 +217,7 @@ print(helper())
     // ---- Oracle tests: new Phase 5 languages ----
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_elixir() {
         let code = br#"
 defmodule MyApp.Greeter do
@@ -232,6 +237,7 @@ end
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn elixir_single_alias_imports() {
         let code = br#"
 alias Acme.Shared.V1
@@ -249,6 +255,7 @@ require Logger
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn elixir_multi_alias_imports() {
         // PR #14 issue: multi-alias must expand prefix + each name
         let code = br#"
@@ -267,6 +274,7 @@ alias Acme.Inventory.Domain.{Product, ProductNotFoundError, InsufficientStockErr
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_haskell() {
         let code = br#"
 module Main where
@@ -296,6 +304,7 @@ main = putStrLn (greet "World")
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_zig() {
         let code = br#"
 const std = @import("std");
@@ -321,6 +330,7 @@ test "addition" {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_r() {
         let code = br#"
 library(ggplot2)
@@ -510,6 +520,7 @@ class Bar:
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn gdscript_preload_imports() {
         let code = br#"
 const Utils = preload("res://scripts/utils.gd")

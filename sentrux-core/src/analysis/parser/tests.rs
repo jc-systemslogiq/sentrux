@@ -193,6 +193,7 @@ fn main() {}
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_go() {
         let code = br#"
 package main
@@ -225,6 +226,7 @@ func main() {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn go_grouped_imports_extracted() {
         let code = br#"
 package main
@@ -253,6 +255,7 @@ func main() {}
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn go_aliased_imports_only_extract_paths() {
         let code = br#"
 package main
@@ -279,6 +282,7 @@ func main() {}
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_java() {
         let code = br#"
 import java.util.List;
@@ -307,6 +311,7 @@ public class App {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_c() {
         let code = br#"
 #include <stdio.h>
@@ -338,6 +343,7 @@ int main() {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_cpp() {
         let code = br#"
 #include <iostream>
@@ -365,6 +371,7 @@ int main() {
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_csharp() {
         let code = br#"
 using System;
@@ -657,6 +664,7 @@ class Worker:
     }
 
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn lua_table_with_two_methods_keeps_both() {
         let lua_code = b"local M = {\n  first = function() return 1 end,\n  second = function() return 2 end,\n}\n";
         let lua_sa = parse_bytes(lua_code, "lua").expect("lua parse failed");

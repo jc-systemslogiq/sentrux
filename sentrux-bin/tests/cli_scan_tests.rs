@@ -34,6 +34,23 @@ fn run_sentrux(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
     cmd.output().expect("failed to execute sentrux binary")
 }
 
+/// Copy the host's installed rust grammar into `plugins_dir`. Builds with bundled grammars
+/// already have it.
+fn install_rust_grammar(plugins_dir: &Path) {
+    if sentrux_core::analysis::plugin::HAS_BUNDLED_GRAMMARS {
+        return;
+    }
+    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
+    let src = sentrux_core::analysis::plugin::plugins_dir()
+        .expect("plugins_dir must resolve on test host")
+        .join("rust/grammars")
+        .join(grammar_file);
+    assert!(src.is_file(), "rust grammar binary must be installed at {}", src.display());
+    let dst = plugins_dir.join("rust/grammars");
+    fs::create_dir_all(&dst).unwrap();
+    fs::copy(&src, dst.join(grammar_file)).unwrap();
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
@@ -92,8 +109,9 @@ fn missing_grammar_fails_closed_across_commands_and_never_calls_curl() {
         r#"{"quality_signal":1.0,"coupling":0.0,"cycles":0,"god_files":0,"hotspot_count":0,"max_depth":0}"#,
     )
     .unwrap();
-    fs::write(repo.join("src/a.ts"), "export function a() { return 1; }\n").unwrap();
-    fs::write(repo.join("src/b.ts"), "import { a } from './a';\nexport const b = a();\n").unwrap();
+    // Go is never compiled into the binary, so its grammar is missing in every build.
+    fs::write(repo.join("src/a.go"), "package src\n\nfunc A() int { return 1 }\n").unwrap();
+    fs::write(repo.join("src/b.go"), "package src\n\nvar b = A()\n").unwrap();
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let new_path = format!("{}:{}", fake_bin.display(), orig_path);
@@ -110,20 +128,20 @@ fn missing_grammar_fails_closed_across_commands_and_never_calls_curl() {
         &["gate", "--save", &repo_str],
         &["debt", "--format", "json", &repo_str],
         &["diagnostics", "--format", "json", &repo_str],
-        &["file-detail", "--format", "json", &repo_str, "src/a.ts"],
-        &["what-if", "--format", "json", "--remove-file", "src/a.ts", &repo_str],
+        &["file-detail", "--format", "json", &repo_str, "src/a.go"],
+        &["what-if", "--format", "json", "--remove-file", "src/a.go", &repo_str],
     ];
 
     for args in cases {
         let out = run_sentrux(args, &env);
         assert!(
             !out.status.success(),
-            "command {:?} must fail when typescript grammar is missing; stdout={}",
+            "command {:?} must fail when the go grammar is missing; stdout={}",
             args,
             String::from_utf8_lossy(&out.stdout)
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("typescript"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("- go: "), "{:?} stderr: {stderr}", args);
         assert!(stderr.contains("2 files"), "{:?} stderr: {stderr}", args);
         assert!(
             stderr.contains(&plugins_str),
@@ -373,41 +391,25 @@ fn cli_tracked_only_toggles_untracked_git_files() {
 
 #[test]
 fn excluding_missing_grammar_files_in_sentrux_exclude_allows_scan_to_pass() {
-    let real_plugins = sentrux_core::analysis::plugin::plugins_dir()
-        .expect("plugins_dir must resolve on test host");
-    let rust_plugin_src = real_plugins.join("rust");
-    let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
-    assert!(
-        rust_plugin_src.join("grammars").join(grammar_file).is_file(),
-        "rust grammar binary must be installed at {}",
-        rust_plugin_src.join("grammars").join(grammar_file).display()
-    );
-
-    // Build an isolated plugins directory containing ONLY the rust grammar (no typescript).
+    // Build an isolated plugins directory containing ONLY the rust grammar (no go).
     let partial_plugins = unique_dir("partial_plugins");
-    let rust_grammars_dst = partial_plugins.join("rust").join("grammars");
-    fs::create_dir_all(&rust_grammars_dst).unwrap();
-    fs::copy(
-        rust_plugin_src.join("grammars").join(grammar_file),
-        rust_grammars_dst.join(grammar_file),
-    )
-    .unwrap();
+    install_rust_grammar(&partial_plugins);
 
     let repo = unique_dir("exclude_escape_hatch");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::create_dir_all(repo.join("extra")).unwrap();
     fs::write(repo.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
-    fs::write(repo.join("extra/widget.ts"), "export const w = 2;\n").unwrap();
+    fs::write(repo.join("extra/widget.go"), "package extra\n").unwrap();
 
     let repo_str = repo.to_string_lossy().to_string();
     let plugins_str = partial_plugins.to_string_lossy().to_string();
     let env = [("SENTRUX_PLUGINS_DIR", plugins_str.as_str())];
 
-    // Before excluding extra/: fails because typescript grammar is missing.
+    // Before excluding extra/: fails because the go grammar is missing.
     let before = run_sentrux(&["debt", "--format", "json", &repo_str], &env);
     assert!(!before.status.success());
     let before_err = String::from_utf8_lossy(&before.stderr);
-    assert!(before_err.contains("typescript"), "{before_err}");
+    assert!(before_err.contains("- go: "), "{before_err}");
     assert!(before_err.contains("1 file"), "{before_err}");
 
     // Exclude extra/ in .sentrux/exclude: now only rust files remain and scan passes.
@@ -475,8 +477,8 @@ fn advisory_text_commands_warn_and_output_while_gates_and_json_fail_closed() {
     let empty_plugins = unique_dir("advisory_empty_plugins");
 
     fs::create_dir_all(repo.join("src")).unwrap();
-    fs::write(repo.join("src/a.ts"), "import { b } from './b';\nexport const a = b;\n").unwrap();
-    fs::write(repo.join("src/b.ts"), "export const b = 1;\n").unwrap();
+    fs::write(repo.join("src/a.go"), "package src\n\nvar a = B\n").unwrap();
+    fs::write(repo.join("src/b.go"), "package src\n\nvar B = 1\n").unwrap();
 
     let plugins_str = empty_plugins.to_string_lossy().to_string();
     let repo_str = repo.to_string_lossy().to_string();
@@ -485,8 +487,8 @@ fn advisory_text_commands_warn_and_output_while_gates_and_json_fail_closed() {
     let text_cases: &[(&[&str], &str)] = &[
         (&["debt", &repo_str], "sentrux debt"),
         (&["diagnostics", &repo_str], "sentrux diagnostics"),
-        (&["file-detail", &repo_str, "src/a.ts"], "sentrux file-detail"),
-        (&["what-if", "--remove-file", "src/a.ts", &repo_str], "sentrux what-if"),
+        (&["file-detail", &repo_str, "src/a.go"], "sentrux file-detail"),
+        (&["what-if", "--remove-file", "src/a.go", &repo_str], "sentrux what-if"),
         (&["--unresolved-internal", &repo_str], "Unresolved internal imports"),
     ];
 
@@ -508,7 +510,7 @@ fn advisory_text_commands_warn_and_output_while_gates_and_json_fail_closed() {
         );
         assert!(stdout.contains("Coverage:"), "{:?} stdout: {stdout}", args);
         assert!(stderr.contains("Warning:"), "{:?} stderr: {stderr}", args);
-        assert!(stderr.contains("typescript"), "{:?} stderr: {stderr}", args);
+        assert!(stderr.contains("- go: "), "{:?} stderr: {stderr}", args);
     }
 
     let _ = fs::remove_dir_all(&repo);
@@ -517,23 +519,10 @@ fn advisory_text_commands_warn_and_output_while_gates_and_json_fail_closed() {
 
 #[test]
 fn custom_plugin_with_failed_grammar_still_fails_scan() {
-    let real_plugins = sentrux_core::analysis::plugin::plugins_dir()
-        .expect("plugins_dir must resolve on test host");
-    let rust_plugin_src = real_plugins.join("rust");
     let grammar_file = sentrux_core::analysis::plugin::manifest::PluginManifest::grammar_filename();
-    assert!(
-        rust_plugin_src.join("grammars").join(grammar_file).is_file(),
-        "rust grammar binary must be installed"
-    );
-
     let custom_plugins = unique_dir("custom_failed_plugins");
-    // Copy a working rust grammar so the repo has at least one parsed language too.
-    fs::create_dir_all(custom_plugins.join("rust/grammars")).unwrap();
-    fs::copy(
-        rust_plugin_src.join("grammars").join(grammar_file),
-        custom_plugins.join("rust/grammars").join(grammar_file),
-    )
-    .unwrap();
+    // A working rust grammar so the repo has at least one parsed language too.
+    install_rust_grammar(&custom_plugins);
 
     // Install a custom plugin whose grammar file is corrupt and fails to load.
     let toy_dir = custom_plugins.join("toyscript");
@@ -942,9 +931,11 @@ fn startup_plugin_sync_continues_after_write_error_while_explicit_sync_collects_
         "startup sync must not fail command on a single plugin write error: stderr={}",
         String::from_utf8_lossy(&list_out.stderr)
     );
-    assert!(
+    assert_eq!(
         startup_plugins.join("typescript/plugin.toml").is_file(),
-        "startup sync must continue syncing subsequent plugins after a write error"
+        !sentrux_core::analysis::plugin::HAS_BUNDLED_GRAMMARS,
+        "startup sync must continue syncing subsequent plugins after a write error, \
+         and must write nothing in builds with bundled grammars"
     );
 
     // 2. Explicit `plugin sync`: block two plugins (`bash` and `rust`).
@@ -973,6 +964,8 @@ fn startup_plugin_sync_continues_after_write_error_while_explicit_sync_collects_
     let _ = fs::remove_dir_all(&base);
 }
 
+// Builds with bundled grammars always have tsx; cli_bundled_grammars.rs covers them.
+#[cfg(not(feature = "bundled-grammars"))]
 #[test]
 fn missing_tsx_grammar_reports_clear_error_even_with_ts_and_js_grammars_loaded() {
     let base = unique_dir("missing_tsx_grammar");

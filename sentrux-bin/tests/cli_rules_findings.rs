@@ -646,19 +646,24 @@ fn check_json_prints_report_with_coverage_and_exits_nonzero_when_coverage_fails(
     );
 
     // 3. Missing grammar also prints full JSON (including coverage) and exits non-zero.
+    // Go is never compiled into the binary, so its grammar is missing in every build.
+    let mg_repo = TempRepo::new("check-json-missing-grammar");
+    mg_repo.write("src/a.go", "package src\n");
+    mg_repo.write(".sentrux/rules.toml", "[constraints]\nmax_cycles = 0\n");
+    mg_repo.init_git();
     let empty_plugins = TempRepo::new("check-json-empty-plugins");
     let mg_out = Command::new(sentrux_bin())
-        .args(["check", ok_repo.path().to_str().unwrap(), "--format", "json"])
+        .args(["check", mg_repo.path().to_str().unwrap(), "--format", "json"])
         .env("SENTRUX_PLUGINS_DIR", empty_plugins.path())
         .output()
         .expect("failed to run sentrux");
     assert_eq!(mg_out.status.code(), Some(1), "missing grammar must fail check --format json");
     let mg_stderr = String::from_utf8_lossy(&mg_out.stderr);
-    assert!(mg_stderr.contains("typescript"), "stderr: {mg_stderr}");
+    assert!(mg_stderr.contains("- go: "), "stderr: {mg_stderr}");
     assert!(!mg_stderr.contains("Warning:"), "must not duplicate warning on stderr: {mg_stderr}");
     let mg_json: Value = serde_json::from_slice(&mg_out.stdout)
         .expect("check --format json must still emit valid JSON on missing grammar");
     assert_eq!(mg_json["schema_version"], sentrux_core::REPORT_SCHEMA_VERSION);
     assert_eq!(mg_json["passed"], false);
-    assert_eq!(mg_json["coverage"]["missing_grammars"][0]["language"], "typescript");
+    assert_eq!(mg_json["coverage"]["missing_grammars"][0]["language"], "go");
 }

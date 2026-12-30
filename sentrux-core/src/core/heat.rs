@@ -4,6 +4,7 @@
 //! exponentially over time. Used for the Heat color mode, ripple animations,
 //! and the activity trail display. All timing is based on `Instant` (monotonic).
 
+#[cfg(feature = "gui")]
 use egui::Color32;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -176,6 +177,7 @@ impl HeatTracker {
 /// saturating at t=0.5. Previously heat values > 2.5 all mapped to nearly
 /// the same red, compressing half the color space into identical output.
 /// New stops: blue(0) → orange(0.33) → yellow(0.66) → red(1.0). [ref:93cf32d4]
+#[cfg(feature = "gui")]
 pub fn heat_color(heat: f64) -> Color32 {
     let t = (heat / MAX_HEAT).clamp(0.0, 1.0) as f32;
     if t < 0.33 {
@@ -203,6 +205,7 @@ pub fn heat_color(heat: f64) -> Color32 {
 }
 
 /// Ripple glow color with alpha based on ripple progress (fades out).
+#[cfg(feature = "gui")]
 pub fn ripple_color(progress: f64) -> Color32 {
     let alpha = ((1.0 - progress) * 180.0) as u8;
     Color32::from_rgba_unmultiplied(255, 200, 80, alpha)

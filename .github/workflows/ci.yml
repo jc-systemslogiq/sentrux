@@ -75,3 +75,31 @@ jobs:
 
       - name: Build release
         run: cargo build --release
+
+  headless:
+    # No GUI packages are installed: this build must not need them.
+    runs-on: ubuntu-latest
+    env:
+      # Does not exist: the bundled grammars must be enough.
+      SENTRUX_PLUGINS_DIR: ${{ github.workspace }}/no-plugins
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-headless-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build release
+        run: cargo build --release --no-default-features --features bundled-grammars
+
+      - name: Test
+        run: cargo test --no-default-features --features bundled-grammars
