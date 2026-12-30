@@ -78,19 +78,21 @@ fn emit_git_path_hint(git_rel: &str) {
     }
 }
 
-/// Compile the vendored Vue grammar. The other bundled grammars come from crates that
-/// build themselves.
+/// Compile the vendored SCSS and Vue grammars. The other bundled grammars come from crates
+/// that build themselves.
 #[cfg(feature = "bundled-grammars")]
 fn compile_vendored_grammars() {
-    let src = Path::new("vendor/tree-sitter-vue/src");
-    println!("cargo:rerun-if-changed={}", src.display());
-    cc::Build::new()
-        .std("c11")
-        .include(src)
-        .file(src.join("parser.c"))
-        .file(src.join("scanner.c"))
-        .warnings(false)
-        .compile("tree-sitter-vue");
+    for name in ["tree-sitter-scss", "tree-sitter-vue"] {
+        let src = Path::new("vendor").join(name).join("src");
+        println!("cargo:rerun-if-changed={}", src.display());
+        cc::Build::new()
+            .std("c11")
+            .include(&src)
+            .file(src.join("parser.c"))
+            .file(src.join("scanner.c"))
+            .warnings(false)
+            .compile(name);
+    }
 }
 
 fn main() {

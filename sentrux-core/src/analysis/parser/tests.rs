@@ -282,7 +282,6 @@ func main() {}
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_java() {
         let code = br#"
 import java.util.List;
@@ -311,7 +310,6 @@ public class App {
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_c() {
         let code = br#"
 #include <stdio.h>
@@ -664,7 +662,6 @@ class Worker:
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn lua_table_with_two_methods_keeps_both() {
         let lua_code = b"local M = {\n  first = function() return 1 end,\n  second = function() return 2 end,\n}\n";
         let lua_sa = parse_bytes(lua_code, "lua").expect("lua parse failed");

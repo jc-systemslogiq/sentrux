@@ -37,10 +37,17 @@ base64 = "0.22"
 
 # Statically linked grammars (feature `bundled-grammars`). Versions are exact because
 # plugins/<lang>/queries/tags.scm depends on the node names of each grammar release.
-# Vue has no usable crates.io release, so build.rs compiles vendor/tree-sitter-vue.
+# SCSS and Vue have no usable crates.io release, so build.rs compiles
+# vendor/tree-sitter-scss and vendor/tree-sitter-vue.
 tree-sitter-language = { version = "0.1", optional = true }
 tree-sitter-bash = { version = "=0.25.1", optional = true }
+tree-sitter-c = { version = "=0.24.2", optional = true }
+tree-sitter-css = { version = "=0.25.0", optional = true }
+tree-sitter-html = { version = "=0.23.2", optional = true }
+tree-sitter-java = { version = "=0.23.5", optional = true }
 tree-sitter-javascript = { version = "=0.25.0", optional = true }
+tree-sitter-lua = { version = "=0.5.0", optional = true }
+tree-sitter-powershell = { version = "=0.26.6", optional = true }
 tree-sitter-python = { version = "=0.25.0", optional = true }
 tree-sitter-rust = { version = "=0.24.2", optional = true }
 tree-sitter-swift = { version = "=0.7.1", optional = true }
@@ -53,13 +60,19 @@ cc = { version = "1", optional = true }
 default = ["gui"]
 # Desktop visualizer. Disable default features for a CLI/MCP-only build.
 gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:notify", "dep:notify-debouncer-mini"]
-# Compile the core language grammars into the binary: bash, javascript, python, rust,
-# swift, tsx, typescript, vue.
+# Compile these language grammars into the binary: bash, c, css, html, java, javascript,
+# lua, powershell, python, rust, scss, swift, tsx, typescript, vue.
 bundled-grammars = [
     "dep:cc",
     "dep:tree-sitter-language",
     "dep:tree-sitter-bash",
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-css",
+    "dep:tree-sitter-html",
+    "dep:tree-sitter-java",
     "dep:tree-sitter-javascript",
+    "dep:tree-sitter-lua",
+    "dep:tree-sitter-powershell",
     "dep:tree-sitter-python",
     "dep:tree-sitter-rust",
     "dep:tree-sitter-swift",
