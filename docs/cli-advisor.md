@@ -12,7 +12,9 @@ sentrux file-detail . path/to/file.ts --format json
 sentrux what-if . --remove-file path/to/file.ts --format json
 sentrux what-if . --remove-edge from.ts:to.ts --format json
 sentrux what-if . --move-file old/path.ts:new/path.ts --format json
+sentrux what-if . --add-edge from.ts:to.ts --format json
 sentrux what-if . --break-cycle a.ts,b.ts,c.ts --format json
+sentrux what-if . --cut-cycles --format json
 sentrux gate --save .
 sentrux gate .
 ```
@@ -33,11 +35,22 @@ sentrux gate .
 - `complex_function`: high cyclomatic complexity; split decisions from IO and state changes.
 - `long_function`: large function body; extract cohesive helpers after adding tests.
 
+## Modules and Depth
+
+A module is a directory up to two levels below the source directory, for example `src/features/orders`. In a monorepo the depth counts from the source directory of each package, so `web/src/features/orders` and `web/src/features/users` are two modules. Files directly in a source directory are a module each.
+
+The depth is the length of the longest dependency chain, with every import cycle counted as one step. `check` and `diagnostics` print that chain as the critical path; the JSON reports have it in `summary.max_depth_path`.
+
 ## What-If Semantics
 
-`sentrux what-if` exits 0 when the simulation runs successfully. It does not fail merely because the proposed change is neutral or worse. Inspect the JSON `improved`, `score_before`, and `score_after` fields before deciding whether to edit.
+`sentrux what-if` exits 0 when the simulation runs successfully. It does not fail merely because the proposed change is neutral or worse. Inspect the JSON `improved` field and the `_before` and `_after` pairs before deciding whether to edit: `score`, `max_level`, `max_blast`, `cycles`, `coupling`, `cross_module_edges` and `boundary_violations`. `improved` is true if something gets better and nothing gets worse.
 
-The `--remove-edge` and `--move-file` flags use `left:right` pairs and are intended for repo-relative Unix-style paths. Paths containing literal `:` are not supported by this first CLI version.
+- With a `.sentrux/rules.toml`, the layer and boundary rules are checked before and after. `added_boundary_violations` and `resolved_boundary_violations` list the difference. Without one, the violation counts are `null`.
+- `--move-file` keeps the imports of the file and changes its module. The old path must be a scanned file and the new path must not exist.
+- `--break-cycle` removes one import from a cycle among the named files. `--cut-cycles` removes a small set of imports that together break every runtime cycle. `cut_edges` lists what was removed.
+- `warnings` says why an action may not do what you meant, such as an import that does not exist.
+
+The `--remove-edge`, `--add-edge` and `--move-file` flags use `left:right` pairs and are intended for repo-relative Unix-style paths. Paths containing literal `:` are not supported by this first CLI version.
 
 ## Repo Setup
 
@@ -49,6 +62,6 @@ To accept a worse result on purpose, say so in the message of a commit in the co
 Sentrux-Accept: src/report.ts::renderRow because the split comes with the new table next week
 ```
 
-Copy the target from the report: `file::function` for a function, or the file for a god file or an import cycle. A long line may continue on lines that start with a space. The report lists what was accepted, with the commit and the reason, so a reviewer sees it. An entry without a reason, or one that matches no failure, is reported and has no effect. Boundary and layer rules cannot be accepted this way; change `rules.toml` instead. A squash merge must keep the line if a later check compares the squashed commit.
+Copy the target from the report: `file::function` for a function, or the file for a god file or an import cycle. A long line may continue on lines that start with a space, and a long target may break after `/` or `::`. The report lists what was accepted, with the commit and the reason, so a reviewer sees it. An entry without a reason, or one that matches no failure, is reported and has no effect. Boundary and layer rules cannot be accepted this way; change `rules.toml` instead. Removing `.sentrux/rules.toml` fails the comparison and cannot be accepted either. A squash merge must keep the line if a later check compares the squashed commit.
 
  Use `.sentrux/rules.toml` for boundaries and baseline-oriented thresholds. Keep `sentrux gate` strict for regressions and keep `sentrux debt` advisory so existing debt remains visible without blocking every build.

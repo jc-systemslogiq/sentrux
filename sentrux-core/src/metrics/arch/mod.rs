@@ -24,8 +24,8 @@ mod tests2;
 
 // Re-export graph algorithms for backward compatibility.
 pub use self::graph::{
-    compute_attack_surface, compute_blast_radius, compute_levels, find_upward_violations,
-    UpwardViolation,
+    compute_attack_surface, compute_blast_radius, compute_critical_path, compute_levels,
+    find_upward_violations, UpwardViolation,
 };
 pub(crate) use self::graph::{
     compute_levels_with_sccs, compute_sccs, find_upward_violations_with_sccs,

@@ -4,7 +4,7 @@
 use super::{canon_path, ComparedFinding, FindingStatus};
 use crate::metrics::advisor::{Finding, FindingKind};
 use crate::metrics::rules::Severity;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Strip `#<digits>` ordinal suffixes produced for sibling anonymous callbacks
 /// (e.g. `Main > useEffect#2` -> `Main > useEffect`,
@@ -60,6 +60,11 @@ pub(super) fn build_complexity_index(findings: &[Finding]) -> ComplexityMap {
     }
     map
 }
+
+/// Whether a pair with this status fails the comparison.
+type IsFailing<'f> = &'f dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool;
+/// The reason to print for a failing pair.
+type FailureReason<'f> = &'f dyn Fn(Option<&Finding>, &Finding) -> Option<String>;
 
 #[derive(Clone)]
 struct FuncItem<'a> {
@@ -126,7 +131,9 @@ fn group_func_items<'a>(
         let sym = f.qualified_symbol.clone().unwrap_or_default();
         // Sibling callbacks differing only in `#n` share one group before exact-name matching.
         let group_sym = strip_anon_ordinals(&sym);
-        let (cc, cog) = cx.get(&complexity_key(f)).copied().unwrap_or((None, None));
+        // Reports without measured scores only tell those above the threshold.
+        let (cx_cc, cx_cog) = cx.get(&complexity_key(f)).copied().unwrap_or((None, None));
+        let (cc, cog) = (f.cc.or(cx_cc), f.cog.or(cx_cog));
         groups
             .entry((file, group_sym))
             .or_default()
@@ -135,76 +142,103 @@ fn group_func_items<'a>(
     groups
 }
 
-/// Pair entries with equal primary value and equal `(cc, cog)` complexity first, returning remainders.
-fn cancel_unchanged_in_place<'a>(
+impl FuncItem<'_> {
+    /// Both measured scores, or `None` when either is unknown.
+    fn known_scores(&self) -> Option<(usize, usize)> {
+        Some((self.cc?, self.cog?))
+    }
+
+    /// Whether the name has a `#n` that numbers sibling callbacks.
+    fn has_ordinal(&self) -> bool {
+        strip_anon_ordinals(&self.symbol) != self.symbol
+    }
+}
+
+fn emit_pair(
+    kind: FindingKind,
+    b: &Finding,
+    h: &Finding,
+    is_failing: IsFailing<'_>,
+    failure_reason: FailureReason<'_>,
+    out: &mut Vec<ComparedFinding>,
+) {
+    let status = match h.value.cmp(&b.value) {
+        std::cmp::Ordering::Greater => FindingStatus::Worse,
+        std::cmp::Ordering::Less => FindingStatus::Better,
+        std::cmp::Ordering::Equal => resolve_unchanged_status(b, h),
+    };
+    let failing = is_failing(status, Some(b), Some(h));
+    let reason = failing.then(|| failure_reason(Some(b), h)).flatten();
+    out.push(make_func_compared(kind, status, failing, Some(b), Some(h), reason));
+}
+
+/// Move pairs with an equal key from the two sorted lists into `pairs`.
+/// Items whose key is `None` stay.
+fn take_equal<'a, K: Ord>(
+    b_items: &mut Vec<FuncItem<'a>>,
+    h_items: &mut Vec<FuncItem<'a>>,
+    key: impl Fn(&FuncItem<'a>) -> Option<K>,
+    pairs: &mut Vec<(FuncItem<'a>, FuncItem<'a>)>,
+) {
+    let mut h_by_key: BTreeMap<K, VecDeque<usize>> = BTreeMap::new();
+    for (idx, item) in h_items.iter().enumerate() {
+        if let Some(k) = key(item) {
+            h_by_key.entry(k).or_default().push_back(idx);
+        }
+    }
+    let mut h_slots: Vec<Option<FuncItem<'a>>> = h_items.drain(..).map(Some).collect();
+    let mut b_rem = Vec::new();
+    for b_item in b_items.drain(..) {
+        let matched = key(&b_item)
+            .and_then(|k| h_by_key.get_mut(&k)?.pop_front())
+            .and_then(|idx| h_slots[idx].take());
+        match matched {
+            Some(h_item) => pairs.push((b_item, h_item)),
+            None => b_rem.push(b_item),
+        }
+    }
+    *b_items = b_rem;
+    h_items.extend(h_slots.into_iter().flatten());
+}
+
+/// Pair the items of one key group and return the unmatched surplus of each side.
+///
+/// Sibling callbacks (`#n`) have no name of their own, so their measured `(cc, cog)`
+/// identifies them and an unknown score never counts as equal. Named functions
+/// also pair on an equal value alone. The rest pairs from high to low.
+fn pair_in_place<'a>(
     kind: FindingKind,
     mut b_items: Vec<FuncItem<'a>>,
     mut h_items: Vec<FuncItem<'a>>,
-    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
-    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    is_failing: IsFailing<'_>,
+    failure_reason: FailureReason<'_>,
     out: &mut Vec<ComparedFinding>,
 ) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
     sort_func_items(&mut b_items);
     sort_func_items(&mut h_items);
-    let mut h_by_exact: BTreeMap<(usize, Option<usize>, Option<usize>), Vec<FuncItem<'a>>> =
-        BTreeMap::new();
-    for item in h_items {
-        h_by_exact
-            .entry((item.finding.value, item.cc, item.cog))
-            .or_default()
-            .push(item);
+    let siblings = b_items.iter().chain(&h_items).any(FuncItem::has_ordinal);
+
+    let mut pairs = Vec::new();
+    take_equal(
+        &mut b_items,
+        &mut h_items,
+        |i| i.known_scores().map(|scores| (i.finding.value, scores)),
+        &mut pairs,
+    );
+    if siblings {
+        take_equal(&mut b_items, &mut h_items, FuncItem::known_scores, &mut pairs);
+    } else {
+        take_equal(&mut b_items, &mut h_items, |i| Some(i.finding.value), &mut pairs);
     }
 
-    let mut b_rem = Vec::new();
-    for b_item in b_items {
-        let key = (b_item.finding.value, b_item.cc, b_item.cog);
-        let matched = h_by_exact
-            .get_mut(&key)
-            .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
-        if let Some(h_item) = matched {
-            let status = resolve_unchanged_status(b_item.finding, h_item.finding);
-            let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
-            let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
-            out.push(make_func_compared(kind, status, failing, Some(b_item.finding), Some(h_item.finding), reason));
-        } else {
-            b_rem.push(b_item);
-        }
+    let rest = b_items.len().min(h_items.len());
+    let b_surplus = b_items.split_off(rest);
+    let h_surplus = h_items.split_off(rest);
+    pairs.extend(b_items.into_iter().zip(h_items));
+    for (b_item, h_item) in &pairs {
+        emit_pair(kind, b_item.finding, h_item.finding, is_failing, failure_reason, out);
     }
-
-    let mut h_rem = Vec::new();
-    for (_, mut items) in h_by_exact.into_iter().rev() {
-        h_rem.append(&mut items);
-    }
-    (b_rem, h_rem)
-}
-
-/// Pair remaining items within one key group descending by value; return unmatched surplus.
-fn pair_changed_in_place<'a>(
-    kind: FindingKind,
-    mut b_rem: Vec<FuncItem<'a>>,
-    mut h_rem: Vec<FuncItem<'a>>,
-    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
-    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
-    out: &mut Vec<ComparedFinding>,
-) -> (Vec<FuncItem<'a>>, Vec<FuncItem<'a>>) {
-    sort_func_items(&mut b_rem);
-    sort_func_items(&mut h_rem);
-    let paired = b_rem.len().min(h_rem.len());
-    for idx in 0..paired {
-        let (b_item, h_item) = (&b_rem[idx], &h_rem[idx]);
-        let status = match h_item.finding.value.cmp(&b_item.finding.value) {
-            std::cmp::Ordering::Greater => FindingStatus::Worse,
-            std::cmp::Ordering::Less => FindingStatus::Better,
-            std::cmp::Ordering::Equal => resolve_unchanged_status(b_item.finding, h_item.finding),
-        };
-        let failing = is_failing(status, Some(b_item.finding), Some(h_item.finding));
-        let reason = failing.then(|| failure_reason(Some(b_item.finding), h_item.finding)).flatten();
-        out.push(make_func_compared(kind, status, failing, Some(b_item.finding), Some(h_item.finding), reason));
-    }
-    (
-        b_rem.into_iter().skip(paired).collect(),
-        h_rem.into_iter().skip(paired).collect(),
-    )
+    (b_surplus, h_surplus)
 }
 
 /// Step 3: per bare symbol across other files, pair surplus left and arrived descending.
@@ -212,8 +246,8 @@ fn pair_moved_across_files<'a>(
     kind: FindingKind,
     mut left: Vec<FuncItem<'a>>,
     mut arrived: Vec<FuncItem<'a>>,
-    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
-    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    is_failing: IsFailing<'_>,
+    failure_reason: FailureReason<'_>,
     out: &mut Vec<ComparedFinding>,
 ) {
     sort_func_items(&mut left);
@@ -250,8 +284,8 @@ fn pair_moved_private_across_files<'a>(
     kind: FindingKind,
     left: Vec<FuncItem<'a>>,
     arrived: Vec<FuncItem<'a>>,
-    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
-    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    is_failing: IsFailing<'_>,
+    failure_reason: FailureReason<'_>,
     out: &mut Vec<ComparedFinding>,
 ) {
     let mut left = left;
@@ -290,13 +324,13 @@ fn pair_moved_private_across_files<'a>(
     }
 }
 
-/// Run in-place cancel + descending value pairing across grouped keys, returning surplus grouped by `next_key`.
+/// Run `pair_in_place` on each key group, returning surplus grouped by `next_key`.
 fn run_in_place_pass<'a, K: Ord + Clone>(
     kind: FindingKind,
     mut base_groups: BTreeMap<(String, String), Vec<FuncItem<'a>>>,
     mut head_groups: BTreeMap<(String, String), Vec<FuncItem<'a>>>,
-    is_failing: &dyn Fn(FindingStatus, Option<&Finding>, Option<&Finding>) -> bool,
-    failure_reason: &dyn Fn(Option<&Finding>, &Finding) -> Option<String>,
+    is_failing: IsFailing<'_>,
+    failure_reason: FailureReason<'_>,
     next_key: impl Fn(&str, &FuncItem<'a>) -> K,
     out: &mut Vec<ComparedFinding>,
 ) -> (BTreeMap<K, Vec<FuncItem<'a>>>, BTreeMap<K, Vec<FuncItem<'a>>>) {
@@ -312,8 +346,7 @@ fn run_in_place_pass<'a, K: Ord + Clone>(
         let canon_file = key.0.clone();
         let b_items = base_groups.remove(&key).unwrap_or_default();
         let h_items = head_groups.remove(&key).unwrap_or_default();
-        let (b_rem, h_rem) = cancel_unchanged_in_place(kind, b_items, h_items, is_failing, failure_reason, out);
-        let (b_surplus, h_surplus) = pair_changed_in_place(kind, b_rem, h_rem, is_failing, failure_reason, out);
+        let (b_surplus, h_surplus) = pair_in_place(kind, b_items, h_items, is_failing, failure_reason, out);
         for item in b_surplus {
             base_next.entry(next_key(&canon_file, &item)).or_default().push(item);
         }

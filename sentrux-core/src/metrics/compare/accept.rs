@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 /// A worse result accepted on purpose: `Sentrux-Accept: <target> because <reason>`.
 ///
 /// The target is `file::function` as the report prints it, or a file for a god
-/// file or for a cycle that it is part of. Boundary and layer rules cannot
-/// be accepted this way: `rules.toml` is the place to change them.
+/// file or for a cycle that it is part of. Boundary and layer rules and a removed
+/// `rules.toml` cannot be accepted this way.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Acceptance {
     pub target: String,
@@ -19,8 +19,8 @@ pub struct Acceptance {
 pub(super) const ACCEPT_KEY: &str = "Sentrux-Accept:";
 
 /// Read the `Sentrux-Accept` lines of a commit message. A long line may continue
-/// on following lines that start with a space. Lines without a target or a
-/// reason come back as errors.
+/// on following lines that start with a space; the target may break after `/` or
+/// `::`. Lines without a target or a reason come back as errors.
 pub fn parse_acceptances(message: &str, commit: &str) -> Vec<Result<Acceptance, String>> {
     let mut entries: Vec<String> = Vec::new();
     let mut open = false;
@@ -30,8 +30,11 @@ pub fn parse_acceptances(message: &str, commit: &str) -> Vec<Result<Acceptance, 
             open = true;
         } else if open && line.starts_with([' ', '\t']) && !line.trim().is_empty() {
             if let Some(last) = entries.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
+                let next = line.trim();
+                if !target_continues(last, next) {
+                    last.push(' ');
+                }
+                last.push_str(next);
             }
         } else {
             open = false;
@@ -52,6 +55,19 @@ pub fn parse_acceptances(message: &str, commit: &str) -> Vec<Result<Acceptance, 
             )),
         })
         .collect()
+}
+
+/// Whether `next` continues a target that `entry` breaks after `/` or `::`.
+/// Words of the reason, and the `because` before it, keep their space.
+fn target_continues(entry: &str, next: &str) -> bool {
+    let in_reason = entry.contains(" because ") || entry.ends_with(" because");
+    let starts_reason = next.split_whitespace().next() == Some("because");
+    !in_reason && !starts_reason && (entry.ends_with('/') || entry.ends_with("::"))
+}
+
+/// Whether a `Sentrux-Accept` line can name this finding at all.
+pub(super) fn can_be_accepted(item: &ComparedFinding) -> bool {
+    item.qualified_symbol.is_some() || matches!(item.kind, FindingKind::GodFile | FindingKind::Cycle)
 }
 
 fn acceptance_matches(target: &str, item: &ComparedFinding) -> bool {

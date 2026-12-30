@@ -1,6 +1,6 @@
 //! Human-readable text output of a comparison.
 
-use super::accept::ACCEPT_KEY;
+use super::accept::{can_be_accepted, ACCEPT_KEY};
 use super::{Acceptance, CompareReport, ComparedFinding, FindingStatus};
 use crate::metrics::advisor::{AdviceSummary, FindingKind};
 
@@ -141,6 +141,25 @@ fn push_compare_summary_lines(lines: &mut Vec<String>, b: &AdviceSummary, h: &Ad
     ));
 }
 
+fn push_failure_lines(lines: &mut Vec<String>, report: &CompareReport) {
+    lines.push(String::new());
+    lines.push(match &report.restores {
+        Some(commit) => format!(
+            "Passes because it restores {commit} exactly. Worse again ({}):",
+            report.failures.len()
+        ),
+        None => format!("Failures ({}):", report.failures.len()),
+    });
+    for item in &report.failures {
+        lines.push(format!("  - {}", format_finding_line(item)));
+    }
+    if report.restores.is_none() && report.failures.iter().any(can_be_accepted) {
+        lines.push(String::new());
+        lines.push("If this is on purpose and agreed, say so in a commit message of the change:".into());
+        lines.push(format!("  {ACCEPT_KEY} <file>::<function> because <reason>"));
+    }
+}
+
 /// Format a `CompareReport` as concise human-readable text.
 pub fn format_compare_text(report: &CompareReport) -> String {
     let mut lines = Vec::new();
@@ -157,22 +176,7 @@ pub fn format_compare_text(report: &CompareReport) -> String {
     push_compare_summary_lines(&mut lines, &report.base_summary, &report.head_summary);
 
     if !report.failures.is_empty() {
-        lines.push(String::new());
-        lines.push(match &report.restores {
-            Some(commit) => format!(
-                "Passes because it restores {commit} exactly. Worse again ({}):",
-                report.failures.len()
-            ),
-            None => format!("Failures ({}):", report.failures.len()),
-        });
-        for item in &report.failures {
-            lines.push(format!("  - {}", format_finding_line(item)));
-        }
-        if report.restores.is_none() {
-            lines.push(String::new());
-            lines.push("If this is on purpose and agreed, say so in a commit message of the change:".into());
-            lines.push(format!("  {ACCEPT_KEY} <file>::<function> because <reason>"));
-        }
+        push_failure_lines(&mut lines, report);
     }
 
     let accepted: Vec<(&ComparedFinding, &Acceptance)> = report

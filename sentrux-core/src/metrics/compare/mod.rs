@@ -13,6 +13,7 @@
 //! - A new (`introduced`) `god_file` not covered by a departing god file with
 //!   the same or higher fan-out (covered pairs are reported as `moved`).
 //! - A new (`introduced`, or severity upgraded warning -> error) error-severity `rule_violation`
+//! - A removed `.sentrux/rules.toml`, since then no boundary or threshold rule ran
 //!
 //! Everything else is reported without failing the comparison.
 //!
@@ -22,9 +23,10 @@
 //!   it matches the crossing function against the departing one.
 //! - Sibling anonymous callbacks differing only in `#n` have no stable identity
 //!   when callbacks are added or removed above them, so within one file they are
-//!   grouped without `#n`, matched on equal `(cc, cog)` first, and then paired
-//!   from high to low (e.g. base 20 & 25 vs target 1, 23 & 20 passes because the
-//!   highest fell from 25 to 23).
+//!   grouped without `#n`, matched on equal measured `(cc, cog)` first, and then
+//!   paired from high to low (e.g. base 20 & 25 vs target 1, 23 & 20 passes because
+//!   the highest fell from 25 to 23). Reports from before both scores were recorded
+//!   omit a score below its threshold; such callbacks are only paired high to low.
 
 mod accept;
 mod cycles;
@@ -42,7 +44,7 @@ pub use crate::analysis::compare_git::{run_git_compare, GitCompareRequest};
 use self::cycles::compare_cycles;
 use self::files::{compare_file_findings, compare_god_files};
 use self::functions::{build_complexity_index, compare_function_findings, FuncContext};
-use self::rules::compare_rule_violations;
+use self::rules::{compare_rule_violations, rules_file_removed};
 use super::advisor::{AdviceReport, AdviceSummary, Finding, FindingKind, RuleViolationDetail};
 use super::cycles::{CycleDetail, CycleEdge};
 use crate::analysis::scanner::common::{canonicalize_excludes, ScanCoverage};
@@ -63,6 +65,9 @@ pub struct ComparableReport {
     pub findings: Vec<Finding>,
     #[serde(default)]
     pub coverage: Option<ScanCoverage>,
+    /// Whether the tree had a `.sentrux/rules.toml`. `None` in older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_rules_toml: Option<bool>,
 }
 
 impl ComparableReport {
@@ -75,6 +80,7 @@ impl ComparableReport {
             summary: report.summary,
             findings: report.findings,
             coverage,
+            has_rules_toml: report.has_rules_toml,
         }
     }
 }
@@ -89,6 +95,8 @@ pub enum CompareError {
     IncompleteCoverage { side: String, detail: String },
     InvalidRenames(String),
     InvalidReport { side: String, detail: String },
+    /// A partial clone lacks file contents that could not be fetched.
+    PartialCloneMissingBlobs { detail: String },
 }
 
 impl fmt::Display for CompareError {
@@ -117,6 +125,10 @@ impl fmt::Display for CompareError {
             CompareError::InvalidReport { side, detail } => {
                 write!(f, "invalid {side} report: {detail}")
             }
+            CompareError::PartialCloneMissingBlobs { detail } => write!(
+                f,
+                "this repository is a partial clone (`git clone --filter`) and promisor blobs of the compared commits are missing: {detail}; check the access to the remote, or fetch all file contents with `git fetch --refetch --no-filter`"
+            ),
         }
     }
 }
@@ -350,6 +362,11 @@ pub fn compare_reports(
         &func_ctx,
         &mut findings,
     );
+
+    // 5. A removed rules.toml fails: no boundary or threshold rule ran.
+    if base.has_rules_toml == Some(true) && head.has_rules_toml == Some(false) {
+        findings.push(rules_file_removed());
+    }
 
     sort_compared_findings(&mut findings);
     let (counts, failures) = tally_compared_findings(&findings);

@@ -140,7 +140,7 @@ G = Σ (2i - n - 1) * x_i / (n * Σ x_i)
 ```
 modularity_q       = Newman's Q from import + call graph
 cycle_count         = Tarjan's SCC count
-max_depth           = longest path in DAG
+max_depth           = longest path in DAG (each import cycle is one step)
 complexity_gini     = Gini coefficient of per-function CC
 redundancy_ratio    = (dead + duplicate) / total functions
 ```

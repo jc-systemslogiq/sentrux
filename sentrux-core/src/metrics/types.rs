@@ -42,8 +42,11 @@ pub struct HealthReport {
     pub entropy_bits: f64,
     /// Average intra-module cohesion (None if no modules with 2+ files)
     pub avg_cohesion: Option<f64>,
-    /// Maximum dependency depth in the DAG
+    /// Maximum dependency depth in the DAG, with each import cycle as one step
     pub max_depth: u32,
+    /// One longest dependency chain, from the highest file down to a leaf
+    /// (`max_depth + 1` files, or empty at depth 0)
+    pub max_depth_path: Vec<String>,
 
     // ── Per-file metrics ──
     /// Files with fan-out exceeding threshold (god files)
@@ -211,6 +214,7 @@ pub(crate) struct ModuleMetrics {
     pub(crate) entropy_num_pairs: usize,
     pub(crate) avg_cohesion: Option<f64>,
     pub(crate) max_depth: u32,
+    pub(crate) max_depth_path: Vec<String>,
     pub(crate) circular_dep_files: Vec<Vec<String>>,
     pub(crate) cycles: Vec<super::cycles::CycleDetail>,
     pub(crate) circular_dep_count: usize,

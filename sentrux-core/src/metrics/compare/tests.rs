@@ -14,6 +14,7 @@ fn empty_summary() -> AdviceSummary {
         cog_complex_function_count: 0,
         long_function_count: 0,
         max_depth: 5,
+        max_depth_path: Vec::new(),
         main_sequence_distance: None,
     }
 }
@@ -26,6 +27,7 @@ fn report(findings: Vec<Finding>) -> ComparableReport {
         summary: empty_summary(),
         findings,
         coverage: None,
+        has_rules_toml: None,
     }
 }
 
@@ -38,6 +40,8 @@ fn complex_fn(file: &str, sym: &str, cc: usize) -> Finding {
         end_line: Some(50),
         value: cc,
         threshold: 15,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: None,
     }
@@ -52,6 +56,8 @@ fn god_file(file: &str, fan_out: usize) -> Finding {
         end_line: None,
         value: fan_out,
         threshold: 15,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: None,
     }
@@ -80,6 +86,8 @@ fn cycle_finding(members: &[&str], edges: &[(&str, &str)]) -> Finding {
         end_line: None,
         value: m.len(),
         threshold: 0,
+        cc: None,
+        cog: None,
         cycle: Some(CycleDetail {
             path,
             members: m,
@@ -110,6 +118,8 @@ fn boundary_violation_with_patterns(
         end_line: None,
         value: 1,
         threshold: 0,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: Some(RuleViolationDetail {
             rule: "boundary".into(),
@@ -413,6 +423,8 @@ fn only_new_rules_toml_errors_fail_not_inherited_errors() {
         end_line: Some(lines as u32),
         value: lines,
         threshold: 100,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: Some(RuleViolationDetail {
             rule: "max_fn_lines".into(),
@@ -478,6 +490,8 @@ fn sibling_callbacks_ignore_ordinal_numbers_in_group_matching() {
         end_line: Some(50),
         value: cog,
         threshold: 15,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: None,
     };
@@ -489,6 +503,8 @@ fn sibling_callbacks_ignore_ordinal_numbers_in_group_matching() {
         end_line: Some(50),
         value: cc,
         threshold: 18,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: Some(RuleViolationDetail {
             rule: "max_cc".into(),
@@ -559,6 +575,8 @@ fn sibling_callbacks_tie_break_on_equal_cc_and_cog() {
         end_line: Some(50),
         value: cog,
         threshold: 15,
+        cc: None,
+        cog: None,
         cycle: None,
         rule_violation: None,
     };
@@ -600,6 +618,8 @@ fn new_cycle_and_new_god_file_and_new_rule_violation_each_fail() {
             end_line: Some(90),
             value: 90,
             threshold: 50,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: None,
         },
@@ -622,4 +642,170 @@ fn parse_renames_supports_git_and_json_and_rejects_malformed() {
     assert_eq!(json_map.get("a/b.ts").map(String::as_str), Some("c/d.ts"));
 
     assert!(parse_renames_text("R100\tonly_one_path\n").is_err());
+}
+
+/// A function finding with both measured scores.
+fn scored(kind: FindingKind, file: &str, sym: &str, value: usize, cc: usize, cog: usize) -> Finding {
+    Finding {
+        kind,
+        value,
+        cc: Some(cc),
+        cog: Some(cog),
+        ..complex_fn(file, sym, cc)
+    }
+}
+
+fn compare(base: Vec<Finding>, head: Vec<Finding>) -> CompareReport {
+    compare_reports(&report(base), &report(head), &BTreeMap::new(), "T", "M").unwrap()
+}
+
+#[test]
+fn sibling_callback_with_changed_sub_threshold_cog_does_not_release_a_donor() {
+    // The kept callback went from cog 10 to 12, both below the threshold. It must
+    // take the base callback with cc 25, so the new cc 23 elsewhere is no move.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/app.tsx", "Main > useEffect", 20, 10),
+            cc("src/app.tsx", "Main > useEffect#2", 25, 18),
+        ],
+        vec![
+            cc("src/app.tsx", "Main > useEffect", 20, 12),
+            cc("src/other.tsx", "Main > useEffect", 23, 16),
+        ],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures.len(), 1);
+    assert_eq!(comp.failures[0].status, FindingStatus::Introduced);
+    assert_eq!(comp.failures[0].file, "src/other.tsx");
+    assert_eq!(comp.counts.moved, 0);
+}
+
+#[test]
+fn sibling_callbacks_with_an_unknown_score_are_not_taken_as_equal() {
+    // Older reports omit a cognitive score at or below the threshold.
+    let comp = compare(
+        vec![
+            complex_fn("src/app.tsx", "Main > useEffect", 20),
+            complex_fn("src/app.tsx", "Main > useEffect#2", 25),
+        ],
+        vec![
+            complex_fn("src/app.tsx", "Main > useEffect", 20),
+            complex_fn("src/other.tsx", "Main > useEffect", 23),
+        ],
+    );
+    assert!(!comp.passed);
+    assert_eq!(comp.failures[0].file, "src/other.tsx");
+}
+
+#[test]
+fn named_methods_pair_on_equal_cc_when_their_classes_are_renamed() {
+    // Both classes are renamed; one `run` stays at cc 20 with another cog, the
+    // other moves to a new file and falls from 25 to 23.
+    let cc = |file: &str, sym: &str, cc, cog| scored(FindingKind::ComplexFunction, file, sym, cc, cc, cog);
+    let comp = compare(
+        vec![
+            cc("src/jobs.ts", "OldImport::run", 20, 10),
+            cc("src/jobs.ts", "OldExport::run", 25, 18),
+        ],
+        vec![
+            cc("src/jobs.ts", "ImportJob::run", 20, 12),
+            cc("src/export.ts", "ExportJob::run", 23, 16),
+        ],
+    );
+    assert!(comp.passed, "{:?}", comp.failures);
+    assert_eq!((comp.counts.unchanged, comp.counts.moved), (1, 1));
+}
+
+#[test]
+fn sibling_callbacks_that_swap_lengths_are_one_worse_and_one_better() {
+    let rule = |sym: &str, lines, cc, cog| Finding {
+        rule_violation: Some(RuleViolationDetail {
+            rule: "max_fn_lines".into(),
+            severity: Severity::Error,
+            message: format!("{sym} (lines={lines})"),
+            target_file: None,
+            reason: None,
+            from_pattern: None,
+            to_pattern: None,
+        }),
+        ..scored(FindingKind::RuleViolation, "src/app.tsx", sym, lines, cc, cog)
+    };
+    let long = |sym: &str, lines, cc, cog| scored(FindingKind::LongFunction, "src/app.tsx", sym, lines, cc, cog);
+    let side = |a: usize, b: usize| {
+        vec![
+            long("Main > useEffect", a, 5, 3),
+            long("Main > useEffect#2", b, 7, 4),
+            rule("Main > useEffect", a, 5, 3),
+            rule("Main > useEffect#2", b, 7, 4),
+        ]
+    };
+    let comp = compare(side(80, 100), side(100, 80));
+    assert!(comp.passed, "{:?}", comp.failures);
+    assert_eq!((comp.counts.worse, comp.counts.better, comp.counts.unchanged), (2, 2, 0));
+    let worse = comp.findings.iter().find(|f| f.status == FindingStatus::Worse).unwrap();
+    assert_eq!((worse.base_value, worse.head_value), (Some(80), Some(100)));
+    assert_eq!(worse.qualified_symbol.as_deref(), Some("Main > useEffect"));
+}
+
+#[test]
+fn removed_rules_toml_fails_and_cannot_be_accepted() {
+    let with = |present| ComparableReport { has_rules_toml: present, ..report(vec![]) };
+    let run = |b, h| compare_reports(&with(b), &with(h), &BTreeMap::new(), "T", "M").unwrap();
+
+    let mut comp = run(Some(true), Some(false));
+    assert!(!comp.passed);
+    assert_eq!(comp.failures[0].file, ".sentrux/rules.toml");
+    assert!(comp.failures[0].reason.as_deref().unwrap().contains("did not run"));
+    for target in [".sentrux/rules.toml", "rules_file_removed"] {
+        comp.apply_acceptances(&[Acceptance {
+            target: target.into(),
+            reason: "not needed".into(),
+            commit: "abc1234".into(),
+        }]);
+    }
+    assert!(!comp.passed);
+    assert_eq!(comp.notices.len(), 2);
+    let text = format_compare_text(&comp);
+    assert!(text.contains(".sentrux/rules.toml was removed"), "{text}");
+
+    for (b, h) in [
+        (None, Some(false)),
+        (Some(true), None),
+        (Some(false), Some(false)),
+        (Some(false), Some(true)),
+        (Some(true), Some(true)),
+    ] {
+        assert!(run(b, h).passed, "{b:?} -> {h:?}");
+    }
+}
+
+#[test]
+fn reports_without_the_new_fields_still_load() {
+    let mut value = serde_json::to_value(report(vec![complex_fn("src/a.ts", "work", 18)])).unwrap();
+    assert!(value.get("has_rules_toml").is_none());
+    value["findings"][0].as_object_mut().unwrap().remove("cc");
+    let loaded: ComparableReport = serde_json::from_value(value).unwrap();
+    assert_eq!(loaded.has_rules_toml, None);
+    assert_eq!((loaded.findings[0].cc, loaded.findings[0].cog), (None, None));
+}
+
+#[test]
+fn accept_target_may_break_after_a_slash_or_a_scope() {
+    let accept = |message: &str| parse_acceptances(message, "abc1234").remove(0).unwrap();
+
+    let a = accept("Subject\n\nSentrux-Accept: frontend/src/features/\n orders/list.ts::\n  OrderList::render because the split\n comes next");
+    assert_eq!(a.target, "frontend/src/features/orders/list.ts::OrderList::render");
+    assert_eq!(a.reason, "the split comes next");
+
+    // A new line before `because`, and after it, keeps its space.
+    let b = accept("Sentrux-Accept: src/a.ts::work\n because\n the path src/\n is generated");
+    assert_eq!(b.target, "src/a.ts::work");
+    assert_eq!(b.reason, "the path src/ is generated");
+
+    // Other breaks inside the target stay a space, as in `Main > useEffect`.
+    let c = accept("Sentrux-Accept: src/app.tsx::Main >\n useEffect because it is agreed");
+    assert_eq!(c.target, "src/app.tsx::Main > useEffect");
+    let d = accept("Sentrux-Accept: src/\n because it is agreed");
+    assert_eq!(d.target, "src/");
 }

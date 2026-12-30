@@ -93,6 +93,34 @@ enum OutputFormat {
     Json,
 }
 
+/// The change to simulate; exactly one is required.
+#[derive(Debug, Default, clap::Args)]
+struct WhatIfArgs {
+    /// Remove an import edge, formatted as from:to
+    #[arg(long)]
+    remove_edge: Option<String>,
+
+    /// Add an import edge, formatted as from:to
+    #[arg(long)]
+    add_edge: Option<String>,
+
+    /// Remove one file from the graph
+    #[arg(long)]
+    remove_file: Option<String>,
+
+    /// Move one file, formatted as old:new
+    #[arg(long)]
+    move_file: Option<String>,
+
+    /// Break a cycle, formatted as comma-separated files
+    #[arg(long)]
+    break_cycle: Option<String>,
+
+    /// Remove the cut edges of every import cycle at once
+    #[arg(long)]
+    cut_cycles: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Enforce architectural rules defined in .sentrux/rules.toml
@@ -202,21 +230,8 @@ enum Command {
         #[arg(default_value = ".")]
         path: String,
 
-        /// Remove an import edge, formatted as from:to
-        #[arg(long)]
-        remove_edge: Option<String>,
-
-        /// Remove one file from the graph
-        #[arg(long)]
-        remove_file: Option<String>,
-
-        /// Move one file, formatted as old:new
-        #[arg(long)]
-        move_file: Option<String>,
-
-        /// Break a cycle, formatted as comma-separated files
-        #[arg(long)]
-        break_cycle: Option<String>,
+        #[command(flatten)]
+        action: WhatIfArgs,
 
         /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -437,23 +452,9 @@ fn dispatch_analysis_command(
         Command::FileDetail { path, file, format } => {
             run_file_detail(&path, &file, format, scan_options, show_unresolved)
         }
-        Command::WhatIf {
-            path,
-            remove_edge,
-            remove_file,
-            move_file,
-            break_cycle,
-            format,
-        } => run_what_if(
-            &path,
-            remove_edge,
-            remove_file,
-            move_file,
-            break_cycle,
-            format,
-            scan_options,
-            show_unresolved,
-        ),
+        Command::WhatIf { path, action, format } => {
+            run_what_if(&path, action, format, scan_options, show_unresolved)
+        }
         _ => unreachable!("handled in dispatch_command"),
     }
 }
@@ -872,8 +873,10 @@ fn print_check_results(
 ) -> i32 {
     println!("sentrux check — {} rules checked", check.rules_checked);
     println!("{}\n", coverage.summary_line());
-    println!("Quality: {}\n",
+    println!("Quality: {}",
         (health.quality_signal * 10000.0).round() as u32);
+    print_critical_path(health.max_depth, &health.max_depth_path);
+    println!();
 
     if check.violations.is_empty() {
         println!("✓ All rules pass");
@@ -959,13 +962,14 @@ fn build_cli_advice_context(
             )
         })
         .unwrap_or_default();
-    let report = metrics::advisor::build_advice_report_with_rules(
+    let mut report = metrics::advisor::build_advice_report_with_rules(
         &health,
         &arch_report,
         limit.max(1),
         result.excludes.clone(),
         rule_findings,
     );
+    report.has_rules_toml = Some(std::path::Path::new(path).join(".sentrux/rules.toml").is_file());
     Ok(CliAdviceContext {
         result,
         health,
@@ -1115,6 +1119,7 @@ fn print_diagnostics_report(
     println!("{}\n", coverage.summary_line());
     println!("Quality: {}", report.summary.quality_signal);
     println!("Cycles:  {}", report.summary.cycle_count);
+    print_critical_path(report.summary.max_depth, &report.summary.max_depth_path);
     println!("Targets:");
     for target in &report.targets {
         match &target.symbol {
@@ -1215,32 +1220,43 @@ fn print_file_detail_report(
     }
 }
 
-fn parse_what_if_action(
-    remove_edge: Option<String>,
-    remove_file: Option<String>,
-    move_file: Option<String>,
-    break_cycle: Option<String>,
-) -> Result<metrics::whatif::WhatIfAction, String> {
-    let count = remove_edge.is_some() as usize
-        + remove_file.is_some() as usize
-        + move_file.is_some() as usize
-        + break_cycle.is_some() as usize;
+fn parse_what_if_action(args: WhatIfArgs) -> Result<metrics::whatif::WhatIfAction, String> {
+    use metrics::whatif::WhatIfAction;
+    let count = args.remove_edge.is_some() as usize
+        + args.add_edge.is_some() as usize
+        + args.remove_file.is_some() as usize
+        + args.move_file.is_some() as usize
+        + args.break_cycle.is_some() as usize
+        + args.cut_cycles as usize;
     if count != 1 {
         return Err("provide exactly one what-if action".into());
     }
 
-    if let Some(edge) = remove_edge {
+    if args.cut_cycles {
+        return Ok(WhatIfAction::CutCycles);
+    }
+    if let Some(edge) = args.remove_edge {
         let (from, to) = split_pair(&edge, "remove-edge")?;
-        return Ok(metrics::whatif::WhatIfAction::RemoveEdge { from, to });
+        return Ok(WhatIfAction::RemoveEdge { from, to });
     }
-    if let Some(path) = remove_file {
-        return Ok(metrics::whatif::WhatIfAction::RemoveFile { path });
+    if let Some(edge) = args.add_edge {
+        let (from, to) = split_pair(&edge, "add-edge")?;
+        if from == to {
+            return Err("add-edge expects two different files".into());
+        }
+        return Ok(WhatIfAction::AddEdge { from, to });
     }
-    if let Some(pair) = move_file {
+    if let Some(path) = args.remove_file {
+        return Ok(WhatIfAction::RemoveFile { path });
+    }
+    if let Some(pair) = args.move_file {
         let (old_path, new_path) = split_pair(&pair, "move-file")?;
-        return Ok(metrics::whatif::WhatIfAction::MoveFile { old_path, new_path });
+        if old_path == new_path {
+            return Err("move-file expects two different paths".into());
+        }
+        return Ok(WhatIfAction::MoveFile { old_path, new_path });
     }
-    if let Some(files) = break_cycle {
+    if let Some(files) = args.break_cycle {
         let values: Vec<String> = files
             .split(',')
             .map(str::trim)
@@ -1250,7 +1266,7 @@ fn parse_what_if_action(
         if values.len() < 2 {
             return Err("break-cycle requires at least two comma-separated files".into());
         }
-        return Ok(metrics::whatif::WhatIfAction::BreakCycle { files: values });
+        return Ok(WhatIfAction::BreakCycle { files: values });
     }
     Err("provide exactly one what-if action".into())
 }
@@ -1267,15 +1283,12 @@ fn split_pair(value: &str, flag: &str) -> Result<(String, String), String> {
 
 fn run_what_if(
     path: &str,
-    remove_edge: Option<String>,
-    remove_file: Option<String>,
-    move_file: Option<String>,
-    break_cycle: Option<String>,
+    args: WhatIfArgs,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let action = match parse_what_if_action(remove_edge, remove_file, move_file, break_cycle) {
+    let action = match parse_what_if_action(args) {
         Ok(action) => action,
         Err(e) => {
             eprintln!("Invalid what-if action: {e}");
@@ -1290,10 +1303,19 @@ fn run_what_if(
         Ok(r) => r,
         Err(code) => return code,
     };
-    let report = metrics::whatif::simulate(
+    if let Err(e) = metrics::whatif::validate_action(&action, &result.snapshot) {
+        eprintln!("Invalid what-if action: {e}");
+        return 2;
+    }
+    let rules_cfg = match load_optional_rules_for_cli(path, format) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let report = metrics::whatif::simulate_with_rules(
         &result.snapshot.import_graph,
         &result.snapshot.entry_points,
         &action,
+        rules_cfg.as_ref(),
     );
 
     match format {
@@ -1302,31 +1324,32 @@ fn run_what_if(
             if show_unresolved {
                 print_unresolved_internal(&result.unresolved_internal);
             }
+            0
         }
-        OutputFormat::Json => {
-            let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
-            let value = match serde_json::to_value(&report) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            };
-            let (rendered, code) =
-                format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
-            match rendered {
-                Ok(json) => {
-                    println!("{json}");
-                    return code;
-                }
-                Err(e) => {
-                    eprintln!("Failed to render JSON: {e}");
-                    return 1;
-                }
-            }
+        OutputFormat::Json => emit_what_if_json(&report, &result, show_unresolved),
+    }
+}
+
+fn emit_what_if_json(
+    report: &metrics::whatif::WhatIfResult,
+    result: &analysis::scanner::ScanResult,
+    show_unresolved: bool,
+) -> i32 {
+    let unresolved = show_unresolved.then_some(result.unresolved_internal.as_slice());
+    let rendered = serde_json::to_value(report).and_then(|value| {
+        let (json, code) = format_versioned_json_with_exit(value, &result.coverage, unresolved, 0);
+        json.map(|json| (json, code))
+    });
+    match rendered {
+        Ok((json, code)) => {
+            println!("{json}");
+            code
+        }
+        Err(e) => {
+            eprintln!("Failed to render JSON: {e}");
+            1
         }
     }
-    0
 }
 
 fn print_what_if_report(
@@ -1335,14 +1358,67 @@ fn print_what_if_report(
 ) {
     println!("sentrux what-if");
     println!("{}\n", coverage.summary_line());
-    println!("Action: {}", report.action_description);
-    println!("Score:  {} -> {}", report.score_before, report.score_after);
-    println!("Depth:  {} -> {}", report.max_level_before, report.max_level_after);
-    println!("Blast:  {} -> {}", report.max_blast_before, report.max_blast_after);
+    for warning in &report.warnings {
+        println!("Warning: {warning}");
+    }
+    println!("Action:   {}", report.action_description);
+    println!("Score:    {:.3} -> {:.3}", report.score_before, report.score_after);
+    println!("Depth:    {} -> {}", report.max_level_before, report.max_level_after);
+    println!("Blast:    {} -> {}", report.max_blast_before, report.max_blast_after);
+    println!("Cycles:   {} -> {}", report.cycles_before, report.cycles_after);
     println!(
-        "Result: {}",
+        "Coupling: {:.3} -> {:.3} (cross-module edges {} -> {})",
+        report.coupling_before,
+        report.coupling_after,
+        report.cross_module_edges_before,
+        report.cross_module_edges_after
+    );
+    match (report.boundary_violations_before, report.boundary_violations_after) {
+        (Some(before), Some(after)) => println!("Boundary violations: {before} -> {after}"),
+        _ => println!("Boundary violations: not checked (no usable .sentrux/rules.toml)"),
+    }
+    let cut_edges: Vec<String> = report
+        .cut_edges
+        .iter()
+        .map(|e| format!("{} -> {}", e.from, e.to))
+        .collect();
+    for (title, items) in [
+        ("Cut edges", &cut_edges),
+        ("Added violations", &report.added_boundary_violations),
+        ("Resolved violations", &report.resolved_boundary_violations),
+    ] {
+        if !items.is_empty() {
+            println!("{title} ({}):", items.len());
+            for item in items {
+                println!("  {item}");
+            }
+        }
+    }
+    println!(
+        "Result:   {}",
         if report.improved { "improves architecture" } else { "does not improve architecture" }
     );
+}
+
+/// The longest dependency chain on one line; a long one loses its middle.
+fn format_critical_path(path: &[String]) -> String {
+    const HEAD: usize = 4;
+    const TAIL: usize = 3;
+    if path.len() <= HEAD + TAIL + 1 {
+        return path.join(" -> ");
+    }
+    format!(
+        "{} -> ... ({} more) -> {}",
+        path[..HEAD].join(" -> "),
+        path.len() - HEAD - TAIL,
+        path[path.len() - TAIL..].join(" -> ")
+    )
+}
+
+fn print_critical_path(depth: u32, path: &[String]) {
+    if !path.is_empty() {
+        println!("Critical path (depth {depth}): {}", format_critical_path(path));
+    }
 }
 
 fn print_file_metric_section(
@@ -2241,12 +2317,10 @@ mod tests {
 
     #[test]
     fn parses_what_if_remove_edge_action() {
-        let action = parse_what_if_action(
-            Some("a.rs:b.rs".into()),
-            None,
-            None,
-            None,
-        ).unwrap();
+        let action = parse_what_if_action(WhatIfArgs {
+            remove_edge: Some("a.rs:b.rs".into()),
+            ..Default::default()
+        }).unwrap();
         match action {
             metrics::whatif::WhatIfAction::RemoveEdge { from, to } => {
                 assert_eq!(from, "a.rs");
@@ -2268,9 +2342,9 @@ mod tests {
             "json",
         ]).unwrap();
         match cli.command {
-            Some(Command::WhatIf { path, remove_file, format, .. }) => {
+            Some(Command::WhatIf { path, action, format }) => {
                 assert_eq!(path, ".");
-                assert_eq!(remove_file.as_deref(), Some("src/main.rs"));
+                assert_eq!(action.remove_file.as_deref(), Some("src/main.rs"));
                 assert_eq!(format, OutputFormat::Json);
             }
             _ => panic!("expected what-if command"),
@@ -2289,9 +2363,9 @@ mod tests {
             "json",
         ]).unwrap();
         match cli.command {
-            Some(Command::WhatIf { path, move_file, format, .. }) => {
+            Some(Command::WhatIf { path, action, format }) => {
                 assert_eq!(path, ".");
-                assert_eq!(move_file.as_deref(), Some("old.rs:new.rs"));
+                assert_eq!(action.move_file.as_deref(), Some("old.rs:new.rs"));
                 assert_eq!(format, OutputFormat::Json);
             }
             _ => panic!("expected what-if command"),
@@ -2310,9 +2384,9 @@ mod tests {
             "json",
         ]).unwrap();
         match cli.command {
-            Some(Command::WhatIf { path, break_cycle, format, .. }) => {
+            Some(Command::WhatIf { path, action, format }) => {
                 assert_eq!(path, ".");
-                assert_eq!(break_cycle.as_deref(), Some("a.rs,b.rs,c.rs"));
+                assert_eq!(action.break_cycle.as_deref(), Some("a.rs,b.rs,c.rs"));
                 assert_eq!(format, OutputFormat::Json);
             }
             _ => panic!("expected what-if command"),
@@ -2321,13 +2395,31 @@ mod tests {
 
     #[test]
     fn rejects_multiple_what_if_actions() {
-        let error = parse_what_if_action(
-            Some("a.rs:b.rs".into()),
-            Some("a.rs".into()),
-            None,
-            None,
-        ).unwrap_err();
+        let error = parse_what_if_action(WhatIfArgs {
+            remove_edge: Some("a.rs:b.rs".into()),
+            cut_cycles: true,
+            ..Default::default()
+        }).unwrap_err();
         assert!(error.contains("exactly one"));
+        assert!(parse_what_if_action(WhatIfArgs::default()).is_err());
+    }
+
+    #[test]
+    fn rejects_what_if_pairs_with_the_same_file_twice() {
+        let same = || Some("a.rs:a.rs".to_string());
+        assert!(parse_what_if_action(WhatIfArgs { add_edge: same(), ..Default::default() }).is_err());
+        assert!(parse_what_if_action(WhatIfArgs { move_file: same(), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn long_critical_paths_lose_their_middle() {
+        let path: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+        assert_eq!(format_critical_path(&path[..3]), "f0 -> f1 -> f2");
+        assert_eq!(format_critical_path(&path[..8]).matches("->").count(), 7);
+        assert_eq!(
+            format_critical_path(&path),
+            "f0 -> f1 -> f2 -> f3 -> ... (5 more) -> f9 -> f10 -> f11"
+        );
     }
 
     #[test]

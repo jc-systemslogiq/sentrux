@@ -211,6 +211,58 @@ mod tests {
         assert_eq!(report.max_depth, 1, "should compute depth from root nodes when no entry points");
     }
 
+    fn entry(path: &str) -> crate::core::types::EntryPoint {
+        crate::core::types::EntryPoint {
+            file: path.to_string(),
+            func: "main".to_string(),
+            lang: "rust".to_string(),
+            confidence: "high".to_string(),
+        }
+    }
+
+    fn depth_of(pairs: &[(&str, &str)], entries: &[&str]) -> (u32, Vec<String>) {
+        let edges = pairs.iter().map(|(a, b)| edge(a, b)).collect();
+        let mut snap = snap_with_edges(edges, Vec::new());
+        snap.entry_points = entries.iter().map(|e| entry(e)).collect();
+        let report = compute_health(&snap);
+        (report.max_depth, report.max_depth_path)
+    }
+
+    // ── Depth: a cycle is one step, whatever its size ──
+    #[test]
+    fn cycles_do_not_inflate_depth() {
+        let chain = [("e.rs", "a.rs"), ("a.rs", "b.rs"), ("b.rs", "a.rs"), ("b.rs", "c.rs")];
+        let expected = (2, vec!["e.rs".to_string(), "a.rs".to_string(), "c.rs".to_string()]);
+        assert_eq!(depth_of(&chain, &[]), expected);
+        assert_eq!(depth_of(&chain, &["e.rs"]), expected);
+
+        let mut reversed = chain;
+        reversed.reverse();
+        assert_eq!(depth_of(&reversed, &[]), expected);
+
+        // Only a cycle: no depth and no chain.
+        assert_eq!(depth_of(&[("a.rs", "b.rs"), ("b.rs", "a.rs")], &[]), (0, vec![]));
+        assert_eq!(depth_of(&[], &[]), (0, vec![]));
+    }
+
+    // ── Depth: entry points limit what counts ──
+    #[test]
+    fn entry_points_limit_depth_to_what_they_reach() {
+        let edges = [("x.rs", "y.rs"), ("y.rs", "main.rs"), ("main.rs", "z.rs")];
+        assert_eq!(depth_of(&edges, &["main.rs"]), (1, vec!["main.rs".into(), "z.rs".into()]));
+        // An entry point outside the graph limits nothing.
+        assert_eq!(depth_of(&edges, &["other.rs"]).0, 3);
+    }
+
+    // ── Depth: equal chains give the alphabetically first path ──
+    #[test]
+    fn critical_path_breaks_ties_alphabetically() {
+        let edges = [("m.rs", "c.rs"), ("m.rs", "b.rs"), ("k.rs", "c.rs"), ("k.rs", "b.rs")];
+        for _ in 0..20 {
+            assert_eq!(depth_of(&edges, &[]), (1, vec!["k.rs".into(), "b.rs".into()]));
+        }
+    }
+
     // ── Comment ratio: simple ratio ──
     #[test]
     fn comment_ratio_computed() {

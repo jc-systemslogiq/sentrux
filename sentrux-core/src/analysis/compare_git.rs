@@ -1,8 +1,10 @@
 //! Git-backed comparison (`sentrux compare --base <ref> [head]` and `<refA>..<refB>`).
 //!
-//! Uses `git2` read-only APIs exclusively — never modifies the user's checkout,
-//! index, or branches. Materialized trees live in a private temporary directory
-//! protected by an RAII guard that removes all temporary files even after errors.
+//! Uses `git2` read-only APIs — never modifies the user's checkout, index, or
+//! branches. In a partial clone, `git fetch` first adds the missing file contents
+//! to the object store, as git itself does on demand. Materialized trees live in a
+//! private temporary directory protected by an RAII guard that removes all temporary
+//! files even after errors.
 //!
 //! Both sides are evaluated with head's `.sentrux/rules.toml` and base's exclude
 //! list, so a change cannot hide its own files: an edit to the list counts from
@@ -21,15 +23,22 @@ use crate::analysis::scanner::common::{
 use crate::analysis::scanner::scan_directory_with_options;
 use crate::metrics;
 use crate::metrics::compare::{
-    compare_reports, parse_acceptances, Acceptance, ComparableReport, CompareReport, CopiedTsConfig,
+    compare_reports, parse_acceptances, Acceptance, ComparableReport, CompareError, CompareReport,
+    CopiedTsConfig,
 };
 use crate::metrics::rules::{RulesConfig, RulesLoadError};
-use git2::{Commit, DiffFindOptions, DiffOptions, ObjectType, Repository, Tree, TreeWalkMode, TreeWalkResult};
+use git2::{
+    Commit, DiffFindOptions, DiffOptions, ErrorCode, ObjectType, OdbLookupFlags, Oid, Repository, Tree,
+    TreeWalkMode, TreeWalkResult,
+};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How far back from base a restored state may lie.
@@ -193,9 +202,13 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
     if !req.repo_path.is_dir() {
         return Err(format!("not a directory: {}", req.repo_path.display()));
     }
+    allow_partial_clones();
     let repo = Repository::discover(&req.repo_path)
         .map_err(|e| format!("not a git repository at {}: {e}", req.repo_path.display()))?;
     let targets = resolve_git_targets(&repo, req)?;
+    let compared_trees: Vec<&Tree<'_>> =
+        std::iter::once(&targets.base_subtree).chain(&targets.head_subtree).collect();
+    fetch_missing_blobs(&repo, &compared_trees).map_err(|e| e.to_string())?;
 
     let renames = detect_renames(
         &repo,
@@ -222,12 +235,7 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         None => (targets.worktree_scan_root.clone().unwrap(), None),
     };
 
-    refuse_sentrux_symlinks(&head_dir, &targets.head_label)?;
-    let head_rules = match RulesConfig::load_from_root(&head_dir) {
-        Ok(cfg) => Some(cfg),
-        Err(RulesLoadError::NotFound(_)) => None,
-        Err(e) => return Err(e.to_string()),
-    };
+    let head_rules = load_head_rules(&head_dir, &targets.head_label)?;
     let mut working_tree_tsconfigs = Vec::new();
     let mut notices = Vec::new();
     let excludes = comparison_excludes(&base_dir, &head_dir, &targets, &mut notices)?;
@@ -288,6 +296,15 @@ pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String>
         result.passed = result.restores.is_some();
     }
     Ok(result)
+}
+
+fn load_head_rules(head_dir: &Path, label: &str) -> Result<Option<RulesConfig>, String> {
+    refuse_sentrux_symlinks(head_dir, label)?;
+    match RulesConfig::load_from_root(head_dir) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(RulesLoadError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Say so when base has commits that head lacks: their effect looks like a change
@@ -381,7 +398,7 @@ fn find_restored_commit(
     Ok(None)
 }
 
-type EntryId = Option<(git2::Oid, i32)>;
+type EntryId = Option<(Oid, i32)>;
 
 fn tree_entry(tree: &Tree<'_>, path: &Path) -> EntryId {
     tree.get_path(path).ok().map(|e| (e.id(), e.filemode()))
@@ -465,7 +482,9 @@ fn scan_and_build_report(
         scan.excludes,
         rule_findings,
     );
-    Ok(ComparableReport::from_advice(advice, Some(scan.coverage)))
+    let mut report = ComparableReport::from_advice(advice, Some(scan.coverage));
+    report.has_rules_toml = Some(root.join(".sentrux/rules.toml").is_file());
+    Ok(report)
 }
 
 fn resolve_workdir_and_subprefix(
@@ -631,10 +650,109 @@ fn is_safe_relative_path(rel: &str) -> bool {
     true
 }
 
-fn materialize_blob(repo: &Repository, oid: git2::Oid, rel: &str, target_path: &Path) -> Result<(), String> {
-    let blob = repo
-        .find_blob(oid)
-        .map_err(|e| format!("failed to read git blob for {rel}: {e}"))?;
+/// libgit2 refuses to open a repository with an extension that it does not know,
+/// and a partial clone sets `extensions.partialclone`.
+fn allow_partial_clones() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: this changes a libgit2 global; `Once` runs it a single time,
+        // before this module opens a repository. On an error the repository
+        // reports the unsupported extension.
+        let _ = unsafe { git2::opts::set_extensions(&["partialclone"]) };
+    });
+}
+
+/// The remote that a partial clone gets its missing objects from.
+fn promisor_remote(repo: &Repository) -> Option<String> {
+    let config = repo.config().ok()?;
+    if let Ok(name) = config.get_string("extensions.partialclone") {
+        return Some(name);
+    }
+    let mut found = None;
+    let entries = config.entries(Some("^remote\\..*\\.promisor$")).ok()?;
+    let _ = entries.for_each(|entry| {
+        let Some(key) = entry.name() else { return };
+        if found.is_none() && config.get_bool(key).unwrap_or(false) {
+            found = key
+                .strip_prefix("remote.")
+                .and_then(|k| k.strip_suffix(".promisor"))
+                .map(String::from);
+        }
+    });
+    found
+}
+
+/// The blobs of `trees` that the object store lacks.
+fn missing_blobs(repo: &Repository, trees: &[&Tree<'_>]) -> Result<BTreeSet<Oid>, git2::Error> {
+    let odb = repo.odb()?;
+    let mut missing = BTreeSet::new();
+    for tree in trees {
+        tree.walk(TreeWalkMode::PreOrder, |_, entry| {
+            if entry.kind() == Some(ObjectType::Blob)
+                && !odb.exists_ext(entry.id(), OdbLookupFlags::NO_REFRESH)
+            {
+                missing.insert(entry.id());
+            }
+            TreeWalkResult::Ok
+        })?;
+    }
+    Ok(missing)
+}
+
+/// In a partial clone, fetch all missing blobs of `trees` in one request. libgit2
+/// does not fetch them on demand, and git would do it with one request per file.
+fn fetch_missing_blobs(repo: &Repository, trees: &[&Tree<'_>]) -> Result<(), CompareError> {
+    let Some(remote) = promisor_remote(repo) else {
+        return Ok(());
+    };
+    let fail = |detail: String| CompareError::PartialCloneMissingBlobs { detail };
+    let read_error = |e: git2::Error| fail(format!("the git trees could not be read: {e}"));
+    let missing = missing_blobs(repo, trees).map_err(read_error)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list: String = missing.iter().map(|oid| format!("{oid}\n")).collect();
+    let summary = format!("{} missing, and `git fetch {remote}` failed", missing.len());
+
+    // The same request that git makes for a missing object.
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["-c", "fetch.negotiationAlgorithm=noop", "-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+        .args(["fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no"])
+        .args(["--filter=blob:none", "--stdin", &remote])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(format!("{summary}: could not run git: {e}")))?;
+    // A write error means that git ended early; its exit status and message tell why.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(list.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| fail(format!("{summary}: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(fail(format!("{summary}: {}", stderr.trim())));
+    }
+    Ok(())
+}
+
+fn read_blob<'repo>(repo: &'repo Repository, oid: Oid, rel: &str) -> Result<git2::Blob<'repo>, String> {
+    repo.find_blob(oid).map_err(|e| {
+        if e.code() == ErrorCode::NotFound && promisor_remote(repo).is_some() {
+            CompareError::PartialCloneMissingBlobs { detail: format!("{rel} ({oid})") }.to_string()
+        } else {
+            format!("failed to read git blob for {rel}: {e}")
+        }
+    })
+}
+
+fn materialize_blob(repo: &Repository, oid: Oid, rel: &str, target_path: &Path) -> Result<(), String> {
+    let blob = read_blob(repo, oid, rel)?;
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create parent directory for {rel}: {e}"))?;
@@ -644,16 +762,14 @@ fn materialize_blob(repo: &Repository, oid: git2::Oid, rel: &str, target_path: &
 
 fn materialize_symlink(
     repo: &Repository,
-    oid: git2::Oid,
+    oid: Oid,
     rel: &str,
     target_path: &Path,
 ) -> Result<bool, String> {
     if is_sensitive_sentrux_rel(rel) {
         return Err(format!("refusing symbolic link at {rel} in git tree"));
     }
-    let blob = repo
-        .find_blob(oid)
-        .map_err(|e| format!("failed to read symlink blob for {rel}: {e}"))?;
+    let blob = read_blob(repo, oid, rel)?;
     let Ok(link_target) = std::str::from_utf8(blob.content()) else {
         return Ok(false);
     };
@@ -725,4 +841,70 @@ fn materialize_tree(
         }
     });
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test Author", "-c", "user.email=author@example.com"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .output()
+            .expect("git should run");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A remote with one file, and a clone of it without any file contents.
+    fn partial_clone(root: &Path) -> (PathBuf, Repository) {
+        let remote = root.join("remote");
+        fs::create_dir_all(remote.join("src")).unwrap();
+        fs::write(remote.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        git(&remote, &["init", "-q", "-b", "main"]);
+        git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+        git(&remote, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git(&remote, &["add", "-A"]);
+        git(&remote, &["commit", "-q", "-m", "initial"]);
+        let url = format!("file://{}", remote.display());
+        git(root, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "clone"]);
+        allow_partial_clones();
+        (remote, Repository::open(root.join("clone")).unwrap())
+    }
+
+    fn head_tree(repo: &Repository) -> Tree<'_> {
+        repo.head().unwrap().peel_to_tree().unwrap()
+    }
+
+    #[test]
+    fn partial_clone_fetches_the_missing_blobs() {
+        let temp = TempDirGuard::create("sentrux-partial-clone").unwrap();
+        let (_remote, repo) = partial_clone(temp.path());
+        let tree = head_tree(&repo);
+        assert_eq!(missing_blobs(&repo, &[&tree]).unwrap().len(), 1);
+
+        fetch_missing_blobs(&repo, &[&tree]).unwrap();
+        let dest = temp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+        assert_eq!(materialize_tree(&repo, &tree, &dest).unwrap(), vec!["src/a.ts"]);
+        assert_eq!(fs::read_to_string(dest.join("src/a.ts")).unwrap(), "export const a = 1;\n");
+    }
+
+    #[test]
+    fn partial_clone_without_its_remote_names_the_cause() {
+        let temp = TempDirGuard::create("sentrux-partial-clone").unwrap();
+        let (remote, repo) = partial_clone(temp.path());
+        fs::remove_dir_all(remote).unwrap();
+        let tree = head_tree(&repo);
+
+        let error = fetch_missing_blobs(&repo, &[&tree]).unwrap_err();
+        assert!(matches!(error, CompareError::PartialCloneMissingBlobs { .. }));
+        let text = error.to_string();
+        assert!(text.contains("partial clone") && text.contains("git fetch origin"), "{text}");
+
+        let error = materialize_tree(&repo, &tree, &temp.path().join("out")).unwrap_err();
+        assert!(error.contains("partial clone") && error.contains("src/a.ts"), "{error}");
+    }
 }

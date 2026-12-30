@@ -3,7 +3,7 @@
 use super::files::{index_file_findings_by_path, sort_file_findings};
 use super::functions::{compare_function_group, FuncContext};
 use super::{canon_path, ComparedFinding, FindingStatus};
-use crate::metrics::advisor::{Finding, FindingKind};
+use crate::metrics::advisor::{Finding, FindingKind, RuleViolationDetail};
 use crate::metrics::rules::Severity;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -358,5 +358,39 @@ fn compare_keyed_rule_violations(
             }
             (None, None) => {}
         }
+    }
+}
+
+const RULES_FILE: &str = ".sentrux/rules.toml";
+
+/// The failure for a head without the `.sentrux/rules.toml` that base has.
+pub(super) fn rules_file_removed() -> ComparedFinding {
+    let message = format!("{RULES_FILE} was removed, so boundary and threshold rules did not run");
+    ComparedFinding {
+        kind: FindingKind::RuleViolation,
+        status: FindingStatus::Introduced,
+        failing: true,
+        file: RULES_FILE.to_string(),
+        base_file: None,
+        qualified_symbol: None,
+        base_symbol: None,
+        start_line: None,
+        end_line: None,
+        base_value: None,
+        head_value: None,
+        threshold: 0,
+        cycle: None,
+        new_cycle_edges: Vec::new(),
+        accepted: None,
+        rule_violation: Some(RuleViolationDetail {
+            rule: "rules_file_removed".to_string(),
+            severity: Severity::Error,
+            message: message.clone(),
+            target_file: None,
+            reason: None,
+            from_pattern: None,
+            to_pattern: None,
+        }),
+        reason: Some(message),
     }
 }
