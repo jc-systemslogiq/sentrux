@@ -3,57 +3,12 @@
 //!
 //! Same uniform signature as handlers.rs: `fn(&Value, &Tier, &mut McpState) -> Result<Value, String>`
 
-use crate::core::snapshot::Snapshot;
-use crate::core::types::FileNode;
+use crate::metrics::file_risk::{complexity_map, known_files};
 use crate::metrics::evolution;
 use super::McpState;
 use super::registry::ToolDef;
 use crate::license::Tier;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-
-// ── Helpers (unchanged) ──
-
-pub(crate) fn build_complexity_map(snapshot: &Snapshot) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
-    collect_complexity(&snapshot.root, &mut map);
-    map
-}
-
-fn extract_max_cc(node: &FileNode) -> Option<u32> {
-    let funcs = node.sa.as_ref()?.functions.as_ref()?;
-    Some(funcs.iter().filter_map(|f| f.cc).max().unwrap_or(1))
-}
-
-fn collect_complexity(node: &FileNode, map: &mut HashMap<String, u32>) {
-    if !node.is_dir {
-        if let Some(max_cc) = extract_max_cc(node) {
-            map.insert(node.path.clone(), max_cc);
-        }
-    }
-    if let Some(children) = &node.children {
-        for child in children {
-            collect_complexity(child, map);
-        }
-    }
-}
-
-pub(crate) fn build_known_files(snapshot: &Snapshot) -> HashSet<String> {
-    let mut set = HashSet::new();
-    collect_files(&snapshot.root, &mut set);
-    set
-}
-
-fn collect_files(node: &FileNode, set: &mut HashSet<String>) {
-    if !node.is_dir {
-        set.insert(node.path.clone());
-    }
-    if let Some(children) = &node.children {
-        for child in children {
-            collect_files(child, set);
-        }
-    }
-}
 
 // ══════════════════════════════════════════════════════════════════
 //  GIT STATS (churn, hotspots, bus factor, change coupling)
@@ -80,8 +35,8 @@ fn handle_evolution(args: &Value, tier: &Tier, state: &mut McpState) -> Result<V
     let snap = state.cached_snapshot.as_ref().ok_or("No scan data. Call 'scan' first.")?;
     let days = args.get("days").and_then(|d| d.as_u64()).map(|d| d as u32);
 
-    let known = build_known_files(snap);
-    let complexity = build_complexity_map(snap);
+    let known = known_files(snap);
+    let complexity = complexity_map(snap);
 
     let report = evolution::compute_evolution(root, &known, &complexity, days)
         .map_err(|e| format!("Evolution analysis failed: {e}"))?;
@@ -188,7 +143,7 @@ pub fn test_gaps_def() -> ToolDef {
 
 fn handle_test_gaps(args: &Value, tier: &Tier, state: &mut McpState) -> Result<Value, String> {
     let snap = state.cached_snapshot.as_ref().ok_or("No scan data. Call 'scan' first.")?;
-    let complexity = build_complexity_map(snap);
+    let complexity = complexity_map(snap);
     let report = crate::metrics::testgap::compute_test_gaps(snap, &complexity);
 
     let mut result = json!({

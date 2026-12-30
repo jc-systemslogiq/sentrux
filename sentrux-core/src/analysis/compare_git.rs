@@ -16,9 +16,14 @@
 //! A change that restores an earlier state passes even when it makes findings
 //! worse, so a rollback is never blocked: see `find_restored_commit`.
 
+use crate::analysis::git_diff::{
+    open_repository, rename_map, resolve_workdir_and_subprefix, subtree_at_prefix, DiffInput,
+    FileChange,
+};
 use crate::analysis::resolver::tsconfig::TsJsResolver;
 use crate::analysis::scanner::common::{
-    is_project_excluded, load_project_excludes_canonical, normalize_path, ScanLimits, ScanOptions,
+    is_project_excluded, load_project_excludes_canonical, normalize_path, ScanCoverage, ScanLimits,
+    ScanOptions,
 };
 use crate::analysis::scanner::scan_directory_with_options;
 use crate::metrics;
@@ -26,19 +31,19 @@ use crate::metrics::compare::{
     compare_reports, parse_acceptances, Acceptance, ComparableReport, CompareError, CompareReport,
     CopiedTsConfig,
 };
+use crate::core::snapshot::Snapshot;
 use crate::metrics::rules::{RulesConfig, RulesLoadError};
 use git2::{
-    Commit, DiffFindOptions, DiffOptions, ErrorCode, ObjectType, OdbLookupFlags, Oid, Repository, Tree,
-    TreeWalkMode, TreeWalkResult,
+    Commit, ErrorCode, ObjectType, OdbLookupFlags, Oid, Repository, Tree, TreeWalkMode, TreeWalkResult,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Once};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,24 +111,25 @@ pub struct GitCompareRequest {
     pub limits: ScanLimits,
 }
 
-struct ResolvedGitTargets<'repo> {
-    worktree_scan_root: Option<PathBuf>,
-    base_full_tree: Tree<'repo>,
-    base_subtree: Tree<'repo>,
-    base_commit: Option<Commit<'repo>>,
-    base_label: String,
-    head_full_tree: Option<Tree<'repo>>,
-    head_subtree: Option<Tree<'repo>>,
-    head_commit: Option<Commit<'repo>>,
-    head_label: String,
-    subprefix: String,
+/// The two versions of a request, read from the repository.
+pub(crate) struct ResolvedGitTargets<'repo> {
+    pub worktree_scan_root: Option<PathBuf>,
+    pub base_full_tree: Tree<'repo>,
+    pub base_subtree: Tree<'repo>,
+    pub base_commit: Option<Commit<'repo>>,
+    pub base_label: String,
+    pub head_full_tree: Option<Tree<'repo>>,
+    pub head_subtree: Option<Tree<'repo>>,
+    pub head_commit: Option<Commit<'repo>>,
+    pub head_label: String,
+    pub subprefix: String,
 }
 
-fn resolve_git_targets<'repo>(
+pub(crate) fn resolve_git_targets<'repo>(
     repo: &'repo Repository,
     req: &GitCompareRequest,
 ) -> Result<ResolvedGitTargets<'repo>, String> {
-    let (worktree_scan_root, subprefix) = resolve_workdir_and_subprefix(repo, &req.repo_path)?;
+    let (worktree_scan_root, subprefix) = resolve_workdir_and_subprefix(repo, &req.repo_path);
     if req.head_ref.is_none() && worktree_scan_root.is_none() {
         return Err("cannot compare against the working tree in a bare repository".to_string());
     }
@@ -203,103 +209,171 @@ fn copy_missing_tsconfigs_for_side(
 /// for exit code 0 vs 1), or `Err(message)` when comparison could not be performed
 /// (exit code 2). Temporary directories are always removed before returning.
 pub fn run_git_compare(req: &GitCompareRequest) -> Result<CompareReport, String> {
-    if !req.repo_path.is_dir() {
-        return Err(format!("not a directory: {}", req.repo_path.display()));
-    }
-    allow_partial_clones();
-    let repo = Repository::discover(&req.repo_path)
-        .map_err(|e| format!("not a git repository at {}: {e}", req.repo_path.display()))?;
+    let repo = open_compared_repository(&req.repo_path)?;
     let targets = resolve_git_targets(&repo, req)?;
-    let compared_trees: Vec<&Tree<'_>> =
-        std::iter::once(&targets.base_subtree).chain(&targets.head_subtree).collect();
-    fetch_missing_blobs(&repo, &compared_trees, FETCH_TIMEOUT).map_err(|e| e.to_string())?;
+    compare_targets(&repo, req, &targets).map(|comparison| comparison.report)
+}
 
-    let renames = detect_renames(
-        &repo,
-        &targets.base_full_tree,
-        targets.head_full_tree.as_ref(),
-        &targets.subprefix,
-        req.tracked_only,
-    )?;
-
-    let temp_guard = TempDirGuard::create("sentrux-compare")?;
-    let base_dir = temp_guard.path().join("base");
-    fs::create_dir_all(&base_dir)
-        .map_err(|e| format!("failed to create temp base directory: {e}"))?;
-    let base_files = materialize_tree(&repo, &targets.base_subtree, &base_dir)?;
-
-    let (head_dir, head_files_opt) = match targets.head_subtree {
-        Some(ref ht) => {
-            let dir = temp_guard.path().join("head");
-            fs::create_dir_all(&dir)
-                .map_err(|e| format!("failed to create temp head directory: {e}"))?;
-            let files = materialize_tree(&repo, ht, &dir)?;
-            (dir, Some(files))
-        }
-        None => (targets.worktree_scan_root.clone().unwrap(), None),
-    };
-
-    let head_rules = load_head_rules(&head_dir, &targets.head_label)?;
-    let mut working_tree_tsconfigs = Vec::new();
-    let mut notices = Vec::new();
-    let excludes = comparison_excludes(&base_dir, &head_dir, &targets, &mut notices)?;
-    if let Some(ref wt_root) = targets.worktree_scan_root {
-        copy_missing_tsconfigs_for_side(
-            "base", &targets.base_label, &base_dir, wt_root, &base_files, &excludes,
-            &mut working_tree_tsconfigs, &mut notices,
-        );
-        if let Some(ref head_files) = head_files_opt {
-            copy_missing_tsconfigs_for_side(
-                "head", &targets.head_label, &head_dir, wt_root, head_files, &excludes,
-                &mut working_tree_tsconfigs, &mut notices,
-            );
-        }
+/// Open the repository of a comparison at a directory inside it.
+pub(crate) fn open_compared_repository(path: &Path) -> Result<Repository, String> {
+    if !path.is_dir() {
+        return Err(format!("not a directory: {}", path.display()));
     }
+    open_repository(path)
+}
 
-    let base_report = scan_and_build_report(
-        &base_dir,
-        &targets.base_label,
-        &req.limits,
-        &ScanOptions {
+/// One scanned version.
+pub(crate) struct ScannedVersion {
+    pub snapshot: Snapshot,
+    pub coverage: ScanCoverage,
+}
+
+/// A comparison with the scans that it is based on.
+pub(crate) struct GitComparison {
+    pub report: CompareReport,
+    pub base: ScannedVersion,
+    pub head: ScannedVersion,
+    /// All files that git reports as changed, also those that the scan leaves out.
+    pub changes: Vec<FileChange>,
+    /// The `.sentrux/rules.toml` of head, which applies to both versions.
+    pub rules: Option<RulesConfig>,
+}
+
+/// Both versions on disk. A commit is a temporary copy, which goes away with this value.
+struct CheckedOutVersions {
+    _temp_guard: TempDirGuard,
+    base_dir: PathBuf,
+    base_files: Vec<String>,
+    head_dir: PathBuf,
+    /// `None` if head is the working tree itself.
+    head_files: Option<Vec<String>>,
+}
+
+impl CheckedOutVersions {
+    /// How to scan base and head with the same exclude list.
+    fn scan_options(&self, tracked_only: bool, excludes: Vec<String>) -> (ScanOptions, ScanOptions) {
+        let base = ScanOptions {
             tracked_only: false,
             exclude_overrides: Some(excludes.clone()),
-            explicit_files: Some(base_files),
-        },
-        head_rules.as_ref(),
-    )?;
-    let head_scan_opts = ScanOptions {
-        tracked_only: head_files_opt.is_none() && req.tracked_only,
-        exclude_overrides: Some(excludes),
-        explicit_files: head_files_opt,
-    };
-    let head_report = scan_and_build_report(
-        &head_dir,
-        &targets.head_label,
-        &req.limits,
-        &head_scan_opts,
-        head_rules.as_ref(),
-    )?;
+            explicit_files: Some(self.base_files.clone()),
+        };
+        let head = ScanOptions {
+            tracked_only: self.head_files.is_none() && tracked_only,
+            exclude_overrides: Some(excludes),
+            explicit_files: self.head_files.clone(),
+        };
+        (base, head)
+    }
+}
 
-    let mut result = compare_reports(
-        &base_report,
-        &head_report,
-        &renames,
-        &targets.base_label,
-        &targets.head_label,
-    )
-    .map_err(|e| e.to_string())?;
-    result.working_tree_tsconfigs = working_tree_tsconfigs;
-    result.notices = notices;
-    note_base_not_in_head(&repo, &targets, &mut result.notices);
-    let acceptances = read_acceptances(&repo, &targets, &mut result.notices)?;
+fn check_out_versions(
+    repo: &Repository,
+    targets: &ResolvedGitTargets<'_>,
+) -> Result<CheckedOutVersions, String> {
+    let temp_guard = TempDirGuard::create("sentrux-compare")?;
+    let copy = |tree: &Tree<'_>, side: &str| -> Result<(PathBuf, Vec<String>), String> {
+        let dir = temp_guard.path().join(side);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create temp {side} directory: {e}"))?;
+        let files = materialize_tree(repo, tree, &dir)?;
+        Ok((dir, files))
+    };
+    let (base_dir, base_files) = copy(&targets.base_subtree, "base")?;
+    let (head_dir, head_files) = match (&targets.head_subtree, &targets.worktree_scan_root) {
+        (Some(tree), _) => {
+            let (dir, files) = copy(tree, "head")?;
+            (dir, Some(files))
+        }
+        (None, Some(root)) => (root.clone(), None),
+        (None, None) => return Err("there is no working tree to compare".to_string()),
+    };
+    Ok(CheckedOutVersions { _temp_guard: temp_guard, base_dir, base_files, head_dir, head_files })
+}
+
+/// Copy the generated tsconfig files that a commit copy lacks from the working tree.
+fn copy_missing_tsconfigs(
+    versions: &CheckedOutVersions,
+    targets: &ResolvedGitTargets<'_>,
+    excludes: &[String],
+    notices: &mut Vec<String>,
+) -> Vec<CopiedTsConfig> {
+    let mut copied = Vec::new();
+    let Some(wt_root) = &targets.worktree_scan_root else {
+        return copied;
+    };
+    copy_missing_tsconfigs_for_side(
+        "base", &targets.base_label, &versions.base_dir, wt_root, &versions.base_files, excludes,
+        &mut copied, notices,
+    );
+    if let Some(head_files) = &versions.head_files {
+        copy_missing_tsconfigs_for_side(
+            "head", &targets.head_label, &versions.head_dir, wt_root, head_files, excludes,
+            &mut copied, notices,
+        );
+    }
+    copied
+}
+
+/// Compare the versions that `resolve_git_targets` found for `req`.
+pub(crate) fn compare_targets(
+    repo: &Repository,
+    req: &GitCompareRequest,
+    targets: &ResolvedGitTargets<'_>,
+) -> Result<GitComparison, String> {
+    let compared_trees: Vec<&Tree<'_>> =
+        std::iter::once(&targets.base_subtree).chain(&targets.head_subtree).collect();
+    fetch_missing_blobs(repo, &compared_trees, FETCH_TIMEOUT).map_err(|e| e.to_string())?;
+
+    let changes = DiffInput {
+        repo,
+        base: &targets.base_full_tree,
+        head: targets.head_full_tree.as_ref(),
+        subprefix: &targets.subprefix,
+        tracked_only: req.tracked_only,
+    }
+    .changed_files()?;
+
+    let versions = check_out_versions(repo, targets)?;
+    let rules = load_head_rules(&versions.head_dir, &targets.head_label)?;
+    let mut notices = Vec::new();
+    let excludes =
+        comparison_excludes(&versions.base_dir, &versions.head_dir, targets, &mut notices)?;
+    let working_tree_tsconfigs = copy_missing_tsconfigs(&versions, targets, &excludes, &mut notices);
+
+    let (base_label, head_label) = (&targets.base_label, &targets.head_label);
+    let (base_options, head_options) = versions.scan_options(req.tracked_only, excludes);
+    let scan = |dir: &Path, label: &str, options: &ScanOptions| {
+        scan_and_build_report(dir, label, &req.limits, options, rules.as_ref())
+    };
+    let (base_report, base) = scan(&versions.base_dir, base_label, &base_options)?;
+    let (head_report, head) = scan(&versions.head_dir, head_label, &head_options)?;
+
+    let renames = rename_map(&changes);
+    let mut report = compare_reports(&base_report, &head_report, &renames, base_label, head_label)
+        .map_err(|e| e.to_string())?;
+    report.working_tree_tsconfigs = working_tree_tsconfigs;
+    report.notices = notices;
+    judge_against_history(repo, targets, &mut report)?;
+    Ok(GitComparison { report, base, head, changes, rules })
+}
+
+/// Apply what the commits say about the result: missing base commits, accepted
+/// results and exact restores.
+fn judge_against_history(
+    repo: &Repository,
+    targets: &ResolvedGitTargets<'_>,
+    report: &mut CompareReport,
+) -> Result<(), String> {
+    note_base_not_in_head(repo, targets, &mut report.notices);
+    let acceptances = read_acceptances(repo, targets, &mut report.notices)?;
     if !acceptances.is_empty() {
-        result.apply_acceptances(&acceptances);
+        report.apply_acceptances(&acceptances);
     }
-    if !result.passed {
-        result.restores = find_restored_commit(&repo, &targets, &mut result.notices)?;
-        result.passed = result.restores.is_some();
+    if !report.passed {
+        report.restores = find_restored_commit(repo, targets, &mut report.notices)?;
+        report.passed = report.restores.is_some();
     }
-    Ok(result)
+    Ok(())
 }
 
 fn load_head_rules(head_dir: &Path, label: &str) -> Result<Option<RulesConfig>, String> {
@@ -456,7 +530,7 @@ fn scan_and_build_report(
     limits: &ScanLimits,
     options: &ScanOptions,
     rules_cfg: Option<&RulesConfig>,
-) -> Result<ComparableReport, String> {
+) -> Result<(ComparableReport, ScannedVersion), String> {
     let root_str = root
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 path: {}", root.display()))?;
@@ -486,51 +560,10 @@ fn scan_and_build_report(
         scan.excludes,
         rule_findings,
     );
-    let mut report = ComparableReport::from_advice(advice, Some(scan.coverage));
+    let mut report = ComparableReport::from_advice(advice, Some(scan.coverage.clone()));
     report.has_rules_toml = Some(root.join(".sentrux/rules.toml").is_file());
     report.has_active_rules = RulesConfig::load_from_root(root).ok().map(|cfg| cfg.has_active_rules());
-    Ok(report)
-}
-
-fn resolve_workdir_and_subprefix(
-    repo: &Repository,
-    scan_path: &Path,
-) -> Result<(Option<PathBuf>, String), String> {
-    let Some(workdir) = repo.workdir() else {
-        return Ok((None, String::new()));
-    };
-    let workdir_canon = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
-    let scan_canon = scan_path
-        .canonicalize()
-        .unwrap_or_else(|_| scan_path.to_path_buf());
-    let subprefix = match scan_canon.strip_prefix(&workdir_canon) {
-        Ok(rel) if !rel.as_os_str().is_empty() => normalize_path(rel.to_string_lossy()),
-        _ => String::new(),
-    };
-    Ok((Some(scan_canon), subprefix))
-}
-
-fn subtree_at_prefix<'repo>(
-    repo: &'repo Repository,
-    full_tree: &Tree<'repo>,
-    subprefix: &str,
-    ref_name: &str,
-) -> Result<Tree<'repo>, String> {
-    if subprefix.is_empty() {
-        return repo
-            .find_tree(full_tree.id())
-            .map_err(|e| format!("failed to read tree for '{ref_name}': {e}"));
-    }
-    let entry = full_tree.get_path(Path::new(subprefix)).map_err(|e| {
-        format!("path '{subprefix}' not found in '{ref_name}': {e}")
-    })?;
-    if entry.kind() != Some(ObjectType::Tree) {
-        return Err(format!("path '{subprefix}' in '{ref_name}' is not a directory"));
-    }
-    repo.find_tree(entry.id())
-        .map_err(|e| format!("failed to read subtree '{subprefix}' in '{ref_name}': {e}"))
+    Ok((report, ScannedVersion { snapshot: scan.snapshot, coverage: scan.coverage }))
 }
 
 fn short_id(obj: &git2::Object<'_>) -> String {
@@ -548,74 +581,6 @@ fn format_ref_label(repo: &Repository, obj: &git2::Object<'_>, raw_ref: &str) ->
     } else {
         format!("{raw_ref} ({short})")
     }
-}
-
-fn detect_renames(
-    repo: &Repository,
-    base_tree: &Tree<'_>,
-    head_tree: Option<&Tree<'_>>,
-    subprefix: &str,
-    tracked_only: bool,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut diff_opts = DiffOptions::new();
-    if !subprefix.is_empty() {
-        diff_opts.pathspec(subprefix);
-    }
-
-    let mut diff = match head_tree {
-        Some(ht) => repo
-            .diff_tree_to_tree(Some(base_tree), Some(ht), Some(&mut diff_opts))
-            .map_err(|e| format!("git diff failed: {e}"))?,
-        None => {
-            if !tracked_only {
-                diff_opts
-                    .include_untracked(true)
-                    .recurse_untracked_dirs(true)
-                    .show_untracked_content(true);
-            }
-            repo.diff_tree_to_workdir_with_index(Some(base_tree), Some(&mut diff_opts))
-                .map_err(|e| format!("git diff against working tree failed: {e}"))?
-        }
-    };
-
-    let mut find_opts = DiffFindOptions::new();
-    find_opts.renames(true).rename_limit(2000);
-    if head_tree.is_none() && !tracked_only {
-        find_opts.for_untracked(true);
-    }
-    diff.find_similar(Some(&mut find_opts))
-        .map_err(|e| format!("git rename detection failed: {e}"))?;
-
-    let prefix_slash = if subprefix.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", subprefix.trim_end_matches('/'))
-    };
-
-    let mut renames = BTreeMap::new();
-    for delta in diff.deltas() {
-        if delta.status() != git2::Delta::Renamed {
-            continue;
-        }
-        let (Some(old_p), Some(new_p)) = (delta.old_file().path(), delta.new_file().path()) else {
-            continue;
-        };
-        let old_norm = normalize_path(old_p.to_string_lossy());
-        let new_norm = normalize_path(new_p.to_string_lossy());
-        let (old_rel, new_rel) = if prefix_slash.is_empty() {
-            (old_norm, new_norm)
-        } else {
-            let (Some(o), Some(n)) = (
-                old_norm.strip_prefix(&prefix_slash),
-                new_norm.strip_prefix(&prefix_slash),
-            ) else {
-                continue;
-            };
-            (o.to_string(), n.to_string())
-        };
-        renames.insert(old_rel, new_rel);
-    }
-    Ok(renames)
 }
 
 fn is_sensitive_sentrux_rel(rel: &str) -> bool {
@@ -653,18 +618,6 @@ fn is_safe_relative_path(rel: &str) -> bool {
         }
     }
     true
-}
-
-/// libgit2 refuses to open a repository with an extension that it does not know,
-/// and a partial clone sets `extensions.partialclone`.
-fn allow_partial_clones() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: this changes a libgit2 global; `Once` runs it a single time,
-        // before this module opens a repository. On an error the repository
-        // reports the unsupported extension.
-        let _ = unsafe { git2::opts::set_extensions(&["partialclone"]) };
-    });
 }
 
 /// The remote that a partial clone gets its missing objects from.
@@ -911,6 +864,7 @@ fn materialize_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::git_diff::allow_partial_clones;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")

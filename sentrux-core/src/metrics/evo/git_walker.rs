@@ -4,11 +4,18 @@
 //! no shell-out to `git`. Designed for efficient sequential walking
 //! with early cutoff by date.
 
-use git2::{Repository, Sort};
+use crate::analysis::git_diff::{open_repository, resolve_workdir_and_subprefix};
+use crate::analysis::scanner::common::normalize_path;
+use git2::{ErrorCode, Oid, Repository, Sort};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Maximum files per commit to consider (skip mega-merges that add noise).
 const MAX_FILES_PER_COMMIT: usize = 50;
+
+/// What to tell the user about the history of a shallow clone.
+pub(crate) const SHALLOW_NOTICE: &str =
+    "this is a shallow clone: changes before its oldest commit are missing";
 
 // ── Public types ──
 
@@ -30,25 +37,41 @@ pub(crate) struct CommitFile {
 /// Walk the git log from HEAD back `lookback_days` days, collecting per-commit records.
 ///
 /// Skips merge commits and mega-commits (> 50 files). Returns records in
-/// reverse chronological order.
+/// reverse chronological order, and none for a repository without commits.
 pub(crate) fn walk_git_log(root: &Path, lookback_days: u32) -> Result<Vec<CommitRecord>, String> {
-    let repo = Repository::discover(root).map_err(|e| format!("Git discover failed: {e}"))?;
-    let workdir = repo
-        .workdir()
-        .ok_or("Bare repository — no working directory")?;
+    let repo = open_repository(root)?;
+    let (Some(_), prefix) = resolve_workdir_and_subprefix(&repo, root) else {
+        return Err("Bare repository — no working directory".to_string());
+    };
 
     let cutoff = epoch_now() - (lookback_days as i64 * 86400);
 
+    let head = match repo.head().and_then(|head| head.peel_to_commit()) {
+        Ok(commit) => commit.id(),
+        Err(e) if e.code() == ErrorCode::UnbornBranch => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read the checked-out commit: {e}")),
+    };
+    walk_history(&repo, head, cutoff, &prefix)
+}
+
+/// Like `walk_git_log`, from the commit `start` back to the time `cutoff` (Unix seconds).
+/// `prefix` is the scanned directory within the repository, or empty.
+pub(crate) fn walk_history(
+    repo: &Repository,
+    start: Oid,
+    cutoff: i64,
+    prefix: &str,
+) -> Result<Vec<CommitRecord>, String> {
     let mut revwalk = repo.revwalk().map_err(|e| format!("Revwalk failed: {e}"))?;
     revwalk.set_sorting(Sort::TIME).map_err(|e| format!("Sort failed: {e}"))?;
-    revwalk.push_head().map_err(|e| format!("Push HEAD failed: {e}"))?;
+    revwalk.push(start).map_err(|e| format!("Cannot walk from {start}: {e}"))?;
 
-    let prefix = scan_root_prefix(root, workdir);
-    let (records, skip_counts) = collect_commits(&repo, revwalk, cutoff, &prefix);
+    let (records, skip_counts) = collect_commits(repo, revwalk, cutoff, prefix);
 
     let total_skipped = skip_counts.oid + skip_counts.commit + skip_counts.parse;
     if total_skipped > 0 {
-        eprintln!(
+        // Merge commits are among them, so this is no reason to warn.
+        crate::debug_log!(
             "[evolution] walked {} commits, skipped {} (oid_err={}, commit_err={}, unparseable={})",
             records.len() + total_skipped as usize, total_skipped,
             skip_counts.oid, skip_counts.commit, skip_counts.parse
@@ -74,6 +97,7 @@ fn collect_commits(
 ) -> (Vec<CommitRecord>, SkipCounts) {
     let mut records = Vec::new();
     let mut skips = SkipCounts { oid: 0, commit: 0, parse: 0 };
+    let boundary = shallow_boundary(repo);
 
     for oid_result in revwalk {
         let oid = match oid_result {
@@ -86,6 +110,10 @@ fn collect_commits(
         };
         if commit.time().seconds() < cutoff {
             break;
+        }
+        if boundary.contains(&oid) {
+            skips.parse += 1;
+            continue;
         }
         match parse_commit(repo, &commit, prefix) {
             Some(record) => records.push(record),
@@ -105,19 +133,18 @@ pub(crate) fn epoch_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Determine the scan root relative to the workdir, for path filtering.
-fn scan_root_prefix(root: &Path, workdir: &Path) -> String {
-    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let workdir_canonical = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
-    root_canonical
-        .strip_prefix(&workdir_canonical)
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .to_string()
+/// The oldest commits of a shallow clone. libgit2 shows them without a parent, like a
+/// first commit, so a diff would take every file for a change.
+fn shallow_boundary(repo: &Repository) -> HashSet<Oid> {
+    std::fs::read_to_string(repo.commondir().join("shallow"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| Oid::from_str(line.trim()).ok())
+        .collect()
 }
 
 /// Parse a single commit into a CommitRecord, returning None for merge commits,
-/// mega-commits, or commits that produce no relevant files.
+/// mega-commits, commits whose parent is missing, or commits that produce no relevant files.
 fn parse_commit(
     repo: &Repository,
     commit: &git2::Commit<'_>,
@@ -136,7 +163,11 @@ fn parse_commit(
             return None;
         }
     };
-    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    // Only a first commit adds all its files; a parent that cannot be read is no reason to.
+    let parent_tree = match commit.parent_count() {
+        0 => None,
+        _ => Some(commit.parent(0).and_then(|parent| parent.tree()).ok()?),
+    };
     let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) {
         Ok(d) => d,
         Err(e) => {
@@ -144,11 +175,6 @@ fn parse_commit(
             return None;
         }
     };
-
-    if let Err(e) = diff.stats() {
-        crate::debug_log!("[evolution] commit {}: diff.stats() failed: {}", commit.id(), e);
-        return None;
-    }
 
     let num_deltas = diff.deltas().len();
     if num_deltas > MAX_FILES_PER_COMMIT {
@@ -175,7 +201,7 @@ fn collect_diff_files(diff: &git2::Diff<'_>, prefix: &str) -> Vec<CommitFile> {
             .new_file()
             .path()
             .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string());
+            .map(|p| normalize_path(p.to_string_lossy()));
         let path = match path {
             Some(p) => p,
             None => continue,
@@ -194,6 +220,7 @@ fn collect_diff_files(diff: &git2::Diff<'_>, prefix: &str) -> Vec<CommitFile> {
 }
 
 /// Extract added/removed line counts from a diff patch for a specific delta index.
+/// Both are 0 if a partial clone lacks the file contents.
 fn get_patch_stats(diff: &git2::Diff, delta_idx: usize) -> (u32, u32) {
     let mut added = 0u32;
     let mut removed = 0u32;

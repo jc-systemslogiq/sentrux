@@ -75,8 +75,11 @@ pub struct TestGapReport {
     /// Coverage score [0,1]: same as coverage_ratio.
     pub coverage_score: f64,
 
-    /// Untested files ranked by risk (complexity × fan-in).
+    /// Untested files ranked by risk (complexity × fan-in), at most 50.
     pub gaps: Vec<TestGap>,
+
+    /// Every source file with zero test imports, sorted by path.
+    pub untested: Vec<String>,
 
     /// Test files and what they cover.
     pub test_coverage: Vec<TestCoverage>,
@@ -139,6 +142,8 @@ pub fn compute_test_gaps(
     // Build gap list ranked by risk
     let gaps = build_risk_gaps(&untested, complexity_map, &fan_in, &file_langs);
 
+    let mut untested: Vec<String> = untested.into_iter().map(String::from).collect();
+    untested.sort_unstable();
     let source_count = source_files.len();
     let coverage_ratio = if source_count > 0 {
         tested_count as f64 / source_count as f64
@@ -154,6 +159,7 @@ pub fn compute_test_gaps(
         coverage_ratio,
         coverage_score: coverage_ratio,
         gaps,
+        untested,
         test_coverage,
     }
 }
@@ -203,7 +209,7 @@ fn build_risk_gaps(
         })
         .collect();
 
-    gaps.sort_by(|a, b| b.risk_score.cmp(&a.risk_score));
+    gaps.sort_by(|a, b| b.risk_score.cmp(&a.risk_score).then_with(|| a.file.cmp(&b.file)));
     gaps.truncate(50);
     gaps
 }

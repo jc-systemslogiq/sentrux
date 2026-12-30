@@ -109,7 +109,7 @@ pub struct EvolutionReport {
     /// Per-file churn (commit count + lines added/removed).
     pub churn: HashMap<String, FileChurn>,
 
-    /// Change coupling: file pairs that frequently co-change.
+    /// Change coupling: the file pairs that most often co-change, strongest first (at most 50).
     pub coupling_pairs: Vec<CouplingPair>,
 
     /// Temporal hotspots: churn × complexity risk score.
@@ -284,11 +284,27 @@ pub(crate) fn compute_churn(
 
 // ── Change coupling ──
 
+/// Longest list of coupled pairs in an `EvolutionReport`.
+const MAX_COUPLING_PAIRS: usize = 50;
+
+/// The strongest pairs of the whole repository.
 pub(crate) fn compute_coupling(
     records: &[CommitRecord],
     known_files: &HashSet<String>,
 ) -> Vec<CouplingPair> {
-    let (file_commit_count, pair_count) = aggregate_co_changes(records, known_files);
+    let mut pairs = compute_coupling_where(records, known_files, |_, _| true);
+    pairs.truncate(MAX_COUPLING_PAIRS);
+    pairs
+}
+
+/// All coupled pairs that `eligible` accepts, strongest first. Other pairs are not
+/// even counted, so a caller with a narrow question gets a complete, short list.
+pub(crate) fn compute_coupling_where(
+    records: &[CommitRecord],
+    known_files: &HashSet<String>,
+    eligible: impl Fn(&str, &str) -> bool,
+) -> Vec<CouplingPair> {
+    let (file_commit_count, pair_count) = aggregate_co_changes(records, known_files, eligible);
 
     let mut pairs: Vec<CouplingPair> = pair_count
         .into_par_iter()
@@ -322,7 +338,6 @@ pub(crate) fn compute_coupling(
             .then_with(|| a.file_a.cmp(&b.file_a))
             .then_with(|| a.file_b.cmp(&b.file_b))
     });
-    pairs.truncate(50);
     pairs
 }
 
@@ -331,10 +346,17 @@ const MAX_FILES_PER_COMMIT: usize = 50;
 
 /// Count all pairs of co-changed files within a commit's file list.
 /// Caps at MAX_FILES_PER_COMMIT to bound quadratic pair generation.
-fn count_file_pairs(files: &[&str], pair_count: &mut HashMap<(String, String), u32>) {
+fn count_file_pairs(
+    files: &[&str],
+    eligible: &impl Fn(&str, &str) -> bool,
+    pair_count: &mut HashMap<(String, String), u32>,
+) {
     let capped = &files[..files.len().min(MAX_FILES_PER_COMMIT)];
     for i in 0..capped.len() {
         for j in (i + 1)..capped.len() {
+            if !eligible(capped[i], capped[j]) {
+                continue;
+            }
             let (a, b) = if capped[i] < capped[j] {
                 (capped[i].to_string(), capped[j].to_string())
             } else {
@@ -348,6 +370,7 @@ fn count_file_pairs(files: &[&str], pair_count: &mut HashMap<(String, String), u
 fn aggregate_co_changes(
     records: &[CommitRecord],
     known_files: &HashSet<String>,
+    eligible: impl Fn(&str, &str) -> bool,
 ) -> (HashMap<String, u32>, HashMap<(String, String), u32>) {
     let mut file_commit_count: HashMap<String, u32> = HashMap::new();
     let mut pair_count: HashMap<(String, String), u32> = HashMap::new();
@@ -363,7 +386,7 @@ fn aggregate_co_changes(
         for &f in &files {
             *file_commit_count.entry(f.to_string()).or_default() += 1;
         }
-        count_file_pairs(&files, &mut pair_count);
+        count_file_pairs(&files, &eligible, &mut pair_count);
     }
 
     (file_commit_count, pair_count)

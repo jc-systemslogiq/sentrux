@@ -18,6 +18,9 @@ pub mod compare;
 pub mod cross_validation; // FREE: compression-based quality cross-check
 pub mod cycles;
 pub mod dsm;
+pub mod file_risk;
+pub mod git_debt;
+pub mod review;
 pub mod root_causes;
 pub mod stability;
 pub mod testgap;
