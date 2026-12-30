@@ -219,29 +219,155 @@ fn a_writable_home_gets_no_plugins_directory() {
     assert!(!sandbox.home().join(".sentrux").exists());
 }
 
+/// Run a command against `plugins`; returns its exit status, stdout and stderr.
+fn run_with_plugins(sandbox: &Sandbox, plugins: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = sandbox.command(args).env("SENTRUX_PLUGINS_DIR", plugins).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    (out.status.success(), stdout, stderr)
+}
+
+fn grammar_path(plugins: &Path, lang: &str) -> PathBuf {
+    let dir = plugins.join(lang).join("grammars");
+    fs::create_dir_all(&dir).unwrap();
+    dir.join(PluginManifest::grammar_filename())
+}
+
 #[test]
-fn installed_plugin_configs_and_broken_overrides_fall_back_to_the_bundled_grammar() {
-    let sandbox = Sandbox::new("override");
+fn a_config_without_a_grammar_binary_keeps_the_bundled_grammar() {
+    let sandbox = Sandbox::new("config_only");
     let plugins = sandbox.root.join("plugins");
-    let run = |args: &[&str]| {
-        let out = sandbox.command(args).env("SENTRUX_PLUGINS_DIR", &plugins).output().unwrap();
-        assert!(out.status.success(), "{args:?}: {:?}", text(&out));
-        text(&out)
-    };
+    let (synced, _, stderr) = run_with_plugins(&sandbox, &plugins, &["plugin", "sync"]);
+    assert!(synced, "{stderr}");
+    assert!(plugins.join("rust/plugin.toml").is_file());
 
-    // A config without a grammar binary, as written by `plugin sync`, overrides nothing.
-    fs::create_dir_all(plugins.join("rust/grammars")).unwrap();
-    let (list, _) = run(&["plugin", "list"]);
-    assert!(list.contains("(bundled)") && !list.contains("(error)"), "{list}");
-    assert_eq!(run(&["check", "."]).1, "");
+    let (_, list, _) = run_with_plugins(&sandbox, &plugins, &["plugin", "list"]);
+    for lang in LANGUAGES {
+        let line = list.lines().find(|l| l.trim_start().starts_with(&format!("{lang} v")));
+        assert!(line.is_some_and(|l| l.ends_with("(bundled)")), "{lang}: {list}");
+    }
+    let (passed, _, stderr) = run_with_plugins(&sandbox, &plugins, &["check", "."]);
+    assert!(passed && stderr.is_empty(), "{stderr}");
+}
 
-    // A grammar that cannot be loaded is reported, and the bundled one is used.
-    let grammar: &Path = &plugins.join("rust/grammars").join(PluginManifest::grammar_filename());
-    fs::write(grammar, b"not-a-shared-library").unwrap();
-    let (list, _) = run(&["plugin", "list"]);
-    assert!(list.contains("(error)"), "{list}");
-    let (_, warning) = run(&["check", "."]);
-    assert!(warning.contains("using the bundled rust grammar"), "{warning}");
+/// `gate` and `compare` need a baseline and a commit, so create both before breaking the plugin.
+fn assert_strict_commands_fail_closed_for_rust(label: &str, install: impl Fn(&Path)) {
+    let sandbox = Sandbox::new(label);
+    let plugins = sandbox.root.join("plugins");
+    sandbox.run_ok(&["gate", "--save", "."]);
+    for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-q", "-m", "initial"]] {
+        let status = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(sandbox.project())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    sandbox.run_ok(&["gate", "."]);
+    sandbox.run_ok(&["compare", "--base", "HEAD"]);
+
+    install(&grammar_path(&plugins, "rust"));
+    for args in [
+        &["check", "."][..],
+        &["gate", "."],
+        &["gate", "--save", "."],
+        &["compare", "--base", "HEAD"],
+        &["debt", "--format", "json", "."],
+    ] {
+        let (passed, stdout, stderr) = run_with_plugins(&sandbox, &plugins, args);
+        assert!(!passed, "{label} {args:?} must fail\n{stdout}");
+        assert!(stderr.contains("rust"), "{label} {args:?}: {stderr}");
+    }
+
+    let (_, report, _) = run_with_plugins(&sandbox, &plugins, &["check", "--format", "json", "."]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["passed"], false);
+    let missing = report["coverage"]["missing_grammars"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{label}: {report}");
+    assert_eq!(missing[0]["language"], "rust");
+    assert_eq!(report["coverage"]["languages"]["python"]["parsed"], 2);
+
+    let (_, list, _) = run_with_plugins(&sandbox, &plugins, &["plugin", "list"]);
+    assert!(list.contains("(error)") && !list.contains("rust v"), "{label}: {list}");
+}
+
+#[test]
+fn a_corrupt_override_fails_closed() {
+    assert_strict_commands_fail_closed_for_rust("corrupt", |grammar| {
+        fs::write(grammar, b"not-a-shared-library").unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_override_symlink_fails_closed() {
+    assert_strict_commands_fail_closed_for_rust("dangling", |grammar| {
+        std::os::unix::fs::symlink("/nonexistent/grammar", grammar).unwrap();
+    });
+}
+
+#[test]
+fn a_broken_override_declared_display_only_still_fails_closed() {
+    assert_strict_commands_fail_closed_for_rust("display_only", |grammar| {
+        fs::write(grammar, b"not-a-shared-library").unwrap();
+        let dir = grammar.parent().unwrap().parent().unwrap();
+        fs::create_dir_all(dir.join("queries")).unwrap();
+        fs::write(dir.join("queries/tags.scm"), "").unwrap();
+        fs::write(
+            dir.join("plugin.toml"),
+            "[plugin]\nname = \"rust\"\ndisplay_name = \"Rust\"\nversion = \"9.9.9\"\nextensions = [\"rs\"]\n\
+             [grammar]\nsource = \"\"\nref = \"\"\nabi_version = 14\n[queries]\ncapabilities = []\n",
+        )
+        .unwrap();
+    });
+}
+
+/// Compile the vendored Vue grammar as a shared library, to install it as a plugin.
+#[cfg(unix)]
+fn build_vue_grammar(dest: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sentrux-core/vendor/tree-sitter-vue/src");
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-w", "-I"])
+        .arg(&src)
+        .args([src.join("parser.c"), src.join("scanner.c")])
+        .arg("-o")
+        .arg(dest)
+        .status()
+        .expect("a C compiler is needed to build this crate");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_installed_plugin_uses_its_own_config_and_falls_back_to_the_embedded_one() {
+    let sandbox = Sandbox::new("own_config");
+    let plugins = sandbox.root.join("plugins");
+    build_vue_grammar(&grammar_path(&plugins, "vue"));
+
+    // Only a grammar binary: the embedded config is used.
+    let (_, list, _) = run_with_plugins(&sandbox, &plugins, &["plugin", "list"]);
+    assert!(list.lines().any(|l| l == "  vue v0.2.0 [vue] — Vue"), "{list}");
+    let (passed, _, stderr) = run_with_plugins(&sandbox, &plugins, &["check", "."]);
+    assert!(passed, "{stderr}");
+
+    // A plugin.toml on disk replaces the embedded one.
+    let dir = plugins.join("vue");
+    let (_, embedded, query) = plugin::embedded::EMBEDDED_PLUGINS
+        .iter()
+        .find(|(name, _, _)| *name == "vue")
+        .unwrap();
+    fs::write(dir.join("plugin.toml"), embedded.replace("0.2.0", "9.9.9")).unwrap();
+    fs::create_dir_all(dir.join("queries")).unwrap();
+    fs::write(dir.join("queries/tags.scm"), query).unwrap();
+    let (_, list, _) = run_with_plugins(&sandbox, &plugins, &["plugin", "list"]);
+    assert!(list.lines().any(|l| l == "  vue v9.9.9 [vue] — Vue"), "{list}");
+
+    // So does a tags.scm: one that does not fit the grammar is reported, not replaced.
+    fs::write(dir.join("queries/tags.scm"), "(no_such_node) @definition.module").unwrap();
+    let (_, list, _) = run_with_plugins(&sandbox, &plugins, &["plugin", "list"]);
+    assert!(list.contains("no_such_node"), "{list}");
+    let (passed, _, stderr) = run_with_plugins(&sandbox, &plugins, &["check", "."]);
+    assert!(!passed && stderr.contains("vue"), "{stderr}");
 }
 
 #[cfg(not(feature = "gui"))]

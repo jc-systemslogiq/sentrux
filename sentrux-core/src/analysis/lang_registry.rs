@@ -8,7 +8,6 @@
 //! add further languages and can replace a bundled one.
 
 use crate::analysis::plugin::profile::{LanguageProfile, DEFAULT_PROFILE};
-use crate::analysis::plugin::PluginSource;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tree_sitter::{Language, Query};
@@ -186,18 +185,7 @@ impl LangRegistry {
         let (plugins, errors) = crate::analysis::plugin::load_all_plugins();
         for err in &errors {
             crate::debug_log!("[plugin] Error: {}: {}", err.plugin_dir.display(), err.error);
-            let bundled_fallback = plugins.iter().find(|p| {
-                p.source == PluginSource::Bundled
-                    && err.plugin_dir.file_name().is_some_and(|dir| dir == p.name.as_str())
-            });
-            if let Some(plugin) = bundled_fallback {
-                eprintln!(
-                    "Warning: installed plugin {} failed to load, using the bundled {} grammar: {}",
-                    err.plugin_dir.display(), plugin.name, err.error
-                );
-            } else {
-                self.register_failed_plugin_metadata(&err.plugin_dir, &err.error);
-            }
+            self.register_failed_plugin_metadata(&err.plugin_dir, &err.error);
             self.failed.push(format!("{}: {}", err.plugin_dir.display(), err.error));
         }
         for plugin in plugins {
@@ -324,7 +312,9 @@ impl LangRegistry {
             .and_then(|q| q.get("capabilities"))
             .and_then(|v| v.as_array())
         {
-            Some(caps) if caps.is_empty() => {
+            // A broken override must not turn a bundled language into a display-only one:
+            // its files would then be left out of the coverage check.
+            Some(caps) if caps.is_empty() && !crate::analysis::plugin::is_bundled(&name) => {
                 self.display_only_langs.insert(name.clone());
                 self.analyzable_langs.remove(&name);
             }

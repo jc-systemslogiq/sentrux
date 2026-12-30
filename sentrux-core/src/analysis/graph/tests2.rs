@@ -518,6 +518,7 @@ mod tests {
     /// `import "github.com/user/repo/parser"` strips to "parser" — matches
     /// multiple .go files. directory_is_package = true means this is correct.
     #[test]
+    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn go_flat_package_single_segment_resolves() {
         let tmp = std::env::temp_dir().join("sentrux_test_go_flat_pkg");
         let _ = std::fs::remove_dir_all(&tmp);

@@ -25,6 +25,17 @@ pub use profile::{LanguageProfile, LanguageSemantics, LanguageThresholds, Comple
 /// True when the core language grammars are compiled into this binary.
 pub const HAS_BUNDLED_GRAMMARS: bool = cfg!(feature = "bundled-grammars");
 
+/// True when the grammar for `lang` is compiled into this binary.
+pub fn is_bundled(lang: &str) -> bool {
+    #[cfg(feature = "bundled-grammars")]
+    return bundled::names().any(|name| name == lang);
+    #[cfg(not(feature = "bundled-grammars"))]
+    {
+        let _ = lang;
+        false
+    }
+}
+
 fn sync_single_plugin(
     dir: &std::path::Path,
     name: &str,

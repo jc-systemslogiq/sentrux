@@ -128,7 +128,7 @@ brew update && brew upgrade sentrux
 cargo build --release --no-default-features --features bundled-grammars
 ```
 
-This binary has every CLI and MCP command but no GUI, so it needs no GTK, X11 or Wayland libraries. The Bash, JavaScript, Python, Rust, Swift, TSX, TypeScript and Vue grammars are compiled in: scanning those languages needs no `~/.sentrux/plugins` directory and no network, and nothing is written there unless you run a `sentrux plugin` command that installs something. Files in other languages still need their plugin (`sentrux plugin add <name>`) or an entry in `.sentrux/exclude`. A plugin you install for a bundled language replaces the bundled grammar.
+This binary has every CLI and MCP command but no GUI, so it needs no GTK, X11 or Wayland libraries. The Bash, JavaScript, Python, Rust, Swift, TSX, TypeScript and Vue grammars are compiled in: scanning those languages needs no `~/.sentrux/plugins` directory and no network, and nothing is written there unless you run a `sentrux plugin` command that installs something. Files in other languages still need their plugin (`sentrux plugin add <name>`) or an entry in `.sentrux/exclude`. A plugin you install for a bundled language replaces the bundled grammar; if its grammar cannot be loaded, scans of that language fail instead of using the bundled one.
 
 **Linux GPU issues?** If the app won't start, sentrux automatically tries multiple GPU backends (Vulkan → GL → fallback). You can also force one:
 

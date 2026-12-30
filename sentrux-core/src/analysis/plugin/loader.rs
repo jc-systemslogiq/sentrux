@@ -113,7 +113,7 @@ pub fn bundled_plugins_dir() -> Option<PathBuf> {
 
 /// Load every available language: bundled grammars first (feature `bundled-grammars`), then
 /// installed plugins. An installed plugin replaces the bundled language of the same name;
-/// if it fails to load, its error is reported and the bundled grammar stays in use.
+/// if its grammar fails to load, that language is unavailable and scans of it fail closed.
 pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
     let installed = load_installed_plugins();
     #[cfg(feature = "bundled-grammars")]
@@ -127,17 +127,33 @@ fn merge_bundled(
     (mut loaded, mut errors): (Vec<LoadedPlugin>, Vec<PluginLoadError>),
     (installed, installed_errors): (Vec<LoadedPlugin>, Vec<PluginLoadError>),
 ) -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
-    // A directory without a grammar binary (left by a config sync) overrides nothing.
-    errors.extend(installed_errors.into_iter().filter(|e| {
-        let is_bundled = loaded
-            .iter()
-            .any(|p| e.plugin_dir.file_name().is_some_and(|dir| dir == p.name.as_str()));
-        let grammar = e.plugin_dir.join("grammars").join(PluginManifest::grammar_filename());
-        !is_bundled || grammar.exists()
-    }));
+    for error in installed_errors {
+        let dir = &error.plugin_dir;
+        let declared_name = PluginManifest::load(dir).ok().map(|m| m.plugin.name);
+        let overrides = |name: &str| {
+            dir.file_name().is_some_and(|d| d == name) || declared_name.as_deref() == Some(name)
+        };
+        if super::bundled::names().any(overrides) {
+            let grammar = dir.join("grammars").join(PluginManifest::grammar_filename());
+            // Without a grammar binary the directory (e.g. from a config sync) overrides nothing.
+            if !is_present(&grammar) {
+                continue;
+            }
+            // Never scan with a different grammar than the one the user installed.
+            loaded.retain(|p| !overrides(&p.name));
+        }
+        errors.push(error);
+    }
     loaded.retain(|b| !installed.iter().any(|p| p.name == b.name));
     loaded.extend(installed);
     (loaded, errors)
+}
+
+/// True unless `path` is known to be absent. A dangling symlink or an unreadable entry counts
+/// as present, so it is reported instead of ignored.
+#[cfg(feature = "bundled-grammars")]
+fn is_present(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Discover and load all plugins from BOTH directories:
@@ -227,20 +243,24 @@ fn load_single_plugin(plugin_dir: &Path) -> Result<LoadedPlugin, String> {
     LoadedPlugin::new(manifest, query_src, grammar, PluginSource::Installed)
 }
 
-/// Read a plugin's manifest and query source.
+/// Read a plugin's manifest and query source from its directory.
 ///
-/// Default builds sync the embedded configs into the plugins directory at startup, so the
-/// files on disk are current. Builds with bundled grammars never write there, so for
-/// languages with an embedded config they use it directly: same result, no sync needed.
+/// Default builds sync the embedded configs into the plugins directory at startup. Builds
+/// with bundled grammars never write there, so a plugin installed as a grammar binary only
+/// (neither `plugin.toml` nor `tags.scm` on disk) uses the embedded config for its name.
 fn read_plugin_config(plugin_dir: &Path) -> Result<(PluginManifest, String), String> {
     #[cfg(feature = "bundled-grammars")]
-    if let Some(&(name, toml_src, query_src)) = super::embedded::EMBEDDED_PLUGINS
-        .iter()
-        .find(|&&(name, _, _)| plugin_dir.file_name().is_some_and(|dir| dir == name))
+    if !is_present(&plugin_dir.join("plugin.toml"))
+        && !is_present(&plugin_dir.join("queries").join("tags.scm"))
     {
-        let manifest = PluginManifest::parse(toml_src)
-            .map_err(|e| format!("Failed to parse embedded plugin.toml for {name}: {e}"))?;
-        return Ok((manifest, query_src.to_string()));
+        if let Some(&(name, toml_src, query_src)) = super::embedded::EMBEDDED_PLUGINS
+            .iter()
+            .find(|&&(name, _, _)| plugin_dir.file_name().is_some_and(|dir| dir == name))
+        {
+            let manifest = PluginManifest::parse(toml_src)
+                .map_err(|e| format!("Failed to parse embedded plugin.toml for {name}: {e}"))?;
+            return Ok((manifest, query_src.to_string()));
+        }
     }
 
     let manifest = PluginManifest::load(plugin_dir)?;
@@ -330,9 +350,11 @@ mod tests {
 
     #[test]
     fn test_plugins_dir() {
-        let dir = plugins_dir();
-        assert!(dir.is_some());
-        assert!(dir.unwrap().ends_with(".sentrux/plugins"));
+        let dir = plugins_dir().unwrap();
+        match std::env::var("SENTRUX_PLUGINS_DIR") {
+            Ok(custom) if !custom.trim().is_empty() => assert_eq!(dir, Path::new(custom.trim())),
+            _ => assert!(dir.ends_with(".sentrux/plugins")),
+        }
     }
 
     #[test]
