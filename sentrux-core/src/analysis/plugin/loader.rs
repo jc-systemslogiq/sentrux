@@ -91,16 +91,35 @@ pub struct PluginLoadError {
     pub error: String,
 }
 
+/// Get the explicit `SENTRUX_PLUGINS_DIR` override when set and non-empty.
+fn env_plugins_dir() -> Option<PathBuf> {
+    std::env::var("SENTRUX_PLUGINS_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Get the user's plugins directory path (~/.sentrux/plugins/), or the
 /// `SENTRUX_PLUGINS_DIR` override when set and non-empty.
 pub fn plugins_dir() -> Option<PathBuf> {
-    if let Ok(override_dir) = std::env::var("SENTRUX_PLUGINS_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    env_plugins_dir().or_else(|| dirs::home_dir().map(|h| h.join(".sentrux").join("plugins")))
+}
+
+/// Plugins directory loaded during analysis.
+///
+/// Builds with `bundled-grammars` ignore `~/.sentrux/plugins` unless `SENTRUX_PLUGINS_DIR`
+/// is explicitly set, so stale home-directory plugins cannot silently override compiled-in
+/// grammars or downgrade analysis results.
+pub fn active_plugins_dir() -> Option<PathBuf> {
+    #[cfg(feature = "bundled-grammars")]
+    {
+        env_plugins_dir()
     }
-    dirs::home_dir().map(|h| h.join(".sentrux").join("plugins"))
+    #[cfg(not(feature = "bundled-grammars"))]
+    {
+        plugins_dir()
+    }
 }
 
 /// Get the bundled plugins directory (next to the executable).
@@ -112,8 +131,9 @@ pub fn bundled_plugins_dir() -> Option<PathBuf> {
 }
 
 /// Load every available language: bundled grammars first (feature `bundled-grammars`), then
-/// installed plugins. An installed plugin replaces the bundled language of the same name;
-/// if its grammar fails to load, that language is unavailable and scans of it fail closed.
+/// installed plugins from [`active_plugins_dir`]. When a plugin directory is active, an
+/// installed plugin replaces the bundled language of the same name; if its grammar fails to
+/// load, that language is unavailable and scans of it fail closed.
 pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
     let installed = load_installed_plugins();
     #[cfg(feature = "bundled-grammars")]
@@ -156,18 +176,16 @@ fn is_present(path: &Path) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Discover and load all plugins from BOTH directories:
-///   1. Bundled: <exe_dir>/plugins/ (grammars shipped with distribution)
-///   2. User:   ~/.sentrux/plugins/ (configs from embedded sync + user plugins)
+/// Discover and load plugins from [`active_plugins_dir`].
 ///
-/// For each language, the grammar .dylib is searched in both locations.
-/// The user dir's plugin.toml/tags.scm takes priority (embedded sync keeps them current).
-/// Builds with bundled grammars read only the user directory and never write to it.
+/// Builds without `bundled-grammars` copy missing grammars from `<exe_dir>/plugins/` into the
+/// user directory. Builds with `bundled-grammars` only read `SENTRUX_PLUGINS_DIR` when set
+/// and never read or write `~/.sentrux/plugins/`.
 fn load_installed_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
     let mut loaded = Vec::new();
     let mut errors = Vec::new();
 
-    let dir = match plugins_dir() {
+    let dir = match active_plugins_dir() {
         Some(d) if d.is_dir() => d,
         _ => return (loaded, errors),
     };

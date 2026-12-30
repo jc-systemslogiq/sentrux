@@ -456,6 +456,61 @@ fn an_installed_plugin_uses_its_own_config_and_falls_back_to_the_embedded_one() 
     assert!(!passed && stderr.contains("vue"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn stale_home_plugins_are_ignored_unless_env_var_is_set() {
+    let sandbox = Sandbox::new("ignore_home_plugins");
+    sandbox.set_home_read_only(false);
+    let home_plugins = sandbox.home().join(".sentrux").join("plugins");
+
+    // Populate ~/.sentrux/plugins with both a corrupt override (rust) and a compiled
+    // stale plugin with altered metadata and broken queries (vue).
+    fs::write(grammar_path(&home_plugins, "rust"), b"not-a-shared-library").unwrap();
+    build_vue_grammar(&grammar_path(&home_plugins, "vue"));
+    let vue_dir = home_plugins.join("vue");
+    let (_, embedded, _) = plugin::embedded::EMBEDDED_PLUGINS
+        .iter()
+        .find(|(name, _, _)| *name == "vue")
+        .unwrap();
+    fs::write(vue_dir.join("plugin.toml"), embedded.replace("0.2.0", "9.9.9")).unwrap();
+    fs::create_dir_all(vue_dir.join("queries")).unwrap();
+    fs::write(vue_dir.join("queries/tags.scm"), "(no_such_node) @definition.module").unwrap();
+
+    // Unset or blank SENTRUX_PLUGINS_DIR ignores ~/.sentrux/plugins completely.
+    for env_val in [None, Some(""), Some("   ")] {
+        let mut list_cmd = sandbox.command(&["plugin", "list"]);
+        let mut check_cmd = sandbox.command(&["check", "."]);
+        match env_val {
+            None => {
+                list_cmd.env_remove("SENTRUX_PLUGINS_DIR");
+                check_cmd.env_remove("SENTRUX_PLUGINS_DIR");
+            }
+            Some(v) => {
+                list_cmd.env("SENTRUX_PLUGINS_DIR", v);
+                check_cmd.env("SENTRUX_PLUGINS_DIR", v);
+            }
+        }
+        let list_out = list_cmd.output().unwrap();
+        let (list_stdout, list_stderr) = text(&list_out);
+        assert!(list_out.status.success(), "{env_val:?}: {list_stdout}{list_stderr}");
+        assert!(list_stdout.contains("Plugin directory: (none)"), "{list_stdout}");
+        assert!(!list_stdout.contains("(error)") && !list_stdout.contains("9.9.9"), "{list_stdout}");
+        for lang in LANGUAGES {
+            let line = list_stdout.lines().find(|l| l.trim_start().starts_with(&format!("{lang} v")));
+            assert!(line.is_some_and(|l| l.ends_with("(bundled)")), "{lang}: {list_stdout}");
+        }
+
+        let check_out = check_cmd.output().unwrap();
+        let (check_stdout, check_stderr) = text(&check_out);
+        assert!(check_out.status.success(), "{env_val:?}: {check_stdout}{check_stderr}");
+        assert_eq!(check_stderr, "", "{env_val:?}: unexpected stderr");
+    }
+
+    // Explicitly setting SENTRUX_PLUGINS_DIR still loads that directory and fails closed.
+    let (passed, _, stderr) = run_with_plugins(&sandbox, &home_plugins, &["check", "."]);
+    assert!(!passed && stderr.contains("rust") && stderr.contains("vue"), "{stderr}");
+}
+
 #[cfg(not(feature = "gui"))]
 #[test]
 fn opening_the_gui_reports_missing_support_and_exits_2() {

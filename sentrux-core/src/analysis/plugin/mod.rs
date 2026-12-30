@@ -18,7 +18,9 @@ pub mod loader;
 pub mod manifest;
 pub mod profile;
 
-pub use loader::{LoadedPlugin, PluginLoadError, PluginSource, load_all_plugins, plugins_dir};
+pub use loader::{
+    LoadedPlugin, PluginLoadError, PluginSource, active_plugins_dir, load_all_plugins, plugins_dir,
+};
 pub use manifest::PluginManifest;
 pub use profile::{LanguageProfile, LanguageSemantics, LanguageThresholds, ComplexityNodes, ProjectConfig, ResolverConfig, DEFAULT_PROFILE};
 
