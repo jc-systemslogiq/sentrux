@@ -1608,7 +1608,7 @@ fn plugin_sync() {
 }
 
 fn plugin_list() {
-    let dir = sentrux_core::analysis::plugin::plugins_dir();
+    let dir = sentrux_core::analysis::plugin::active_plugins_dir();
     println!("Plugin directory: {}", dir.as_ref().map_or("(none)".into(), |d| d.display().to_string()));
     let (loaded, errors) = sentrux_core::analysis::plugin::load_all_plugins();
     if loaded.is_empty() && errors.is_empty() {
