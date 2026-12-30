@@ -4,4 +4,4 @@
 //! The only difference: sentrux-pro calls `license::set_tier(Pro)` before `run()`.
 
 mod main_impl;
-pub use main_impl::run;
+pub use main_impl::{run, RunResult};

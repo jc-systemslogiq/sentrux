@@ -7,9 +7,12 @@
 //! - Check mode (`sentrux check [path]`): CLI architectural rules enforcement
 //! - Gate mode (`sentrux gate [--save] [path]`): structural regression testing
 //! - Debt mode (`sentrux debt [path]`): advisory refactoring target report
+//!
+//! Builds without the `gui` feature have every mode except the GUI.
 
 use clap::{Parser, Subcommand};
 use sentrux_core::analysis;
+use sentrux_core::analysis::plugin::PluginSource;
 use sentrux_core::app;
 use sentrux_core::core;
 use sentrux_core::metrics;
@@ -314,7 +317,14 @@ enum PluginAction {
 // Main
 // ---------------------------------------------------------------------------
 
-pub fn run() -> eframe::Result<()> {
+/// Result of [`run`]. GUI builds return eframe's error type.
+#[cfg(feature = "gui")]
+pub type RunResult = eframe::Result<()>;
+/// Result of [`run`].
+#[cfg(not(feature = "gui"))]
+pub type RunResult = Result<(), Box<dyn std::error::Error>>;
+
+pub fn run() -> RunResult {
     // Initialize license + Pro plugin (reads ~/.sentrux/license.key, loads pro.dylib if valid)
     sentrux_core::license::init();
 
@@ -324,7 +334,8 @@ pub fn run() -> eframe::Result<()> {
     // Sync embedded plugin configs locally without any network access.
     // Grammar binaries are never downloaded automatically at startup or during a scan.
     // Skip implicit sync for `plugin remove`, explicit `plugin sync`, and pure `compare-reports`.
-    let skip_implicit_sync = matches!(
+    // Builds with bundled grammars read the embedded configs directly and never sync implicitly.
+    let skip_implicit_sync = sentrux_core::analysis::plugin::HAS_BUNDLED_GRAMMARS || matches!(
         cli.command,
         Some(Command::Plugin {
             action: PluginAction::Remove { .. } | PluginAction::Sync
@@ -364,7 +375,7 @@ fn dispatch_command(
     command: Command,
     scan_options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
-) -> eframe::Result<()> {
+) -> RunResult {
     match command {
         Command::Mcp => {
             app::mcp_server::run_mcp_server(None);
@@ -1712,7 +1723,11 @@ fn plugin_list() {
         println!("\nInstall a plugin by placing it in ~/.sentrux/plugins/<name>/");
     } else {
         for p in &loaded {
-            println!("  {} v{} [{}] — {}", p.name, p.version, p.extensions.join(", "), p.display_name);
+            let origin = match p.source {
+                PluginSource::Bundled => " (bundled)",
+                PluginSource::Installed => "",
+            };
+            println!("  {} v{} [{}] — {}{origin}", p.name, p.version, p.extensions.join(", "), p.display_name);
         }
         for e in &errors {
             println!("  (error) {} — {}", e.plugin_dir.display(), e.error);
@@ -1913,6 +1928,7 @@ fn plugin_remove(name: &str) {
 /// Probe which wgpu backends have usable GPU adapters on this system.
 /// Returns only backends that actually have hardware support, avoiding
 /// blind attempts that panic on unsupported drivers.
+#[cfg(feature = "gui")]
 fn probe_available_backends() -> Vec<eframe::wgpu::Backends> {
     let candidates = [
         ("Primary+GL", eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL),
@@ -1937,7 +1953,16 @@ fn probe_available_backends() -> Vec<eframe::wgpu::Backends> {
     available
 }
 
-fn run_gui(path: Option<String>) -> eframe::Result<()> {
+/// Builds without the `gui` feature cannot open a window.
+#[cfg(not(feature = "gui"))]
+fn run_gui(_path: Option<String>) -> RunResult {
+    eprintln!("Error: this sentrux binary was built without GUI support.");
+    eprintln!("Run `sentrux --help` to list the available commands.");
+    std::process::exit(2);
+}
+
+#[cfg(feature = "gui")]
+fn run_gui(path: Option<String>) -> RunResult {
     let initial_path = path
         .map(|p| {
             std::path::Path::new(&p)
@@ -2025,7 +2050,8 @@ fn run_gui(path: Option<String>) -> eframe::Result<()> {
 
 /// Fallback GUI using glow (OpenGL) renderer — works on systems without
 /// hardware GPU (VMs, RDP, headless servers with software OpenGL).
-fn run_gui_glow(initial_path: Option<String>) -> eframe::Result<()> {
+#[cfg(feature = "gui")]
+fn run_gui_glow(initial_path: Option<String>) -> RunResult {
     sentrux_core::debug_log!("[gpu] falling back to glow (software OpenGL)");
     let version = env!("CARGO_PKG_VERSION");
     let title = {

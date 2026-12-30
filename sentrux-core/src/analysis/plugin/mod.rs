@@ -7,15 +7,23 @@
 //!
 //! Plugins are loaded at startup and registered alongside built-in languages.
 //! Plugin languages take priority over built-in (allows user overrides).
+//!
+//! With the `bundled-grammars` feature the core languages are compiled into the binary and
+//! need no plugin directory.
 
+#[cfg(feature = "bundled-grammars")]
+pub mod bundled;
 pub mod embedded;
 pub mod loader;
 pub mod manifest;
 pub mod profile;
 
-pub use loader::{LoadedPlugin, PluginLoadError, load_all_plugins, plugins_dir};
+pub use loader::{LoadedPlugin, PluginLoadError, PluginSource, load_all_plugins, plugins_dir};
 pub use manifest::PluginManifest;
 pub use profile::{LanguageProfile, LanguageSemantics, LanguageThresholds, ComplexityNodes, ProjectConfig, ResolverConfig, DEFAULT_PROFILE};
+
+/// True when the core language grammars are compiled into this binary.
+pub const HAS_BUNDLED_GRAMMARS: bool = cfg!(feature = "bundled-grammars");
 
 fn sync_single_plugin(
     dir: &std::path::Path,

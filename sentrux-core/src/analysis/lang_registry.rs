@@ -1,10 +1,14 @@
 //! Language registry — maps file extensions to tree-sitter grammars and queries.
 //!
-//! All languages are loaded as runtime plugins from ~/.sentrux/plugins/.
-//! No grammars are compiled into the binary. This keeps the binary small (~5MB)
-//! and allows anyone to add language support without recompilation.
+//! By default all languages are loaded as runtime plugins from ~/.sentrux/plugins/ and no
+//! grammars are compiled into the binary. This keeps the binary small (~5MB) and allows
+//! anyone to add language support without recompilation.
+//!
+//! With the `bundled-grammars` feature the core languages are compiled in. Plugins still
+//! add further languages and can replace a bundled one.
 
 use crate::analysis::plugin::profile::{LanguageProfile, DEFAULT_PROFILE};
+use crate::analysis::plugin::PluginSource;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tree_sitter::{Language, Query};
@@ -182,7 +186,18 @@ impl LangRegistry {
         let (plugins, errors) = crate::analysis::plugin::load_all_plugins();
         for err in &errors {
             crate::debug_log!("[plugin] Error: {}: {}", err.plugin_dir.display(), err.error);
-            self.register_failed_plugin_metadata(&err.plugin_dir, &err.error);
+            let bundled_fallback = plugins.iter().find(|p| {
+                p.source == PluginSource::Bundled
+                    && err.plugin_dir.file_name().is_some_and(|dir| dir == p.name.as_str())
+            });
+            if let Some(plugin) = bundled_fallback {
+                eprintln!(
+                    "Warning: installed plugin {} failed to load, using the bundled {} grammar: {}",
+                    err.plugin_dir.display(), plugin.name, err.error
+                );
+            } else {
+                self.register_failed_plugin_metadata(&err.plugin_dir, &err.error);
+            }
             self.failed.push(format!("{}: {}", err.plugin_dir.display(), err.error));
         }
         for plugin in plugins {

@@ -16,13 +16,22 @@ name = "sentrux"
 path = "src/main.rs"
 
 [dependencies]
-sentrux-core = { path = "../sentrux-core" }
+sentrux-core = { path = "../sentrux-core", default-features = false }
 clap = { version = "4", features = ["derive"] }
-eframe = { workspace = true }
-egui = { workspace = true }
+eframe = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
 dirs = "6"
 serde_json = "1"
 
+[dev-dependencies]
+tree-sitter = "0.25"
+
 [features]
-default = []
+default = ["gui"]
+# Desktop visualizer. Disable default features for a CLI/MCP-only build.
+gui = ["dep:eframe", "dep:egui", "sentrux-core/gui"]
+# Compile the core language grammars into the binary.
+bundled-grammars = ["sentrux-core/bundled-grammars"]
+# Alias of `bundled-grammars`.
+bundled-fleet-grammars = ["bundled-grammars"]
 pro = ["sentrux-core/pro"]

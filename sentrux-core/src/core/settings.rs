@@ -255,6 +255,7 @@ impl Settings {
 // files, text, minimap, badges). Renderers read `ThemeConfig` fields
 // instead of hard-coding colors.
 
+#[cfg(feature = "gui")]
 use egui::Color32;
 
 /// Visual theme preset
@@ -297,6 +298,7 @@ impl Theme {
 
 /// All theme-dependent colors live here. Renderers call `ThemeConfig::from(theme)`
 /// and read fields instead of hard-coding colors.
+#[cfg(feature = "gui")]
 #[derive(Debug, Clone)]
 pub struct ThemeConfig {
     /// Canvas background fill
@@ -387,6 +389,7 @@ pub struct ThemeConfig {
     pub canvas_dimmed: Color32,
 }
 
+#[cfg(feature = "gui")]
 impl ThemeConfig {
     /// Construct a ThemeConfig from a Theme preset.
     pub fn from_theme(theme: Theme) -> Self {
@@ -418,6 +421,7 @@ impl ThemeConfig {
 
 // ── Theme palette constructors ──
 
+#[cfg(feature = "gui")]
 fn theme_calm() -> ThemeConfig {
     ThemeConfig {
         canvas_bg: Color32::from_rgb(22, 22, 30),
@@ -464,6 +468,7 @@ fn theme_calm() -> ThemeConfig {
     }
 }
 
+#[cfg(feature = "gui")]
 fn theme_dark() -> ThemeConfig {
     ThemeConfig {
         canvas_bg: Color32::from_rgb(22, 22, 26),
@@ -510,6 +515,7 @@ fn theme_dark() -> ThemeConfig {
     }
 }
 
+#[cfg(feature = "gui")]
 fn theme_light() -> ThemeConfig {
     ThemeConfig {
         canvas_bg: Color32::from_rgb(240, 240, 244),
@@ -556,6 +562,7 @@ fn theme_light() -> ThemeConfig {
     }
 }
 
+#[cfg(feature = "gui")]
 fn theme_midnight() -> ThemeConfig {
     ThemeConfig {
         canvas_bg: Color32::from_rgb(10, 10, 18),
@@ -602,6 +609,7 @@ fn theme_midnight() -> ThemeConfig {
     }
 }
 
+#[cfg(feature = "gui")]
 fn theme_solarized() -> ThemeConfig {
     ThemeConfig {
         canvas_bg: Color32::from_rgb(0, 43, 54),
@@ -648,7 +656,7 @@ fn theme_solarized() -> ThemeConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui"))]
 mod wcag_tests {
     use super::*;
 

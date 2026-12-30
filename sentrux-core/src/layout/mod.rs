@@ -12,6 +12,7 @@ pub mod spatial_index;
 pub mod squarify;
 pub mod treemap_layout;
 pub mod types;
+#[cfg(feature = "gui")]
 pub mod viewport;
 pub mod weight;
 

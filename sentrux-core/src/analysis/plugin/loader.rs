@@ -13,6 +13,15 @@ use super::profile::LanguageProfile;
 use std::path::{Path, PathBuf};
 use tree_sitter::Language;
 
+/// Where a loaded grammar came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginSource {
+    /// Shared library in the plugins directory
+    Installed,
+    /// Compiled into the binary (feature `bundled-grammars`)
+    Bundled,
+}
+
 /// Result of loading a single plugin.
 #[derive(Debug)]
 pub struct LoadedPlugin {
@@ -30,6 +39,49 @@ pub struct LoadedPlugin {
     pub query_src: String,
     /// Layer 2: language profile (semantics + thresholds)
     pub profile: LanguageProfile,
+    /// Installed shared library or compiled-in grammar
+    pub source: PluginSource,
+}
+
+impl LoadedPlugin {
+    /// Pair a grammar with its manifest and query, rejecting any mismatch between them.
+    pub(super) fn new(
+        manifest: PluginManifest,
+        query_src: String,
+        grammar: Language,
+        source: PluginSource,
+    ) -> Result<Self, String> {
+        #[allow(deprecated)]
+        let abi = grammar.version();
+        if abi < manifest.grammar.abi_version as usize {
+            return Err(format!(
+                "Grammar ABI version {} < required {}",
+                abi, manifest.grammar.abi_version
+            ));
+        }
+
+        // Test-compile the query to catch errors early
+        tree_sitter::Query::new(&grammar, &query_src)
+            .map_err(|e| format!("Query compilation failed: {:?}", e))?;
+
+        let profile = LanguageProfile {
+            name: manifest.plugin.name.clone(),
+            semantics: manifest.semantics,
+            thresholds: manifest.thresholds,
+            color_rgb: manifest.plugin.color_rgb.unwrap_or([80, 85, 90]),
+        };
+
+        Ok(LoadedPlugin {
+            name: manifest.plugin.name,
+            display_name: manifest.plugin.display_name,
+            version: manifest.plugin.version,
+            extensions: manifest.plugin.extensions,
+            grammar,
+            query_src,
+            profile,
+            source,
+        })
+    }
 }
 
 /// Error loading a plugin (non-fatal — logged and skipped).
@@ -59,13 +111,43 @@ pub fn bundled_plugins_dir() -> Option<PathBuf> {
         .filter(|d| d.is_dir())
 }
 
+/// Load every available language: bundled grammars first (feature `bundled-grammars`), then
+/// installed plugins. An installed plugin replaces the bundled language of the same name;
+/// if it fails to load, its error is reported and the bundled grammar stays in use.
+pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
+    let installed = load_installed_plugins();
+    #[cfg(feature = "bundled-grammars")]
+    let installed = merge_bundled(super::bundled::load(), installed);
+    installed
+}
+
+/// Combine bundled grammars with installed plugins.
+#[cfg(feature = "bundled-grammars")]
+fn merge_bundled(
+    (mut loaded, mut errors): (Vec<LoadedPlugin>, Vec<PluginLoadError>),
+    (installed, installed_errors): (Vec<LoadedPlugin>, Vec<PluginLoadError>),
+) -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
+    // A directory without a grammar binary (left by a config sync) overrides nothing.
+    errors.extend(installed_errors.into_iter().filter(|e| {
+        let is_bundled = loaded
+            .iter()
+            .any(|p| e.plugin_dir.file_name().is_some_and(|dir| dir == p.name.as_str()));
+        let grammar = e.plugin_dir.join("grammars").join(PluginManifest::grammar_filename());
+        !is_bundled || grammar.exists()
+    }));
+    loaded.retain(|b| !installed.iter().any(|p| p.name == b.name));
+    loaded.extend(installed);
+    (loaded, errors)
+}
+
 /// Discover and load all plugins from BOTH directories:
 ///   1. Bundled: <exe_dir>/plugins/ (grammars shipped with distribution)
 ///   2. User:   ~/.sentrux/plugins/ (configs from embedded sync + user plugins)
 ///
 /// For each language, the grammar .dylib is searched in both locations.
 /// The user dir's plugin.toml/tags.scm takes priority (embedded sync keeps them current).
-pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
+/// Builds with bundled grammars read only the user directory and never write to it.
+fn load_installed_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
     let mut loaded = Vec::new();
     let mut errors = Vec::new();
 
@@ -76,6 +158,7 @@ pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
 
     // If bundled plugins exist, copy any missing grammars to user dir
     // This handles: fresh install from distribution archive
+    #[cfg(not(feature = "bundled-grammars"))]
     if let Some(bundled) = bundled_plugins_dir() {
         copy_bundled_grammars(&bundled, &dir);
     }
@@ -113,13 +196,8 @@ pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
 
 /// Load a single plugin from a directory.
 fn load_single_plugin(plugin_dir: &Path) -> Result<LoadedPlugin, String> {
-    // 1. Parse manifest
-    let manifest = PluginManifest::load(plugin_dir)?;
-
-    // 2. Load query source
-    let query_path = plugin_dir.join("queries").join("tags.scm");
-    let query_src = std::fs::read_to_string(&query_path)
-        .map_err(|e| format!("Failed to read {}: {}", query_path.display(), e))?;
+    // 1-2. Read manifest and query source
+    let (manifest, query_src) = read_plugin_config(plugin_dir)?;
 
     // 3. Validate query captures match declared capabilities
     manifest.validate_query_captures(&query_src)?;
@@ -145,36 +223,31 @@ fn load_single_plugin(plugin_dir: &Path) -> Result<LoadedPlugin, String> {
         .unwrap_or(&manifest.plugin.name);
     let grammar = load_grammar_dynamic(&grammar_path, symbol_name)?;
 
-    // 7. Verify ABI version
-    #[allow(deprecated)]
-    let abi = grammar.version();
-    if abi < manifest.grammar.abi_version as usize {
-        return Err(format!(
-            "Grammar ABI version {} < required {}",
-            abi, manifest.grammar.abi_version
-        ));
+    // 7. Verify the ABI version and test-compile the query
+    LoadedPlugin::new(manifest, query_src, grammar, PluginSource::Installed)
+}
+
+/// Read a plugin's manifest and query source.
+///
+/// Default builds sync the embedded configs into the plugins directory at startup, so the
+/// files on disk are current. Builds with bundled grammars never write there, so for
+/// languages with an embedded config they use it directly: same result, no sync needed.
+fn read_plugin_config(plugin_dir: &Path) -> Result<(PluginManifest, String), String> {
+    #[cfg(feature = "bundled-grammars")]
+    if let Some(&(name, toml_src, query_src)) = super::embedded::EMBEDDED_PLUGINS
+        .iter()
+        .find(|&&(name, _, _)| plugin_dir.file_name().is_some_and(|dir| dir == name))
+    {
+        let manifest = PluginManifest::parse(toml_src)
+            .map_err(|e| format!("Failed to parse embedded plugin.toml for {name}: {e}"))?;
+        return Ok((manifest, query_src.to_string()));
     }
 
-    // 8. Test-compile the query to catch errors early
-    tree_sitter::Query::new(&grammar, &query_src)
-        .map_err(|e| format!("Query compilation failed: {:?}", e))?;
-
-    let profile = LanguageProfile {
-        name: manifest.plugin.name.clone(),
-        semantics: manifest.semantics,
-        thresholds: manifest.thresholds,
-        color_rgb: manifest.plugin.color_rgb.unwrap_or([80, 85, 90]),
-    };
-
-    Ok(LoadedPlugin {
-        name: manifest.plugin.name,
-        display_name: manifest.plugin.display_name,
-        version: manifest.plugin.version,
-        extensions: manifest.plugin.extensions,
-        grammar,
-        query_src,
-        profile,
-    })
+    let manifest = PluginManifest::load(plugin_dir)?;
+    let query_path = plugin_dir.join("queries").join("tags.scm");
+    let query_src = std::fs::read_to_string(&query_path)
+        .map_err(|e| format!("Failed to read {}: {}", query_path.display(), e))?;
+    Ok((manifest, query_src))
 }
 
 /// Verify SHA256 checksum of grammar binary against manifest.
@@ -229,6 +302,7 @@ fn load_grammar_dynamic(path: &Path, lang_name: &str) -> Result<Language, String
 /// Copy grammar .dylib files from bundled distribution to user plugins dir.
 /// Only copies if the user dir doesn't already have the grammar.
 /// This handles: user extracts distribution → first launch → grammars copied.
+#[cfg(not(feature = "bundled-grammars"))]
 fn copy_bundled_grammars(bundled_dir: &Path, user_dir: &Path) {
     let grammar_file = PluginManifest::grammar_filename();
     let entries = match std::fs::read_dir(bundled_dir) {
