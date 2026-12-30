@@ -7,14 +7,16 @@
 //! - Check mode (`sentrux check [path]`): CLI architectural rules enforcement
 //! - Gate mode (`sentrux gate [--save] [path]`): structural regression testing
 //! - Debt mode (`sentrux debt [path]`): advisory refactoring target report
+//! - Review mode (`sentrux review <base>..[head]`): advice for reviewing a change
 //!
 //! Builds without the `gui` feature have every mode except the GUI.
 
+use crate::cli_support::{cli_scan_limits, render_versioned_json, OutputFormat};
+use crate::compare::{lookback_days, run_compare, run_compare_reports, run_review, ReviewArgs};
 use clap::{Parser, Subcommand};
 use sentrux_core::analysis;
 use sentrux_core::analysis::plugin::PluginSource;
 use sentrux_core::app;
-use sentrux_core::core;
 use sentrux_core::metrics;
 
 // ---------------------------------------------------------------------------
@@ -85,12 +87,6 @@ struct Cli {
     /// List relative, alias, and workspace imports that resolved to nothing (with file and line)
     #[arg(long, global = true)]
     unresolved_internal: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum OutputFormat {
-    Text,
-    Json,
 }
 
 /// The change to simulate; exactly one is required.
@@ -181,6 +177,9 @@ enum Command {
         format: OutputFormat,
     },
 
+    /// Show what a reviewer of a change should know: regressions, new coupling, affected tests
+    Review(ReviewArgs),
+
     /// Print advisory architecture debt targets without failing the build
     Debt {
         /// Directory to inspect
@@ -190,6 +189,14 @@ enum Command {
         /// Maximum rows to print per section
         #[arg(long, default_value_t = 10)]
         limit: usize,
+
+        /// Add targets weighted by git history: refactoring queue, hidden coupling, untested files
+        #[arg(long)]
+        with_git: bool,
+
+        /// Days of git history to read (only with --with-git)
+        #[arg(long, value_name = "N", default_value_t = 90, value_parser = lookback_days(), requires = "with_git")]
+        lookback_days: u32,
 
         /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -443,8 +450,10 @@ fn dispatch_analysis_command(
         Command::CompareReports { base, head, renames, format } => {
             run_compare_reports(&base, &head, renames.as_deref(), format)
         }
-        Command::Debt { path, limit, format } => {
-            run_debt(&path, limit, format, scan_options, show_unresolved)
+        Command::Review(args) => run_review(args, scan_options.tracked_only),
+        Command::Debt { path, limit, with_git, lookback_days, format } => {
+            let lookback_days = with_git.then_some(lookback_days);
+            run_debt(&path, limit, lookback_days, format, scan_options, show_unresolved)
         }
         Command::Diagnostics { path, limit, format } => {
             run_diagnostics(&path, limit, format, scan_options, show_unresolved)
@@ -711,28 +720,6 @@ fn scan_for_cli(
     }
 
     Ok(result)
-}
-
-/// Inject `schema_version`, `coverage`, and optionally `unresolved_internal` into a JSON report.
-fn render_versioned_json(
-    mut value: serde_json::Value,
-    coverage: &analysis::scanner::ScanCoverage,
-    unresolved: Option<&[analysis::scanner::UnresolvedImport]>,
-) -> Result<String, serde_json::Error> {
-    if let serde_json::Value::Object(ref mut map) = value {
-        map.insert(
-            "schema_version".to_string(),
-            serde_json::json!(sentrux_core::REPORT_SCHEMA_VERSION),
-        );
-        map.insert("coverage".to_string(), serde_json::to_value(coverage)?);
-        if let Some(items) = unresolved {
-            map.insert(
-                "unresolved_internal".to_string(),
-                serde_json::to_value(items)?,
-            );
-        }
-    }
-    serde_json::to_string_pretty(&value)
 }
 
 /// Render a versioned JSON report and compute the CLI exit code.
@@ -1008,21 +995,31 @@ fn emit_versioned_json_report(
 
 /// Print advisory refactoring targets from the same scan data used by check/gate.
 /// Text output warns on coverage problems and still prints; JSON fails closed.
+/// With `lookback_days`, the report also weighs the files with that much git history.
 fn run_debt(
     path: &str,
     limit: usize,
+    lookback_days: Option<u32>,
     format: OutputFormat,
     options: &analysis::scanner::ScanOptions,
     show_unresolved: bool,
 ) -> i32 {
-    let ctx = match build_cli_advice_context(path, limit, format, options) {
+    let mut ctx = match build_cli_advice_context(path, limit, format, options) {
         Ok(c) => c,
         Err(code) => return code,
     };
+    if let Some(days) = lookback_days {
+        let root = std::path::Path::new(path);
+        if let Err(e) = ctx.report.add_git_history(root, &ctx.result.snapshot, days, limit.max(1)) {
+            eprintln!("Error: --with-git needs a git history: {e}");
+            return 1;
+        }
+    }
 
     match format {
         OutputFormat::Text => {
             print_debt_report(&ctx.health, &ctx.arch_report, &ctx.result.coverage, limit.max(1));
+            print!("{}", ctx.report.git_history_text());
             if show_unresolved {
                 print_unresolved_internal(&ctx.result.unresolved_internal);
             }
@@ -1476,182 +1473,6 @@ fn print_cycles(title: &str, cycles: &[metrics::CycleDetail], limit: usize) {
 fn print_more_count(total: usize, limit: usize) {
     if total > limit {
         println!("  ... {} more", total - limit);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Compare (git-backed two-version comparison)
-// ---------------------------------------------------------------------------
-
-fn parse_compare_refs(
-    base: Option<String>,
-    target: Option<String>,
-) -> Result<(String, Option<String>), String> {
-    match (base, target) {
-        (Some(base_ref), Some(head_ref)) => {
-            if base_ref.contains("..") || head_ref.contains("..") {
-                return Err(
-                    "do not combine `--base` with a `..` range; use either `--base <ref> [head]` or `<refA>..<refB>`"
-                        .to_string(),
-                );
-            }
-            if base_ref.trim().is_empty() || head_ref.trim().is_empty() {
-                return Err("base and head refs must be non-empty".to_string());
-            }
-            Ok((base_ref, Some(head_ref)))
-        }
-        (Some(base_ref), None) => {
-            if base_ref.contains("..") {
-                return Err(
-                    "do not pass a `..` range to `--base`; pass `<refA>..<refB>` as a positional argument"
-                        .to_string(),
-                );
-            }
-            if base_ref.trim().is_empty() {
-                return Err("base ref must be non-empty".to_string());
-            }
-            Ok((base_ref, None))
-        }
-        (None, Some(range)) => {
-            if range.contains("...") {
-                return Err(
-                    "triple-dot `...` ranges are not supported; use `<refA>..<refB>` or `--base <ref> [head]`"
-                        .to_string(),
-                );
-            }
-            let Some((left, right)) = range.split_once("..") else {
-                return Err(format!(
-                    "expected `--base <ref> [head]` or `<refA>..<refB>`, got `{range}`"
-                ));
-            };
-            if left.trim().is_empty() {
-                return Err(format!("missing base ref in range `{range}`"));
-            }
-            let head = if right.trim().is_empty() {
-                None
-            } else {
-                Some(right.to_string())
-            };
-            Ok((left.to_string(), head))
-        }
-        (None, None) => Err(
-            "missing refs: pass `--base <ref> [head]` or `<refA>..<refB>`".to_string(),
-        ),
-    }
-}
-
-fn run_compare(
-    base: Option<String>,
-    target: Option<String>,
-    path: &str,
-    format: OutputFormat,
-    tracked_only: bool,
-) -> i32 {
-    let (base_ref, head_ref) = match parse_compare_refs(base, target) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 2;
-        }
-    };
-
-    let req = metrics::compare::GitCompareRequest {
-        repo_path: std::path::PathBuf::from(path),
-        base_ref,
-        head_ref,
-        tracked_only,
-        limits: cli_scan_limits(),
-    };
-
-    match metrics::compare::run_git_compare(&req) {
-        Ok(report) => emit_compare_output(&report, format),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            2
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Compare reports (pure comparison of two JSON reports)
-// ---------------------------------------------------------------------------
-
-fn emit_compare_output(report: &metrics::compare::CompareReport, format: OutputFormat) -> i32 {
-    match format {
-        OutputFormat::Text => {
-            print!("{}", metrics::compare::format_compare_text(report));
-        }
-        OutputFormat::Json => match serde_json::to_string_pretty(report) {
-            Ok(json) => println!("{json}"),
-            Err(e) => {
-                eprintln!("Failed to render JSON: {e}");
-                return 2;
-            }
-        },
-    }
-    if report.passed { 0 } else { 1 }
-}
-
-fn load_comparable_report(
-    path: &str,
-    side: &str,
-) -> Result<metrics::compare::ComparableReport, i32> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error: could not read {side} report {path}: {e}");
-            return Err(2);
-        }
-    };
-    match serde_json::from_str::<metrics::compare::ComparableReport>(&raw) {
-        Ok(report) => Ok(report),
-        Err(e) => {
-            eprintln!("Error: invalid {side} report {path}: {e}");
-            Err(2)
-        }
-    }
-}
-
-fn run_compare_reports(
-    base_path: &str,
-    head_path: &str,
-    renames_path: Option<&str>,
-    format: OutputFormat,
-) -> i32 {
-    let base = match load_comparable_report(base_path, "base") {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let head = match load_comparable_report(head_path, "head") {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let renames = match renames_path {
-        Some(path) => {
-            let content = match std::fs::read_to_string(path) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Error: could not read renames file {path}: {e}");
-                    return 2;
-                }
-            };
-            match metrics::compare::parse_renames_text(&content) {
-                Ok(map) => map,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return 2;
-                }
-            }
-        }
-        None => std::collections::BTreeMap::new(),
-    };
-
-    match metrics::compare::compare_reports(&base, &head, &renames, base_path, head_path) {
-        Ok(report) => emit_compare_output(&report, format),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            2
-        }
     }
 }
 
@@ -2153,15 +1974,6 @@ fn run_gui_glow(initial_path: Option<String>) -> RunResult {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn cli_scan_limits() -> analysis::scanner::common::ScanLimits {
-    let s = core::settings::Settings::default();
-    analysis::scanner::common::ScanLimits {
-        max_file_size_kb: s.max_file_size_kb,
-        max_parse_size_kb: s.max_parse_size_kb,
-        max_call_targets: s.max_call_targets,
-    }
-}
 
 /// Download missing grammar binaries on explicit `sentrux plugin add-standard`.
 /// Never invoked automatically at startup or during a scan.

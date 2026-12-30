@@ -10,6 +10,7 @@ pub(crate) mod test_helpers;
 pub mod compare_git;
 pub mod entry_points;
 pub mod git;
+pub mod git_diff;
 pub mod graph;
 pub mod lang_registry;
 pub mod parser;

@@ -4,7 +4,8 @@
 //! no shell-out to `git`. Designed for efficient sequential walking
 //! with early cutoff by date.
 
-use git2::{Repository, Sort};
+use crate::analysis::git_diff::open_repository;
+use git2::{ErrorCode, Oid, Repository, Sort};
 use std::path::Path;
 
 /// Maximum files per commit to consider (skip mega-merges that add noise).
@@ -30,25 +31,41 @@ pub(crate) struct CommitFile {
 /// Walk the git log from HEAD back `lookback_days` days, collecting per-commit records.
 ///
 /// Skips merge commits and mega-commits (> 50 files). Returns records in
-/// reverse chronological order.
+/// reverse chronological order, and none for a repository without commits.
 pub(crate) fn walk_git_log(root: &Path, lookback_days: u32) -> Result<Vec<CommitRecord>, String> {
-    let repo = Repository::discover(root).map_err(|e| format!("Git discover failed: {e}"))?;
+    let repo = open_repository(root)?;
     let workdir = repo
         .workdir()
         .ok_or("Bare repository — no working directory")?;
 
     let cutoff = epoch_now() - (lookback_days as i64 * 86400);
 
+    let head = match repo.head().and_then(|head| head.peel_to_commit()) {
+        Ok(commit) => commit.id(),
+        Err(e) if e.code() == ErrorCode::UnbornBranch => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read the checked-out commit: {e}")),
+    };
+    walk_history(&repo, head, cutoff, &scan_root_prefix(root, workdir))
+}
+
+/// Like `walk_git_log`, from the commit `start` back to the time `cutoff` (Unix seconds).
+/// `prefix` is the scanned directory within the repository, or empty.
+pub(crate) fn walk_history(
+    repo: &Repository,
+    start: Oid,
+    cutoff: i64,
+    prefix: &str,
+) -> Result<Vec<CommitRecord>, String> {
     let mut revwalk = repo.revwalk().map_err(|e| format!("Revwalk failed: {e}"))?;
     revwalk.set_sorting(Sort::TIME).map_err(|e| format!("Sort failed: {e}"))?;
-    revwalk.push_head().map_err(|e| format!("Push HEAD failed: {e}"))?;
+    revwalk.push(start).map_err(|e| format!("Cannot walk from {start}: {e}"))?;
 
-    let prefix = scan_root_prefix(root, workdir);
-    let (records, skip_counts) = collect_commits(&repo, revwalk, cutoff, &prefix);
+    let (records, skip_counts) = collect_commits(repo, revwalk, cutoff, prefix);
 
     let total_skipped = skip_counts.oid + skip_counts.commit + skip_counts.parse;
     if total_skipped > 0 {
-        eprintln!(
+        // Merge commits are among them, so this is no reason to warn.
+        crate::debug_log!(
             "[evolution] walked {} commits, skipped {} (oid_err={}, commit_err={}, unparseable={})",
             records.len() + total_skipped as usize, total_skipped,
             skip_counts.oid, skip_counts.commit, skip_counts.parse
@@ -145,11 +162,6 @@ fn parse_commit(
         }
     };
 
-    if let Err(e) = diff.stats() {
-        crate::debug_log!("[evolution] commit {}: diff.stats() failed: {}", commit.id(), e);
-        return None;
-    }
-
     let num_deltas = diff.deltas().len();
     if num_deltas > MAX_FILES_PER_COMMIT {
         return None;
@@ -194,6 +206,7 @@ fn collect_diff_files(diff: &git2::Diff<'_>, prefix: &str) -> Vec<CommitFile> {
 }
 
 /// Extract added/removed line counts from a diff patch for a specific delta index.
+/// Both are 0 if a partial clone lacks the file contents.
 fn get_patch_stats(diff: &git2::Diff, delta_idx: usize) -> (u32, u32) {
     let mut added = 0u32;
     let mut removed = 0u32;

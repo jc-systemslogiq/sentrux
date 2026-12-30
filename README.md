@@ -76,10 +76,12 @@ sentrux /path/to/project   # open GUI scanning a specific directory
 sentrux check .            # check rules (CI-friendly, exits 0 or 1)
 sentrux compare --base main # compare working tree (incl. untracked files) against main
 sentrux compare main..HEAD # compare two git refs without modifying checkout or index
+sentrux review main..HEAD  # compare plus new coupling, affected tests, forgotten files
 sentrux compare-reports base.json head.json  # pure diff over two JSON reports
 sentrux gate --save .      # save baseline before agent session
 sentrux gate .             # compare after — catches degradation
 sentrux debt .             # print advisory refactoring targets
+sentrux debt . --with-git  # also rank files by churn, complexity and importers
 sentrux diagnostics . --format json  # machine-readable agent diagnostics
 sentrux file-detail . src/main.rs --format json  # focused file metrics
 ```

@@ -121,7 +121,7 @@ fn send_scan_result(
             let arch = crate::metrics::arch::compute_arch(&snap);
 
             // Build complexity map once and share between evolution and test gap analysis.
-            let complexity_map = build_complexity_map(&snap);
+            let complexity_map = crate::metrics::file_risk::complexity_map(&snap);
 
             // Compute evolution metrics (git log walking) — may take a few seconds
             let evolution = compute_evolution_report_with_map(root_path, &snap, &complexity_map);
@@ -174,28 +174,6 @@ fn compute_evolution_report_with_map(
             None
         }
     }
-}
-
-/// Build complexity map: file → max cyclomatic complexity.
-fn build_complexity_map(snap: &crate::core::snapshot::Snapshot) -> std::collections::HashMap<String, u32> {
-    let mut map = std::collections::HashMap::new();
-    fn collect(node: &crate::core::types::FileNode, map: &mut std::collections::HashMap<String, u32>) {
-        if !node.is_dir {
-            if let Some(sa) = &node.sa {
-                if let Some(funcs) = &sa.functions {
-                    let max_cc = funcs.iter().filter_map(|f| f.cc).max().unwrap_or(1);
-                    map.insert(node.path.clone(), max_cc);
-                }
-            }
-        }
-        if let Some(children) = &node.children {
-            for child in children {
-                collect(child, map);
-            }
-        }
-    }
-    collect(&snap.root, &mut map);
-    map
 }
 
 /// Compute test gap report with a pre-built complexity map.

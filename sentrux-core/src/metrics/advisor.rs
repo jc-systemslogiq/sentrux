@@ -1,6 +1,7 @@
 //! Architecture advisor reports for CLI and agent consumption.
 
 use super::arch::ArchReport;
+use super::git_debt;
 use super::rules::Severity;
 use super::{CycleDetail, FileMetric, FuncMetric, HealthReport};
 use crate::core::snapshot::{flatten_files_ref, Snapshot};
@@ -133,6 +134,28 @@ pub struct AdviceReport {
     /// Whether that file checks anything; `None` if unknown, missing or unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_active_rules: Option<bool>,
+    /// Targets weighted by git history; only with `sentrux debt --with-git`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<git_debt::GitDebtReport>,
+}
+
+impl AdviceReport {
+    /// Add the targets weighted by the git history of the last `lookback_days` days.
+    pub fn add_git_history(
+        &mut self,
+        root: &std::path::Path,
+        snapshot: &Snapshot,
+        lookback_days: u32,
+        limit: usize,
+    ) -> Result<(), String> {
+        self.git = Some(git_debt::build_git_debt_report(root, snapshot, lookback_days, limit)?);
+        Ok(())
+    }
+
+    /// The text of the part from `add_git_history`; empty without it.
+    pub fn git_history_text(&self) -> String {
+        self.git.as_ref().map(git_debt::format_git_debt_text).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +418,7 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
         findings,
         has_rules_toml: None,
         has_active_rules: None,
+        git: None,
     }
 }
 

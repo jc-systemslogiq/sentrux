@@ -109,7 +109,7 @@ pub struct EvolutionReport {
     /// Per-file churn (commit count + lines added/removed).
     pub churn: HashMap<String, FileChurn>,
 
-    /// Change coupling: file pairs that frequently co-change.
+    /// Change coupling: every file pair that frequently co-changes, strongest first.
     pub coupling_pairs: Vec<CouplingPair>,
 
     /// Temporal hotspots: churn × complexity risk score.
@@ -322,7 +322,6 @@ pub(crate) fn compute_coupling(
             .then_with(|| a.file_a.cmp(&b.file_a))
             .then_with(|| a.file_b.cmp(&b.file_b))
     });
-    pairs.truncate(50);
     pairs
 }
 

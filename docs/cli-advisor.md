@@ -7,6 +7,7 @@ Sentrux can run as a local architecture advisor without sending source code to a
 ```bash
 sentrux debt . --limit 10
 sentrux debt . --limit 10 --format json
+sentrux debt . --with-git --lookback-days 180
 sentrux diagnostics . --limit 10 --format json
 sentrux file-detail . path/to/file.ts --format json
 sentrux what-if . --remove-file path/to/file.ts --format json
@@ -15,6 +16,8 @@ sentrux what-if . --move-file old/path.ts:new/path.ts --format json
 sentrux what-if . --add-edge from.ts:to.ts --format json
 sentrux what-if . --break-cycle a.ts,b.ts,c.ts --format json
 sentrux what-if . --cut-cycles --format json
+sentrux review main..HEAD
+sentrux review main --branches feature/search,feature/export --format json
 sentrux gate --save .
 sentrux gate .
 ```
@@ -26,7 +29,8 @@ sentrux gate .
 3. Use `sentrux what-if` for dependency removals, file moves, or cycle breaks before editing.
 4. Make a small refactor with characterization tests.
 5. Run `sentrux gate .` to make sure structural metrics did not regress.
-6. Run the repo's normal quality gate before completion.
+6. Run `sentrux review main` before you ask for a review: it names the tests to run and files you may have forgotten.
+7. Run the repo's normal quality gate before completion.
 
 ## Interpreting Targets
 
@@ -34,6 +38,43 @@ sentrux gate .
 - `hotspot`: high fan-in; many files depend on it, so changes need stable APIs and focused tests.
 - `complex_function`: high cyclomatic complexity; split decisions from IO and state changes.
 - `long_function`: large function body; extract cohesive helpers after adding tests.
+
+## Targets Weighted by Git History
+
+`sentrux debt . --with-git` adds what the git history says about the scanned files. A complex file that nobody touches costs little, so this view puts the files first that are hard to read, change often and have many importers.
+
+The history starts at the checked-out commit and goes back 90 days, or as many as `--lookback-days` says. Merge commits and commits to more than 50 files do not count. In JSON, the result is in the `git` field:
+
+- `refactoring_queue` ranks source files by `priority_score = commits * own_cog * (fan_in + 1)`. `commits` is the number of commits to the file, `own_cog` the highest cognitive complexity of one function in it, and `fan_in` the number of files that import it at run time. `untested` says that no test imports the file, directly or through other files. Tests and files with a score of 0 are left out.
+- `hidden_coupling` lists pairs of source files in different modules that changed together in at least 3 commits, although neither imports the other at run time. `coupling_strength` is the share of the commits to either file that changed both.
+- `untested_high_risk` ranks source files that no test imports by `risk_score = max_complexity * (fan_in + 1)`, with the cyclomatic complexity.
+
+`--limit` cuts each list; the `_total` fields count all entries. Tests inside a source file, such as a Rust `mod tests` block, are not seen, so such a file can appear as untested. Outside a git repository, `--with-git` fails with exit code 1.
+
+## Reviewing a Change
+
+`sentrux review` shows what a reviewer should know about a change. It reads the repository only and changes neither the working tree nor the index.
+
+```bash
+sentrux review main..feature/search        # two refs
+sentrux review main..                      # the working tree against main, with untracked files
+sentrux review main                        # the same
+sentrux review --base main --target HEAD   # the same as main..HEAD
+sentrux review main..HEAD packages/web     # only one directory
+```
+
+The sections, with their names in JSON:
+
+- **The result of `sentrux compare`** (`compare`), with the same findings and the same verdict; `passed` repeats the verdict. `changed_files` lists all files that git reports as added, modified, deleted or renamed.
+- **New imports across modules** (`cross_module_edges`): runtime imports between two modules that the base does not have. Renaming a file does not make its imports new. `violations` lists the layer and boundary rules that an import breaks, and `in_cycle` says that it is part of an import cycle.
+- **Affected files** (`blast_radius`): everything that imports a changed file at run time, directly or through other files, the nearest first. `affected_tests` are the tests to run, including changed ones; `affected_sources` are the other files.
+- **Untested changes** (`untested_changed_files`): changed source files that no test imports, directly or through other files. Type-only imports count here, and tests inside a source file are not seen.
+- **Forgotten files** (`co_change`): unchanged files that usually change together with a changed one. `confidence` is the share of the commits to `changes_with` that also changed the file. The evidence is the history of `--lookback-days` days (90 by default) before the base commit, with at least 3 common commits. With a short or shallow history the list is empty.
+- **Contention** (`contention`), only with `--branches`: files and modules that more than one of the named branches changes, with the reviewed version as one of them. Each branch counts with its changes since the commit that it has in common with the base. Branch names are separated by commas, or the flag is repeated.
+
+`--limit` (20 by default) cuts the affected files and the forgotten files; `_total` fields count all entries. In the text output it applies to every section except the one from `compare`. `--tracked-only` leaves untracked files out.
+
+The command is advice: it exits 0 also when it finds regressions, so check `passed` or use `sentrux compare` to block a change. It exits 2 for wrong arguments or an unknown ref, and 1 when the review cannot be completed, for example outside a git repository or when a file cannot be parsed.
 
 ## Modules and Depth
 
