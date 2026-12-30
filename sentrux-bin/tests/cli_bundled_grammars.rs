@@ -9,23 +9,59 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const LANGUAGES: [&str; 8] =
-    ["bash", "javascript", "python", "rust", "swift", "tsx", "typescript", "vue"];
-
-/// (language, importing file, function in it, raw import, file its edge points to)
-const EXPECTED: [(&str, &str, &str, &str, &str); 8] = [
-    ("typescript", "ts/main.ts", "tsMain", "./util", "ts/util.ts"),
-    ("tsx", "tsx/App.tsx", "App", "./Button", "tsx/Button.tsx"),
-    ("javascript", "js/run.js", "run", "./add.js", "js/add.js"),
-    ("vue", "vue/Parent.vue", "greet", "./Child.vue", "vue/Child.vue"),
-    ("python", "py/main.py", "py_main", "py/util", "py/util.py"),
-    ("rust", "rs/src/lib.rs", "entry", "util", "rs/src/util.rs"),
-    ("bash", "sh/start.sh", "start", "./common.sh", "sh/common.sh"),
-    // Files of one Swift module see each other without imports, so the edge is a call.
-    ("swift", "Sources/App/Main.swift", "launch", "Foundation", "Sources/App/Greeter.swift"),
+const LANGUAGES: [&str; 15] = [
+    "bash", "c", "css", "html", "java", "javascript", "lua", "powershell", "python", "rust",
+    "scss", "swift", "tsx", "typescript", "vue",
 ];
 
-const SOURCES: [(&str, &str); 17] = [
+struct Expected {
+    lang: &'static str,
+    file: &'static str,
+    /// A function in the file. None for languages without functions.
+    function: Option<&'static str>,
+    /// Raw import and the file its edge points to. None if the plugin extracts no imports.
+    import: Option<(&'static str, &'static str)>,
+}
+
+const fn expect(
+    lang: &'static str,
+    file: &'static str,
+    function: Option<&'static str>,
+    import: Option<(&'static str, &'static str)>,
+) -> Expected {
+    Expected { lang, file, function, import }
+}
+
+const EXPECTED: [Expected; 15] = [
+    expect("typescript", "ts/main.ts", Some("tsMain"), Some(("./util", "ts/util.ts"))),
+    expect("tsx", "tsx/App.tsx", Some("App"), Some(("./Button", "tsx/Button.tsx"))),
+    expect("javascript", "js/run.js", Some("run"), Some(("./add.js", "js/add.js"))),
+    expect("vue", "vue/Parent.vue", Some("greet"), Some(("./Child.vue", "vue/Child.vue"))),
+    expect("python", "py/main.py", Some("py_main"), Some(("py/util", "py/util.py"))),
+    expect("rust", "rs/src/lib.rs", Some("entry"), Some(("util", "rs/src/util.rs"))),
+    expect("bash", "sh/start.sh", Some("start"), Some(("./common.sh", "sh/common.sh"))),
+    // Files of one Swift module see each other without imports, so the edge is a call.
+    expect(
+        "swift",
+        "Sources/App/Main.swift",
+        Some("launch"),
+        Some(("Foundation", "Sources/App/Greeter.swift")),
+    ),
+    expect("c", "c/main.c", Some("c_main"), Some(("util.h", "c/util.h"))),
+    expect("css", "web/site.css", None, Some(("./base.css", "web/base.css"))),
+    expect("html", "web/index.html", None, Some(("site.css", "web/site.css"))),
+    expect("scss", "scss/app.scss", None, Some(("./theme.scss", "scss/theme.scss"))),
+    expect(
+        "java",
+        "java/src/main/java/com/example/Main.java",
+        Some("launchJava"),
+        Some(("com/example/util/Greeter", "java/src/main/java/com/example/util/Greeter.java")),
+    ),
+    expect("lua", "lua/main.lua", Some("lua_main"), Some(("lua/util", "lua/util.lua"))),
+    expect("powershell", "ps/Deploy.ps1", Some("Start-Deploy"), None),
+];
+
+const SOURCES: [(&str, &str); 31] = [
     ("ts/main.ts", "import { helper } from './util';\nexport function tsMain() { return helper(); }\n"),
     ("ts/util.ts", "export function helper() { return 1; }\n"),
     ("tsx/App.tsx", "import { Button } from './Button';\nexport function App() { return <Button />; }\n"),
@@ -45,6 +81,26 @@ const SOURCES: [(&str, &str); 17] = [
     ("sh/common.sh", "log() { echo \"$1\"; }\n"),
     ("Sources/App/Main.swift", "import Foundation\nfunc launch() -> Int { return makeGreeting() }\n"),
     ("Sources/App/Greeter.swift", "func makeGreeting() -> Int { return 1 }\n"),
+    ("c/main.c", "#include <stdio.h>\n#include \"util.h\"\nint c_main(void) { return c_util(); }\n"),
+    ("c/util.h", "int c_util(void);\n"),
+    ("web/index.html", "<!DOCTYPE html>\n<html><head><link rel=\"stylesheet\" href=\"site.css\"></head><body><p>Hi</p></body></html>\n"),
+    ("web/site.css", "@import \"./base.css\";\nbody { color: red; }\n"),
+    ("web/base.css", "p { margin: 0; }\n"),
+    ("scss/app.scss", "@import \"./theme.scss\";\n.card { color: $accent; &:hover { @include lift; } }\n"),
+    ("scss/theme.scss", "$accent: #333;\n@mixin lift { top: 1px; }\n"),
+    (
+        "java/src/main/java/com/example/Main.java",
+        "package com.example;\nimport com.example.util.Greeter;\npublic class Main { int launchJava() { return Greeter.greet(); } }\n",
+    ),
+    (
+        "java/src/main/java/com/example/util/Greeter.java",
+        "package com.example.util;\npublic class Greeter { public static int greet() { return 1; } }\n",
+    ),
+    ("lua/main.lua", "local util = require(\"lua/util\")\nfunction lua_main() return util.value() end\n"),
+    ("lua/util.lua", "local M = {}\nfunction M.value() return 1 end\nreturn M\n"),
+    ("ps/Deploy.ps1", ". ./Common.ps1\nfunction Start-Deploy { param([string]$Name) if ($Name) { Write-Log $Name } }\n"),
+    ("ps/Common.ps1", "function Write-Log($Text) { Write-Output $Text }\nclass LogEntry { [string]$Text }\n"),
+    ("ps/Module.psd1", "@{ ModuleVersion = '1.0' }\n"),
     // Not a git repository, so language ignore lists apply. None of them may drop lib/.
     ("lib/shared.ts", "export function shared() { return 1; }\n"),
 ];
@@ -112,6 +168,18 @@ impl Sandbox {
         cmd
     }
 
+    fn commit_project(&self) {
+        for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-q", "-m", "initial"]] {
+            let status = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(self.project())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
     fn run_ok(&self, args: &[&str]) -> String {
         let out = self.command(args).output().unwrap();
         let (stdout, stderr) = text(&out);
@@ -164,12 +232,15 @@ fn every_bundled_language_compiles_its_query_and_yields_functions_imports_and_ed
     assert_eq!(result.coverage.files_parsed, SOURCES.len());
 
     let files = sentrux_core::core::snapshot::flatten_files_ref(&result.snapshot.root);
-    for (lang, path, function, import, target) in EXPECTED {
+    for Expected { lang, file: path, function, import } in EXPECTED {
         let file = files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no {path}"));
         assert_eq!(file.lang, lang);
         let sa = file.sa.as_ref().unwrap_or_else(|| panic!("{path} was not parsed"));
-        let functions = sa.functions.as_deref().unwrap_or_default();
-        assert!(functions.iter().any(|f| f.n == function), "{path}: {functions:?}");
+        if let Some(function) = function {
+            let functions = sa.functions.as_deref().unwrap_or_default();
+            assert!(functions.iter().any(|f| f.n == function), "{path}: {functions:?}");
+        }
+        let Some((import, target)) = import else { continue };
         let imports = sa.imp.as_deref().unwrap_or_default();
         assert!(imports.iter().any(|i| i == import), "{path}: {imports:?}");
         let has_edge = if lang == "swift" {
@@ -196,6 +267,19 @@ fn cli_works_without_a_plugins_directory_and_writes_none() {
     sandbox.run_ok(&["gate", "--save", "."]);
     sandbox.run_ok(&["gate", "."]);
     sandbox.run_ok(&["debt", "--format", "json", "."]);
+    sandbox.run_ok(&["diagnostics", "."]);
+
+    let report = sandbox.run_ok(&["check", "--format", "json", "."]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let scanned = report["coverage"]["languages"].as_object().unwrap();
+    assert_eq!(scanned.keys().collect::<Vec<_>>(), LANGUAGES);
+    for (lang, coverage) in scanned {
+        assert_eq!(coverage["grammar_loaded"], true, "{lang}: {coverage}");
+        assert_eq!(coverage["parsed"], coverage["found"], "{lang}: {coverage}");
+    }
+
+    sandbox.commit_project();
+    sandbox.run_ok(&["compare", "--base", "HEAD"]);
 
     // Same commands with the default plugins location, below the read-only home.
     for args in [&["plugin", "list"][..], &["check", "."][..]] {
@@ -217,6 +301,16 @@ fn a_writable_home_gets_no_plugins_directory() {
         assert!(out.status.success(), "{args:?}: {:?}", text(&out));
     }
     assert!(!sandbox.home().join(".sentrux").exists());
+}
+
+#[test]
+fn a_language_that_is_not_bundled_still_fails_closed() {
+    let sandbox = Sandbox::new("unbundled");
+    sandbox.write("project/go/main.go", "package main\nfunc main() {}\n");
+    let out = sandbox.command(&["check", "."]).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("missing grammar(s)") && stderr.contains("go"), "{stderr}");
 }
 
 /// Run a command against `plugins`; returns its exit status, stdout and stderr.
@@ -254,15 +348,7 @@ fn assert_strict_commands_fail_closed_for_rust(label: &str, install: impl Fn(&Pa
     let sandbox = Sandbox::new(label);
     let plugins = sandbox.root.join("plugins");
     sandbox.run_ok(&["gate", "--save", "."]);
-    for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-q", "-m", "initial"]] {
-        let status = Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .current_dir(sandbox.project())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
+    sandbox.commit_project();
     sandbox.run_ok(&["gate", "."]);
     sandbox.run_ok(&["compare", "--base", "HEAD"]);
 

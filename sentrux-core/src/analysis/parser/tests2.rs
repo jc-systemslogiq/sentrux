@@ -46,7 +46,6 @@ trait Printable {
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_html() {
         // Realistic HTML with many attributes -- test that real imports survive noise
         let code = br#"
@@ -76,7 +75,6 @@ trait Printable {
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_css() {
         let code = br#"
 @import url("reset.css");
@@ -185,7 +183,6 @@ struct StreetPlaceDemoApp: App {
     }
 
     #[test]
-    #[cfg_attr(feature = "bundled-grammars", ignore = "needs an installed plugin")]
     fn oracle_lua() {
         let code = br#"
 function greet(name)

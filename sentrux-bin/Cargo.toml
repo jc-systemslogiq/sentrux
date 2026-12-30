@@ -30,7 +30,7 @@ tree-sitter = "0.25"
 default = ["gui"]
 # Desktop visualizer. Disable default features for a CLI/MCP-only build.
 gui = ["dep:eframe", "dep:egui", "sentrux-core/gui"]
-# Compile the core language grammars into the binary.
+# Compile the language grammars listed in sentrux-core/Cargo.toml into the binary.
 bundled-grammars = ["sentrux-core/bundled-grammars"]
 # Alias of `bundled-grammars`.
 bundled-fleet-grammars = ["bundled-grammars"]

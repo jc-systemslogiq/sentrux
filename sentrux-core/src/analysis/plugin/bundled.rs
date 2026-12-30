@@ -10,6 +10,8 @@ use std::path::Path;
 use tree_sitter_language::LanguageFn;
 
 extern "C" {
+    /// Compiled from `vendor/tree-sitter-scss` by build.rs.
+    fn tree_sitter_scss() -> *const ();
     /// Compiled from `vendor/tree-sitter-vue` by build.rs.
     fn tree_sitter_vue() -> *const ();
 }
@@ -17,9 +19,17 @@ extern "C" {
 /// Statically linked grammars, keyed by plugin name.
 const GRAMMARS: &[(&str, LanguageFn)] = &[
     ("bash", tree_sitter_bash::LANGUAGE),
+    ("c", tree_sitter_c::LANGUAGE),
+    ("css", tree_sitter_css::LANGUAGE),
+    ("html", tree_sitter_html::LANGUAGE),
+    ("java", tree_sitter_java::LANGUAGE),
     ("javascript", tree_sitter_javascript::LANGUAGE),
+    ("lua", tree_sitter_lua::LANGUAGE),
+    ("powershell", tree_sitter_powershell::LANGUAGE),
     ("python", tree_sitter_python::LANGUAGE),
     ("rust", tree_sitter_rust::LANGUAGE),
+    // Safety: `tree_sitter_scss` is the generated entry point and returns a static TSLanguage.
+    ("scss", unsafe { LanguageFn::from_raw(tree_sitter_scss) }),
     ("swift", tree_sitter_swift::LANGUAGE),
     ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
     ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -67,7 +77,10 @@ mod tests {
     fn every_bundled_grammar_compiles_its_query() {
         assert_eq!(
             names().collect::<Vec<_>>(),
-            ["bash", "javascript", "python", "rust", "swift", "tsx", "typescript", "vue"]
+            [
+                "bash", "c", "css", "html", "java", "javascript", "lua", "powershell", "python",
+                "rust", "scss", "swift", "tsx", "typescript", "vue"
+            ]
         );
         let (loaded, errors) = load();
         assert!(errors.is_empty(), "bundled grammars must load: {errors:?}");
