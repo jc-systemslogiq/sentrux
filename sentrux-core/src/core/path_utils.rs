@@ -2,7 +2,7 @@
 //!
 //! Provides adaptive module name extraction from file paths using directory
 //! depth heuristics. Handles depth-2 and depth-3 boundaries, dominant
-//! directory stripping (src/, lib/), and extension removal. Used throughout
+//! directories (src/, lib/) at the root or inside a package, and extension removal. Used throughout
 //! the metrics and analysis layers to assign files to logical modules.
 //! Public functions: `module_of`, `is_same_module`.
 
@@ -13,6 +13,11 @@
 ///   - Depth-2 when exactly 2 directory levels exist
 ///   - Parent directory for files under non-dominant dirs
 ///   - File stem for root-level files or files under dominant dirs (src, lib)
+///
+/// In a monorepo, the depth counts from the dominant dir of the package, and the
+/// package prefix stays part of the name: "web/src/features/orders/list.ts" is
+/// in "web/src/features/orders", just as "src/features/orders/list.ts" is in
+/// "src/features/orders".
 ///
 /// This works regardless of scan root:
 ///   Scanned from project root:
@@ -34,6 +39,8 @@
 ///   "frontend/index.js"               → "frontend"
 ///   "src/settings.rs"                 → "src/settings"
 ///   "db.rs"                           → "db"
+///   "web/src/main.ts"                 → "web/src/main"
+///   "packages/web/src/ui/btn.tsx"     → "packages/web/src/ui"
 /// Strip extension from a path, returning the stem.
 /// Ensures the dot is after the last '/' to avoid stripping directory dots.
 fn strip_extension(path: &str) -> &str {
@@ -89,8 +96,34 @@ fn module_of_single_dir(path: &str, first_slash: usize) -> &str {
     }
 }
 
-/// Extract the module name from a file path using adaptive directory depth.
+/// Dominant dirs that hold whole packages, each with a source dir of its own.
+/// They are part of a package prefix, never the source root of one.
+const PACKAGE_CONTAINERS: &[&str] = &["packages"];
+
+/// Byte offset of the source dir of a package (`src` in `web/src/a/b.ts`), or
+/// `None` when the path has no package prefix. A source dir at the root wins, so
+/// a deeper one such as `src/orders/lib/` stays an ordinary directory.
+fn package_source_dir(path: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(len) = path[start..].find('/') {
+        let dir = &path[start..start + len];
+        if is_dominant_dir(dir) && !PACKAGE_CONTAINERS.contains(&dir) {
+            return (start > 0).then_some(start);
+        }
+        start += len + 1;
+    }
+    None
+}
+
+/// Extract the module name from a file path using adaptive directory depth,
+/// counted from the source dir of the package if the path has one.
 pub fn module_of(path: &str) -> &str {
+    let start = package_source_dir(path).unwrap_or(0);
+    &path[..start + module_within_root(&path[start..]).len()]
+}
+
+/// Module name of a path relative to its project or package root.
+fn module_within_root(path: &str) -> &str {
     let first_slash = match path.find('/') {
         Some(i) => i,
         None => return module_of_root_file(path),
@@ -200,5 +233,42 @@ mod tests {
         // Different modules
         assert_ne!(module_of("analysis/scanner.rs"), module_of("metrics/arch.rs"));
         assert_ne!(module_of("src/app.rs"), module_of("src/settings.rs"));
+    }
+
+    #[test]
+    fn package_source_dir_starts_the_depth_count() {
+        for (path, module) in [
+            ("frontend/src/features/orders/list.ts", "frontend/src/features/orders"),
+            ("frontend/src/features/users/edit.ts", "frontend/src/features/users"),
+            ("frontend/src/features/orders/sub/item.ts", "frontend/src/features/orders"),
+            ("api-next/src/modules/billing/service.ts", "api-next/src/modules/billing"),
+            ("packages/web/src/components/atoms/btn.tsx", "packages/web/src/components/atoms"),
+            ("frontend/src/utils/format.ts", "frontend/src/utils"),
+            // Flat files directly in the source dir are their own module.
+            ("frontend/src/main.ts", "frontend/src/main"),
+            ("packages/web/src/index.ts", "packages/web/src/index"),
+            ("frontend/src/Makefile", "frontend/src/Makefile"),
+        ] {
+            assert_eq!(module_of(path), module, "{path}");
+        }
+    }
+
+    #[test]
+    fn packages_with_the_same_layout_stay_distinct() {
+        assert_ne!(
+            module_of("frontend/src/features/orders/list.ts"),
+            module_of("admin/src/features/orders/list.ts")
+        );
+    }
+
+    #[test]
+    fn first_source_dir_is_the_root() {
+        // A `lib` below the source dir is an ordinary directory.
+        assert_eq!(module_of("src/features/orders/lib/format.ts"), "src/features/orders");
+        assert_eq!(module_of("web/src/features/lib/format.ts"), "web/src/features/lib");
+        assert_eq!(module_of("web/src/features/orders/lib/format.ts"), "web/src/features/orders");
+        // Without a source dir in the package, nothing changes.
+        assert_eq!(module_of("packages/web/components/atoms/btn.tsx"), "packages/web/components");
+        assert_eq!(module_of("packages/index.ts"), "packages/index");
     }
 }
