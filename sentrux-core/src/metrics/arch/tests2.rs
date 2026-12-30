@@ -35,6 +35,7 @@ fn baseline_stable_no_degradation() {
         entropy_bits: 1.0,
         avg_cohesion: Some(0.5),
         max_depth: 4,
+        max_depth_path: vec![],
         god_files: vec![
             crate::metrics::FileMetric { path: "app.rs".into(), value: 16, threshold: 15 },
         ],

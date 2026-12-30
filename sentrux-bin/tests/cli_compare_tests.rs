@@ -1519,3 +1519,110 @@ fn compare_notes_a_base_with_commits_that_head_lacks() {
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("rebase first, or compare with the common commit"), "{text}");
 }
+
+#[test]
+fn compare_fails_when_rules_toml_is_removed_even_if_accepted() {
+    let repo = TempRepo::new("rules-removed");
+    repo.write(".sentrux/rules.toml", "[constraints]\nmax_cc = 15\n");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.init_git();
+    let debt = |name: &str| {
+        let out = run_sentrux(&["debt", ".", "--format", "json"], Some(repo.path()), &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let file = std::env::temp_dir().join(format!("sentrux-{name}-{}.json", std::process::id()));
+        fs::write(&file, &out.stdout).unwrap();
+        file
+    };
+    let base_json = debt("rules-base");
+
+    repo.remove(".sentrux/rules.toml");
+    let tree = run_sentrux(&["compare", "--base", "main"], Some(repo.path()), &[]);
+    let text = String::from_utf8_lossy(&tree.stdout);
+    assert_eq!(tree.status.code(), Some(1), "{text}");
+    assert!(text.contains(".sentrux/rules.toml was removed"), "{text}");
+    assert!(!text.contains("say so in a commit message"), "{text}");
+
+    // Two JSON reports tell the same.
+    let head_json = debt("rules-head");
+    let reports = run_sentrux(
+        &["compare-reports", base_json.to_str().unwrap(), head_json.to_str().unwrap()],
+        None,
+        &[],
+    );
+    let _ = (fs::remove_file(&base_json), fs::remove_file(&head_json));
+    assert_eq!(reports.status.code(), Some(1), "{}", String::from_utf8_lossy(&reports.stdout));
+
+    repo.commit_all("no rules\n\nSentrux-Accept: .sentrux/rules.toml because not needed");
+    let range = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(repo.path()), &[]);
+    let text = String::from_utf8_lossy(&range.stdout);
+    assert_eq!(range.status.code(), Some(1), "{text}");
+    assert!(text.contains("matches no failure"), "{text}");
+
+    // Adding the file is no failure.
+    repo.write(".sentrux/rules.toml", "[constraints]\nmax_cc = 15\n");
+    let added = run_sentrux(&["compare", "--base", "HEAD"], Some(repo.path()), &[]);
+    assert_eq!(added.status.code(), Some(0), "{}", String::from_utf8_lossy(&added.stdout));
+}
+
+#[test]
+fn compare_fails_when_rules_toml_is_emptied_unless_it_is_a_restore() {
+    let repo = TempRepo::new("rules-emptied");
+    let rules = "[constraints]\nmax_cc = 15\n";
+    let empty = "# max_cc = 15\n[constraints]\n";
+    repo.write(".sentrux/rules.toml", rules);
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.init_git();
+    repo.write(".sentrux/rules.toml", empty);
+    repo.commit_all("no rules\n\nSentrux-Accept: .sentrux/rules.toml because not needed");
+    let run = |range: &str| {
+        let out = run_sentrux(&["compare", range], Some(repo.path()), &[]);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (code, text) = run("HEAD~1..HEAD");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("has no rules any more"), "{text}");
+    assert!(text.contains("matches no failure"), "{text}");
+
+    // Rules come back, and then that change is reverted exactly.
+    repo.write(".sentrux/rules.toml", rules);
+    repo.commit_all("rules");
+    assert_eq!(run("HEAD~1..HEAD").0, Some(0));
+    repo.write(".sentrux/rules.toml", empty);
+    repo.commit_all("revert");
+    let (code, text) = run("HEAD~1..HEAD");
+    assert_eq!(code, Some(0), "{text}");
+}
+
+#[test]
+fn reports_carry_both_scores_of_a_function() {
+    let repo = TempRepo::new("both-scores");
+    // Cognitive complexity above its limit, cyclomatic complexity far below.
+    repo.write("src/pick.ts", &ts_nested_cog_func("pick"));
+    let out = run_sentrux(&["debt", ".", "--format", "json"], Some(repo.path()), &[]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = json["findings"].as_array().unwrap();
+    let finding = findings.iter().find(|f| f["kind"] == "cog_complex_function").unwrap();
+    assert_eq!(finding["cog"], finding["value"]);
+    let cc = finding["cc"].as_u64().expect("cyclomatic score below its threshold");
+    assert!(cc <= 15, "{finding}");
+    assert!(findings.iter().all(|f| f["kind"] != "complex_function"));
+}
+
+#[test]
+fn compare_reads_a_partial_clone() {
+    let origin = TempRepo::new("partial-origin");
+    origin.write("src/a.ts", "export const a = 1;\n");
+    origin.init_git();
+    origin.write("src/big.ts", &ts_complex_func("big", 20));
+    origin.commit_all("add big");
+    origin.git(&["config", "uploadpack.allowFilter", "true"]);
+    origin.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let clone = TempRepo::new("partial-clone");
+    let url = format!("file://{}", origin.path().display());
+    clone.git(&["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
+    let out = run_sentrux(&["compare", "HEAD~1..HEAD"], Some(clone.path()), &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("src/big.ts::big"), "{text}");
+}

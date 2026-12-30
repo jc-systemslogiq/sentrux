@@ -171,7 +171,12 @@ reason = "src must not import vue views"
     let path = repo.path().to_str().unwrap();
     let text_out = run_sentrux(&["check", path]);
     assert_eq!(text_out.status.code(), Some(1));
-    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    // The critical path may name any file; only the violations matter here.
+    let text_stdout: String = String::from_utf8_lossy(&text_out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("Critical path"))
+        .map(|line| format!("{line}\n"))
+        .collect();
     assert!(text_stdout.contains("src/util/a.ts"), "text missing src/util/a.ts:\n{text_stdout}");
     assert!(text_stdout.contains("dir/top.ts"), "text missing dir/top.ts:\n{text_stdout}");
     assert!(text_stdout.contains("views/Widget.vue"), "text missing views/Widget.vue:\n{text_stdout}");

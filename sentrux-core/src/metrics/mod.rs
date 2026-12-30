@@ -662,14 +662,14 @@ fn compute_module_metrics(
     let entropy = entropy_raw * magnitude;
 
     let avg_cohesion = compute_avg_cohesion(dep_edges, call_edges, files);
-    let max_depth = compute_max_depth(dep_edges, entry_points);
+    let (max_depth, max_depth_path) = arch::compute_critical_path(dep_edges, entry_points);
     let cycles = cycles::detect_cycles_detailed(dep_edges);
     let circular_dep_files: Vec<Vec<String>> = cycles.iter().map(|c| c.members.clone()).collect();
     let circular_dep_count = cycles.len();
 
     ModuleMetrics {
         coupling_score, cross_module_edges, entropy, entropy_bits, entropy_num_pairs,
-        avg_cohesion, max_depth, circular_dep_files, cycles, circular_dep_count,
+        avg_cohesion, max_depth, max_depth_path, circular_dep_files, cycles, circular_dep_count,
     }
 }
 
@@ -741,6 +741,7 @@ pub fn compute_health_with_rules(
         entropy_bits: mm.entropy_bits,
         avg_cohesion: mm.avg_cohesion,
         max_depth: mm.max_depth,
+        max_depth_path: mm.max_depth_path,
         god_files: fm.god_files,
         hotspot_files: fm.hotspot_files,
         most_unstable: fm.most_unstable,
@@ -770,116 +771,6 @@ pub fn compute_health_with_rules(
         root_cause_raw,
         root_cause_scores,
     }
-}
-
-/// Seed nodes for depth: entry points, or root nodes (fan-in = 0).
-fn find_depth_seeds<'a>(
-    edges: &'a [ImportEdge],
-    entry_points: &'a [EntryPoint],
-) -> (Vec<&'a str>, HashMap<&'a str, Vec<&'a str>>, HashSet<&'a str>) {
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut has_incoming: HashSet<&str> = HashSet::new();
-    let mut all_nodes: HashSet<&str> = HashSet::new();
-    for edge in edges {
-        adj.entry(edge.from_file.as_str())
-            .or_default()
-            .push(edge.to_file.as_str());
-        has_incoming.insert(edge.to_file.as_str());
-        all_nodes.insert(edge.from_file.as_str());
-        all_nodes.insert(edge.to_file.as_str());
-    }
-
-    let mut seeds: Vec<&str> = Vec::new();
-    if !entry_points.is_empty() {
-        for ep in entry_points {
-            if all_nodes.contains(ep.file.as_str()) {
-                seeds.push(ep.file.as_str());
-            }
-        }
-    }
-    if seeds.is_empty() {
-        for &node in &all_nodes {
-            if !has_incoming.contains(node) {
-                seeds.push(node);
-            }
-        }
-    }
-    (seeds, adj, all_nodes)
-}
-
-/// Process a neighbor during longest-path DFS: either use memoized value,
-/// Propagate a completed node's result up to its parent in the DFS stack.
-fn dfs_propagate_to_parent(stack: &mut [(&str, usize, u32)], result: u32, node_count: usize) {
-    if let Some((_pnode, _pidx, pmax)) = stack.last_mut() {
-        let candidate = result.saturating_add(1).min(node_count as u32);
-        if candidate > *pmax {
-            *pmax = candidate;
-        }
-    }
-}
-
-/// Iterative longest-path DFS. Skips back-edges and caps at node_count.
-fn longest_path_dfs<'a>(
-    seeds: &[&'a str],
-    adj: &HashMap<&'a str, Vec<&'a str>>,
-    node_count: usize,
-) -> HashMap<&'a str, u32> {
-    let mut memo: HashMap<&str, u32> = HashMap::new();
-    let mut on_stack: HashSet<&str> = HashSet::new();
-
-    for &start in seeds {
-        if memo.contains_key(start) {
-            continue;
-        }
-
-        let mut stack: Vec<(&str, usize, u32)> = vec![(start, 0, 0)];
-        on_stack.insert(start);
-
-        while !stack.is_empty() {
-            let (node, idx, max_child) = stack.last_mut().unwrap();
-            let neighbors = adj.get(*node).map(|v| v.as_slice()).unwrap_or(&[]);
-
-            if *idx < neighbors.len() {
-                let neighbor = neighbors[*idx];
-                *idx += 1;
-                // Inline neighbor processing to avoid double mutable borrow of stack.
-                if let Some(&d) = memo.get(neighbor) {
-                    let candidate = d.saturating_add(1).min(node_count as u32);
-                    if candidate > *max_child {
-                        *max_child = candidate;
-                    }
-                } else if !on_stack.contains(neighbor) {
-                    on_stack.insert(neighbor);
-                    stack.push((neighbor, 0, 0));
-                }
-            } else {
-                let node = *node;
-                let result = *max_child;
-                stack.pop();
-                on_stack.remove(node);
-                memo.insert(node, result);
-                dfs_propagate_to_parent(&mut stack, result, node_count);
-            }
-        }
-    }
-    memo
-}
-
-/// Maximum dependency depth via iterative longest-path DFS. [ref:4e8f1175]
-fn compute_max_depth(edges: &[ImportEdge], entry_points: &[EntryPoint]) -> u32 {
-    if edges.is_empty() {
-        return 0;
-    }
-
-    let (seeds, adj, all_nodes) = find_depth_seeds(edges, entry_points);
-    let memo = longest_path_dfs(&seeds, &adj, all_nodes.len());
-
-    // Only max from seed nodes (non-seed memos are for correctness only).
-    seeds.iter()
-        .filter_map(|s| memo.get(s))
-        .copied()
-        .max()
-        .unwrap_or(0)
 }
 
 // ── Pro metrics extension point ──

@@ -183,6 +183,7 @@ fn baseline_detects_degradation() {
         entropy_bits: 1.5,
         avg_cohesion: Some(0.3),
         max_depth: 5,
+        max_depth_path: vec![],
         god_files: vec![
             crate::metrics::FileMetric { path: "app.rs".into(), value: 18, threshold: 15 },
         ],

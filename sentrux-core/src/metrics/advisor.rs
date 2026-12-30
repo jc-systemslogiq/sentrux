@@ -77,6 +77,13 @@ pub struct Finding {
     pub end_line: Option<u32>,
     pub value: usize,
     pub threshold: usize,
+    /// Measured cyclomatic complexity of the function, also when it is below the
+    /// reporting threshold. `None` for other findings and in older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<usize>,
+    /// Measured cognitive complexity of the function, like `cc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cog: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle: Option<CycleDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +101,9 @@ pub struct AdviceSummary {
     pub cog_complex_function_count: usize,
     pub long_function_count: usize,
     pub max_depth: u32,
+    /// One longest dependency chain, from the highest file down to a leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub max_depth_path: Vec<String>,
     pub main_sequence_distance: Option<f64>,
 }
 
@@ -117,6 +127,12 @@ pub struct AdviceReport {
     pub cycles: Vec<Vec<String>>,
     pub type_cycles: Vec<CycleDetail>,
     pub findings: Vec<Finding>,
+    /// Whether the scanned tree had a `.sentrux/rules.toml`; `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_rules_toml: Option<bool>,
+    /// Whether that file checks anything; `None` if unknown, missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_active_rules: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +160,7 @@ pub struct AdviceParts {
     pub coupling_score: f64,
     pub cycle_count: usize,
     pub max_depth: u32,
+    pub max_depth_path: Vec<String>,
     pub god_files: Vec<FileMetric>,
     pub hotspot_files: Vec<FileMetric>,
     pub long_files: Vec<FileMetric>,
@@ -180,11 +197,12 @@ pub fn build_advice_report_with_rules(
         health.circular_dep_files.clone()
     };
 
-    build_advice_report_from_parts(AdviceParts {
+    let mut report = build_advice_report_from_parts(AdviceParts {
         quality_signal: health.quality_signal,
         coupling_score: health.coupling_score,
         cycle_count: health.circular_dep_count,
         max_depth: health.max_depth,
+        max_depth_path: health.max_depth_path.clone(),
         god_files: health.god_files.clone(),
         hotspot_files: health.hotspot_files.clone(),
         long_files: health.long_files.clone(),
@@ -203,7 +221,59 @@ pub fn build_advice_report_with_rules(
         None
     } else {
         Some(round2(arch.avg_distance))
-    })
+    });
+    fill_measured_scores(&mut report.findings, health);
+    report
+}
+
+type FuncKey<'a> = (&'a str, &'a str, u32, u32);
+
+/// Index a measured value per function. Functions that share file, name and
+/// lines but not the value cannot be told apart and map to `None`.
+fn index_func_values(items: &[FuncMetric]) -> HashMap<FuncKey<'_>, Option<usize>> {
+    let mut map: HashMap<FuncKey<'_>, Option<usize>> = HashMap::new();
+    for m in items {
+        let value = Some(m.value as usize);
+        map.entry((&m.file, func_symbol(m), m.start_line, m.end_line))
+            .and_modify(|known| {
+                if *known != value {
+                    *known = None;
+                }
+            })
+            .or_insert(value);
+    }
+    map
+}
+
+/// Add both measured complexity scores to every function finding, so that a
+/// comparison knows the score that is below its reporting threshold.
+fn fill_measured_scores(findings: &mut [Finding], health: &HealthReport) {
+    let ccs = index_func_values(&health.all_function_ccs);
+    let cogs = index_func_values(&health.all_function_cogs);
+    for f in findings {
+        let Some(symbol) = f.qualified_symbol.as_deref() else {
+            continue;
+        };
+        let key = (
+            f.file.as_str(),
+            symbol,
+            f.start_line.unwrap_or(0),
+            f.end_line.unwrap_or(0),
+        );
+        let cc = ccs.get(&key).copied().flatten();
+        let cog = cogs.get(&key).copied().flatten();
+        f.cc = if f.kind == FindingKind::ComplexFunction { Some(f.value) } else { cc };
+        f.cog = if f.kind == FindingKind::CogComplexFunction { Some(f.value) } else { cog };
+    }
+}
+
+/// The qualified name of a function, or its plain name if it has none.
+fn func_symbol(metric: &FuncMetric) -> &str {
+    if metric.qualified_func.is_empty() {
+        &metric.func
+    } else {
+        &metric.qualified_func
+    }
 }
 
 pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
@@ -316,12 +386,15 @@ pub fn build_advice_report_from_parts(parts: AdviceParts) -> AdviceReport {
             cog_complex_function_count: parts.cog_complex_functions.len(),
             long_function_count: parts.long_functions.len(),
             max_depth: parts.max_depth,
+            max_depth_path: parts.max_depth_path,
             main_sequence_distance: None,
         },
         targets,
         cycles,
         type_cycles: parts.type_cycles,
         findings,
+        has_rules_toml: None,
+        has_active_rules: None,
     }
 }
 
@@ -344,6 +417,8 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
                 end_line: None,
                 value: detail.members.len(),
                 threshold: 0,
+                cc: None,
+                cog: None,
                 cycle: Some(detail.clone()),
                 rule_violation: None,
             });
@@ -366,6 +441,8 @@ fn build_complete_findings(parts: &AdviceParts) -> Vec<Finding> {
                 end_line: None,
                 value: sorted_members.len(),
                 threshold: 0,
+                cc: None,
+                cog: None,
                 cycle: Some(CycleDetail {
                     path: members.clone(),
                     members: sorted_members,
@@ -421,6 +498,8 @@ fn push_file_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FileMe
             end_line: None,
             value: metric.value,
             threshold: metric.threshold,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: None,
         });
@@ -429,19 +508,16 @@ fn push_file_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FileMe
 
 fn push_func_findings(out: &mut Vec<Finding>, kind: FindingKind, items: &[FuncMetric]) {
     for metric in items {
-        let symbol = if metric.qualified_func.is_empty() {
-            metric.func.clone()
-        } else {
-            metric.qualified_func.clone()
-        };
         out.push(Finding {
             kind,
             file: metric.file.clone(),
-            qualified_symbol: Some(symbol),
+            qualified_symbol: Some(func_symbol(metric).to_string()),
             start_line: (metric.start_line > 0).then_some(metric.start_line),
             end_line: (metric.end_line > 0).then_some(metric.end_line),
             value: metric.value as usize,
             threshold: metric.threshold as usize,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: None,
         });

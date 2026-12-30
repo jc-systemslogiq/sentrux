@@ -224,6 +224,60 @@ pub(crate) fn compute_levels_with_sccs(edges: &[ImportEdge], sccs: &SccResult<'_
     (owned, max_level)
 }
 
+/// Longest dependency chain, with every import cycle collapsed to one step.
+///
+/// Returns the depth and one representative file per step, from the highest level
+/// down to level 0, so the chain has `depth + 1` files; it is empty at depth 0.
+/// If the graph has entry points, only what they reach counts. A step into a cycle
+/// is shown as the file that is imported there; the import of the next step may
+/// come from another file of the same cycle. Ties go to the first path in
+/// alphabetical order.
+pub fn compute_critical_path(edges: &[ImportEdge], entry_points: &[EntryPoint]) -> (u32, Vec<String>) {
+    let sccs = compute_sccs(edges);
+    let (levels, _) = compute_levels_with_sccs(edges, &sccs);
+    let level = |file: &str| levels.get(file).copied().unwrap_or(0);
+
+    // Levels fall along every import, so the highest reachable level is that of a start.
+    let mut starts: Vec<&str> = entry_points
+        .iter()
+        .map(|ep| ep.file.as_str())
+        .filter(|file| sccs.scc_id.contains_key(file))
+        .collect();
+    if starts.is_empty() {
+        starts = sccs.scc_id.keys().copied().collect();
+    }
+    let Some(start) = starts
+        .into_iter()
+        .min_by(|a, b| level(b).cmp(&level(a)).then_with(|| a.cmp(b)))
+    else {
+        return (0, Vec::new());
+    };
+    let depth = level(start);
+    if depth == 0 {
+        return (0, Vec::new());
+    }
+
+    // For each cycle or single file: the first import that goes exactly one level down.
+    let mut next: Vec<Option<&str>> = vec![None; sccs.scc_count];
+    for edge in edges {
+        let (from, to) = (edge.from_file.as_str(), edge.to_file.as_str());
+        if level(from) == level(to) + 1 {
+            let slot = &mut next[sccs.scc_id[from]];
+            if !slot.is_some_and(|best| best <= to) {
+                *slot = Some(to);
+            }
+        }
+    }
+
+    let mut path = vec![start.to_string()];
+    let mut current = start;
+    while let Some(file) = next[sccs.scc_id[current]] {
+        path.push(file.to_string());
+        current = file;
+    }
+    (depth, path)
+}
+
 /// An import edge that goes from a lower level to a higher level (violation).
 #[derive(Debug, Clone)]
 pub struct UpwardViolation {
@@ -310,6 +364,14 @@ pub(crate) fn find_upward_violations_with_sccs(
 /// For very large graphs (>5000 nodes), samples uniformly across the node set
 /// to avoid O(V^2) time while preserving the max_blast_radius accuracy.
 pub fn compute_blast_radius(edges: &[ImportEdge]) -> HashMap<String, u32> {
+    blast_radius_through(edges, |e| !crate::metrics::types::is_mod_declaration_edge(e))
+}
+
+/// Like `compute_blast_radius`, but `propagates` decides which edges carry a change.
+pub(crate) fn blast_radius_through(
+    edges: &[ImportEdge],
+    propagates: impl Fn(&ImportEdge) -> bool,
+) -> HashMap<String, u32> {
     if edges.is_empty() {
         return HashMap::new();
     }
@@ -318,9 +380,7 @@ pub fn compute_blast_radius(edges: &[ImportEdge]) -> HashMap<String, u32> {
     // containment, not functional dependencies. A change in a sub-module doesn't
     // propagate through the parent's `pub mod` declaration. This is consistent with
     // how health metrics already exclude mod-declarations from coupling/cycle/depth.
-    let dep_edges: Vec<&ImportEdge> = edges.iter()
-        .filter(|e| !crate::metrics::types::is_mod_declaration_edge(e))
-        .collect();
+    let dep_edges: Vec<&ImportEdge> = edges.iter().filter(|e| propagates(e)).collect();
 
     // Build index-based adjacency for O(1) lookup instead of HashMap<&str, Vec<&str>>.
     // Include ALL files as nodes (even those only in mod-declaration edges) so that

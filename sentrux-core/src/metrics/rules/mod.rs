@@ -117,6 +117,18 @@ pub struct LanguageConstraints {
 }
 
 impl RulesConfig {
+    /// Whether the config checks anything. Roles, severities and a single layer do not.
+    pub fn has_active_rules(&self) -> bool {
+        let limits = |c: &LanguageConstraintOverrides| {
+            [c.max_cc, c.max_cog, c.max_file_lines, c.max_fn_lines].iter().any(Option::is_some)
+                || c.no_god_files == Some(true)
+        };
+        self.constraints.count_active() > 0
+            || self.layers.len() >= 2
+            || !self.boundaries.is_empty()
+            || self.language.values().any(|lang| limits(&lang.constraints))
+    }
+
     /// Get effective constraints for a specific language.
     /// Merges: language-specific overrides > global constraints.
     pub fn effective_constraints(&self, lang: &str) -> Constraints {
@@ -509,20 +521,25 @@ pub fn check_rules(
     // ── Per-file / per-function constraint checks (global + [language.*.constraints]) ──
     check_scoped_constraints(config, health, &mut rules_checked, &mut violations);
 
-    // ── Layer checks ──
-    if config.layers.len() >= 2 {
-        rules_checked += 1;
-        violations.extend(check_layers(&config.layers, edges));
-    }
-
-    // ── Boundary checks ──
-    for boundary in &config.boundaries {
-        rules_checked += 1;
-        violations.extend(check_boundary(boundary, edges));
-    }
+    // ── Layer and boundary checks ──
+    rules_checked += usize::from(config.layers.len() >= 2) + config.boundaries.len();
+    violations.extend(check_edge_rules(config, edges).into_iter().map(|(_, v)| v));
 
     let passed = violations.iter().all(|v| v.severity != Severity::Error);
     RuleCheckResult { passed, violations, rules_checked }
+}
+
+/// Check the rules on single imports: layers and boundaries. Each violation comes
+/// with a number that identifies its rule within `config`.
+pub(crate) fn check_edge_rules(config: &RulesConfig, edges: &[ImportEdge]) -> Vec<(usize, RuleViolation)> {
+    let mut found = Vec::new();
+    if config.layers.len() >= 2 {
+        found.extend(check_layers(&config.layers, edges).into_iter().map(|v| (0, v)));
+    }
+    for (idx, boundary) in config.boundaries.iter().enumerate() {
+        found.extend(check_boundary(boundary, edges).into_iter().map(|v| (idx + 1, v)));
+    }
+    found
 }
 
 fn scoped_rule_name(owner: Option<&str>, base: &str) -> String {
@@ -949,6 +966,8 @@ fn push_repo_finding(
             end_line: None,
             value,
             threshold,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: Some(RuleViolationDetail {
                 rule: v.rule,
@@ -1056,6 +1075,8 @@ fn push_scoped_func_rule_findings(
             end_line: (f.end_line > 0).then_some(f.end_line),
             value: f.value as usize,
             threshold: limit as usize,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: Some(RuleViolationDetail {
                 rule,
@@ -1094,6 +1115,8 @@ fn push_file_lines_rule_findings(
             end_line: None,
             value: f.value,
             threshold: limit as usize,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: Some(RuleViolationDetail {
                 rule: scoped_rule_name(owner, "max_file_lines"),
@@ -1129,6 +1152,8 @@ fn push_god_file_rule_findings(
             end_line: None,
             value: f.value,
             threshold: f.threshold,
+            cc: None,
+            cog: None,
             cycle: None,
             rule_violation: Some(RuleViolationDetail {
                 rule: scoped_rule_name(owner, "no_god_files"),
@@ -1184,6 +1209,8 @@ fn push_layer_rule_findings(
                 end_line: None,
                 value: 1,
                 threshold: 0,
+                cc: None,
+                cog: None,
                 cycle: None,
                 rule_violation: Some(RuleViolationDetail {
                     rule: "layer_direction".into(),
@@ -1231,6 +1258,8 @@ fn push_boundary_rule_findings(
                 end_line: None,
                 value: 1,
                 threshold: 0,
+                cc: None,
+                cog: None,
                 cycle: None,
                 rule_violation: Some(RuleViolationDetail {
                     rule: "boundary".into(),

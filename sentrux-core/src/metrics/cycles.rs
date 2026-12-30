@@ -52,6 +52,11 @@ pub fn detect_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
     detect_cycles_filtered(edges, is_cycle_edge)
 }
 
+/// Like `detect_cycles_detailed`, for edges that are all known to be runtime imports.
+pub(crate) fn detect_runtime_cycles(edges: &[ImportEdge]) -> Vec<CycleDetail> {
+    detect_cycles_filtered(edges, |_| true)
+}
+
 /// Detect informational cycles formed solely by type-only import edges.
 pub fn detect_type_cycles_detailed(edges: &[ImportEdge]) -> Vec<CycleDetail> {
     detect_cycles_filtered(edges, |e| {
